@@ -9,7 +9,7 @@ final class SessionDetailViewController: NSViewController, NSTextFieldDelegate {
     private let nameField = NSTextField(string: "")
     private let editBtn = NSButton()
     private let pill = Pill()
-    /// Small muted "Codex" badge next to the state pill; hidden for Claude Code sessions.
+    /// Small muted "Codex" / "oh-my-pi" badge next to the state pill; hidden for Claude Code sessions.
     private let agentBadge = Pill()
     private let titleLabel = label("", size: 12, color: .secondaryLabelColor)
     private let pathLabel = label("", size: 12, color: .secondaryLabelColor)
@@ -297,8 +297,12 @@ final class SessionDetailViewController: NSViewController, NSTextFieldDelegate {
         dot.state = s.sessionState
         if !nameField.isEditable { nameField.stringValue = s.name }
         pill.set(s.sessionState)
-        agentBadge.isHidden = !s.isCodex
-        let ph = Self.placeholder(s.isCodex ? "Codex" : "Claude")
+        agentBadge.isHidden = !s.isOtherAgent
+        if s.isOtherAgent {
+            agentBadge.setMuted(s.agentName)
+            agentBadge.toolTip = "Runs \(Agents.tool(s.agentId))"
+        }
+        let ph = Self.placeholder(s.agentName)
         if composer.text.placeholder != ph { composer.text.placeholder = ph }
         titleLabel.stringValue = s.title ?? ""
         let place = s.device.map { s.folder.isEmpty ? "on \($0)" : "on \($0)  ·  \(s.folder)" } ?? shortPath(s.folder)
@@ -320,7 +324,7 @@ final class SessionDetailViewController: NSViewController, NSTextFieldDelegate {
         choiceBar.isHidden = key.isEmpty || !chatMode || s.isOffline
         if key != choiceKey {
             choiceKey = key
-            choiceQ.stringValue = s.question.isEmpty ? "\(s.isCodex ? "Codex" : "Claude") needs your decision" : s.question
+            choiceQ.stringValue = s.question.isEmpty ? "\(s.agentName) needs your decision" : s.question
             choiceButtons.arrangedSubviews.forEach { $0.removeFromSuperview() }
             for o in s.options {
                 let b = ActionButton("\(o.n).  \(o.label)") { [weak self] in
@@ -356,7 +360,7 @@ final class SessionDetailViewController: NSViewController, NSTextFieldDelegate {
             noticeLabel.stringValue = "This conversation is open in another window (VS Code or a terminal). Click Resume to move it here: the other copy is closed and the conversation continues in the panel. A message sent here does the same."
             notice.isHidden = false
         case .stopped:
-            noticeLabel.stringValue = s.sid.isEmpty ? "\(s.isCodex ? "Codex" : "Claude") is not running here. Click Start." : "\(s.isCodex ? "Codex" : "Claude") is not running here. Click Resume to continue this conversation."
+            noticeLabel.stringValue = s.sid.isEmpty ? "\(s.agentName) is not running here. Click Start." : "\(s.agentName) is not running here. Click Resume to continue this conversation."
             notice.isHidden = false
         default:
             notice.isHidden = true

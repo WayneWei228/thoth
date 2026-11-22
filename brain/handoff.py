@@ -267,15 +267,16 @@ def panel_post(action, body):
 
 def run_panel(target, name, message, agent="claude"):
     """Open the panel session with the source session's agent. A Codex session in the panel always
-    gets the brain tools (server.ts startCodex); a Claude session gets them with mcp=brain."""
+    gets the brain tools (server.ts startCodex), so does an oh-my-pi session (startOmp, its extension);
+    a Claude session gets them with mcp=brain."""
     body = {"folder": target, "name": name[:30]}
-    if agent == "codex":
-        body["agent"] = "codex"
+    if agent in ("codex", "omp"):
+        body["agent"] = agent
     else:
         body["mcp"] = "brain"
     s = panel_post("new", body)
     panel_post("queue", {"id": s["id"], "text": message})
-    who = "Codex" if agent == "codex" else "Claude"
+    who = {"codex": "Codex", "omp": "oh-my-pi"}.get(agent, "Claude")
     return {"ok": True, "panel_session": s["id"], "agent": agent,
             "result": f"Thoth {who} session started; the packet is sent when {who} is ready"}
 

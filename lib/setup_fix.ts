@@ -40,6 +40,9 @@ export const FIXES: Record<string, Fix> = {
   'install-claude': { kind: 'terminal', cmd: 'curl -fsSL https://claude.ai/install.sh | bash' },
   'install-codex': { kind: 'terminal', cmd: 'npm install -g @openai/codex && codex login' },
   'codex-login': { kind: 'terminal', cmd: 'codex login' },
+  // oh-my-pi signs in inside its own screen (its first run asks for a provider)
+  'install-omp': { kind: 'terminal', cmd: 'curl -fsSL https://omp.sh/install | sh && omp' },
+  'omp-login': { kind: 'terminal', cmd: 'omp' },
 };
 
 const asq = (s: string): string => s.replaceAll('\\', '\\\\').replaceAll('"', String.raw`\"`); // AppleScript string

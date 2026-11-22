@@ -140,12 +140,12 @@ final class Pill: NSTextField {
         layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
         invalidateIntrinsicContentSize()
     }
-    /// Small "Codex" badge for Codex sessions; nil for Claude Code (keeps the old look).
+    /// Small "Codex" / "oh-my-pi" badge for those sessions; nil for Claude Code (keeps the old look).
     static func agent(_ agent: String) -> Pill? {
-        guard agent == "codex" else { return nil }
+        guard Agents.ids.contains(agent), agent != "claude" else { return nil }
         let p = Pill()
-        p.setMuted("Codex")
-        p.toolTip = "Runs the Codex CLI"
+        p.setMuted(Agents.name(agent))
+        p.toolTip = "Runs \(Agents.tool(agent))"
         return p
     }
     func set(text: String, color: NSColor, filled: Bool = false) {

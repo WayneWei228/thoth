@@ -11,13 +11,13 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
     private let emptyLabel = label("", size: 12, color: .secondaryLabelColor)
     private var recent: [RecentFolder] = []
     private var history: [HistoryItem] = []
-    private let agentControl = NSSegmentedControl(labels: ["Claude Code", "Codex"], trackingMode: .selectOne, target: nil, action: nil)
+    private let agentControl = NSSegmentedControl(labels: Agents.ids.map { Agents.longName($0) }, trackingMode: .selectOne, target: nil, action: nil)
     private let agentNote = label("", size: 11, color: .secondaryLabelColor)
     /// "This Mac", then the helper computers (GET /api/peers): where a new conversation starts.
     private let computerPopup = NSPopUpButton()
     private var peers: [PeerInfo] = []
     private static let agentKey = "newSession.agent"
-    private static let agentIds = ["claude", "codex"]
+    private static let agentIds = Agents.ids
 
     init(folder: String, routeId: String?) {
         self.folder = folder
@@ -50,8 +50,7 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         agentControl.action = #selector(agentPicked)
         let saved = UserDefaults.standard.string(forKey: Self.agentKey) ?? "claude"
         agentControl.selectedSegment = Self.agentIds.firstIndex(of: saved) ?? 0
-        agentControl.setToolTip("Start Claude Code in this folder", forSegment: 0)
-        agentControl.setToolTip("Start the Codex CLI in this folder", forSegment: 1)
+        for (i, id) in Self.agentIds.enumerated() { agentControl.setToolTip("Start \(Agents.tool(id)) in this folder", forSegment: i) }
         let or = label("or double-click a previous conversation to continue it:", size: 12, color: .secondaryLabelColor)
         let computerLabel = label("Computer:", size: 12, color: .secondaryLabelColor)
         computerPopup.translatesAutoresizingMaskIntoConstraints = false
@@ -167,17 +166,22 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         UserDefaults.standard.set(chosenAgent, forKey: Self.agentKey)
     }
 
-    /// Codex may be missing on this Mac: then its segment is off and the reason is shown.
+    /// Codex or oh-my-pi may be missing on this Mac: then its segment is off and the reason is shown.
     private func loadAgents() {
         Backend.shared.get("api/agents", as: [AgentInfo].self) { [weak self] list in
             guard let self else { return }
-            let codex = list?.first { $0.id == "codex" }
-            let ok = codex?.available ?? false
-            let reason = codex?.reason ?? (list == nil ? "This server cannot start Codex." : "Codex is not available.")
-            self.agentControl.setEnabled(ok, forSegment: 1)
-            self.agentControl.setToolTip(ok ? "Start the Codex CLI in this folder" : reason, forSegment: 1)
-            self.agentNote.stringValue = ok ? "" : "Codex: \(reason)"
-            if !ok && self.agentControl.selectedSegment == 1 { self.agentControl.selectedSegment = 0 }
+            var notes: [String] = []
+            for (i, id) in Self.agentIds.enumerated() where id != "claude" {
+                let name = Agents.name(id)
+                let a = list?.first { $0.id == id }
+                let ok = a?.available ?? false
+                let reason = a?.reason ?? (list == nil ? "This server cannot start \(name)." : "\(name) is not available.")
+                self.agentControl.setEnabled(ok, forSegment: i)
+                self.agentControl.setToolTip(ok ? "Start \(Agents.tool(id)) in this folder" : reason, forSegment: i)
+                if !ok { notes.append("\(name): \(reason)") }
+                if !ok && self.agentControl.selectedSegment == i { self.agentControl.selectedSegment = 0 }
+            }
+            self.agentNote.stringValue = notes.joined(separator: " ")
         }
     }
 
@@ -289,7 +293,7 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         let t = label((h.title.isEmpty ? h.first : h.title) + (open ? "   (open in panel)" : ""), size: 13, weight: .medium)
         let s = label(h.first, size: 11, color: .secondaryLabelColor)
         let badge = Pill()
-        badge.setMuted(h.agentId == "codex" ? "Codex" : "Claude Code")
+        badge.setMuted(Agents.longName(h.agentId))
         v.addSubview(badge); v.addSubview(t); v.addSubview(s)
         NSLayoutConstraint.activate([
             badge.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 4), badge.centerYAnchor.constraint(equalTo: t.centerYAnchor),

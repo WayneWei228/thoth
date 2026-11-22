@@ -28,7 +28,7 @@ struct Session: Codable, Hashable {
     let prompt: String?     // user's last request
     let title: String?      // AI title of the conversation
     let activity: Double    // ms since epoch
-    let agent: String?      // "claude" | "codex"; missing = "claude"
+    let agent: String?      // "claude" | "codex" | "omp"; missing = "claude"
     /// A session on one of the owner's helper computers (lib/peer.ts): the device's name. nil = this Mac.
     let device: String?
     /// The helper computer does not answer now: the last known state, shown grey.
@@ -54,6 +54,11 @@ struct Session: Codable, Hashable {
 
     var agentId: String { agent ?? "claude" }
     var isCodex: Bool { agentId == "codex" }
+    /// Codex or oh-my-pi: a known CLI agent that is not Claude Code (no Claude Code commands); an
+    /// unknown value counts as Claude, as on the web page (CLI_AGENTS) and the iPhone
+    var isOtherAgent: Bool { Agents.ids.contains(agentId) && agentId != "claude" }
+    /// The agent's short name for people: "Claude", "Codex" or "oh-my-pi".
+    var agentName: String { Agents.name(agentId) }
     var isRemote: Bool { device != nil }
     var isOffline: Bool { offline == true }
     /// A new session on a helper that has not started yet (preparing) or did not start (failed): it can
@@ -192,9 +197,31 @@ struct HistoryItem: Codable, Hashable {
     let mtime: Double
     let title: String
     let first: String
-    let agent: String?      // "claude" | "codex"; missing = "claude"
+    let agent: String?      // "claude" | "codex" | "omp"; missing = "claude"
 
     var agentId: String { agent ?? "claude" }
+}
+
+/// The coding agents the panel runs: their names for people and what each runs.
+enum Agents {
+    /// The agents a new session can run, in the New Session picker's order.
+    static let ids = ["claude", "codex", "omp"]
+    static func name(_ id: String) -> String {
+        switch id {
+        case "codex": return "Codex"
+        case "omp": return "oh-my-pi"
+        default: return "Claude"
+        }
+    }
+    /// The long name (New Session picker, history badge).
+    static func longName(_ id: String) -> String { id == "claude" ? "Claude Code" : name(id) }
+    static func tool(_ id: String) -> String {
+        switch id {
+        case "codex": return "the Codex CLI"
+        case "omp": return "oh-my-pi (omp)"
+        default: return "Claude Code"
+        }
+    }
 }
 
 /// One coding agent the server can start (GET /api/agents).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Central Brain collector: reads Claude Code and Codex session files on THIS device
+"""Central Brain collector: reads Claude Code, Codex and oh-my-pi session files on THIS device
 and prints one JSON document with a summary of each changed session.
 
 Runs on macOS, Linux and Windows with the Python standard library only (3.8+).
@@ -29,6 +29,9 @@ CODEX_INDEX = os.path.join(HOME, ".codex", "session_index.jsonl")
 CLAUDE_USER_MD = os.path.join(HOME, ".claude", "CLAUDE.md")
 CODEX_AGENTS_MD = os.path.join(HOME, ".codex", "AGENTS.md")
 CODEX_MEMORIES = os.path.join(HOME, ".codex", "memories")
+# oh-my-pi (omp): sessions/<folder>/<time>_<id>.jsonl in its agent folder (PI_CODING_AGENT_DIR moves it)
+OMP_DIR = os.path.join(os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".omp", "agent"), "sessions")
+OMP_FILE = re.compile(r"^.+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
 MEMORY_MAX = 6000
 STATE_DIR = os.path.join(HOME, ".cc-brain")
 STATE_FILE = os.path.join(STATE_DIR, "collector-state.json")
@@ -208,6 +211,58 @@ def parse_codex(path, names=None):
 
 # --- project identity --------------------------------------------------------
 _git_cache = {}
+
+
+# --- oh-my-pi (omp) --------------------------------------------------------
+def is_omp_file(path):
+    return bool(OMP_FILE.match(os.path.basename(path)))
+
+
+def omp_message(j):
+    """(role, text) of an omp session entry that is a message: the person's own words ("user" with
+    attribution user) or an assistant text; (None, "") for anything else (tool results, notes omp
+    or an extension added)."""
+    if j.get("type") != "message":
+        return None, ""
+    m = j.get("message") or {}
+    role = m.get("role")
+    if role == "user" and (m.get("attribution") or "user") == "user":
+        return "user", content_text(m.get("content"))
+    if role == "assistant":
+        return "assistant", content_text(m.get("content"))
+    return None, ""
+
+
+def parse_omp(path):
+    head, tail = read_lines(path)
+    hj, tj = parse_json_lines(head), parse_json_lines(tail)
+    m = OMP_FILE.match(os.path.basename(path))
+    s = {"agent": "omp", "sid": m.group(1) if m else os.path.basename(path), "path": path, "cwd": "",
+         "title": "", "first_prompt": "", "last_prompt": "", "last_reply": "", "started": "", "updated": ""}
+    for j in hj:
+        if j.get("type") == "session":
+            s["sid"] = j.get("id") or s["sid"]
+            s["cwd"] = j.get("cwd", "")
+            s["started"] = j.get("timestamp", "")
+        if j.get("type") in ("title", "title_change") and j.get("title"):
+            s["title"] = clip(j["title"], 120)
+        role, t = omp_message(j)
+        if not s["first_prompt"] and role == "user" and t.strip():
+            s["first_prompt"] = clip(t)
+    for j in reversed(tj):
+        if not s["updated"] and j.get("timestamp"):
+            s["updated"] = j["timestamp"]
+        role, t = omp_message(j)
+        if not s["last_reply"] and role == "assistant" and t.strip():
+            s["last_reply"] = clip(t)
+        if not s["last_prompt"] and role == "user" and t.strip():
+            s["last_prompt"] = clip(t)
+    # the newest title wins (a later rename or auto title)
+    for j in reversed(tj):
+        if j.get("type") == "title_change" and j.get("title"):
+            s["title"] = clip(j["title"], 120)
+            break
+    return s
 
 
 def normalize_remote(url):
@@ -552,10 +607,23 @@ def dialogue_items(path):
     """What happened in a session, oldest first: (role, text, timestamp) with role user, assistant
     or tool. The user's requests, the agent's replies, and one short line for each tool it used."""
     is_codex = "rollout-" in os.path.basename(path)
+    is_omp = is_omp_file(path)
     items = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for j in parse_json_lines(f):
             ts = j.get("timestamp") or ""
+            if is_omp:
+                role, t = omp_message(j)
+                if role and t.strip():
+                    items.append((role, t.strip(), ts))
+                m = j.get("message") or {}
+                if j.get("type") == "message" and m.get("role") == "assistant" and isinstance(m.get("content"), list):
+                    for part in m["content"]:
+                        if isinstance(part, dict) and part.get("type") == "toolCall":
+                            a = part.get("arguments") or {}
+                            brief = (a.get("command") or a.get("path") or json.dumps(a)[:200]) if isinstance(a, dict) else a
+                            items.append(("tool", "%s %s" % (part.get("name"), str(brief)[:300]), ts))
+                continue
             if is_codex:
                 p = j.get("payload") or {}
                 if j.get("type") == "response_item" and p.get("type") == "message" and p.get("role") in ("user", "assistant"):
@@ -637,6 +705,15 @@ def session_files():
             for f in files:
                 if f.endswith(".jsonl"):
                     yield "codex", os.path.join(root, f)
+    if os.path.isdir(OMP_DIR):
+        # one folder level: subagent sessions live deeper and are not the person's conversations
+        for d in os.listdir(OMP_DIR):
+            full = os.path.join(OMP_DIR, d)
+            if not os.path.isdir(full):
+                continue
+            for f in os.listdir(full):
+                if OMP_FILE.match(f):
+                    yield "omp", os.path.join(full, f)
 
 
 def load_state():
@@ -707,7 +784,12 @@ def collect(all_sessions=False, dialogue_too=True):
         if state.get(path) == stamp:
             continue
         try:
-            s = parse_claude(path) if agent == "claude" else parse_codex(path, names)
+            if agent == "claude":
+                s = parse_claude(path)
+            elif agent == "omp":
+                s = parse_omp(path)
+            else:
+                s = parse_codex(path, names)
             if not (s["first_prompt"] or s["last_prompt"] or s["title"]):
                 continue  # empty or tool-only file
             s["project"] = project_key(s["cwd"])
@@ -749,7 +831,12 @@ def main(argv):
         out = {"text": transcript_digest(argv[argv.index("--transcript") + 1])}
     elif "--file" in argv:
         path = argv[argv.index("--file") + 1]
-        s = parse_codex(path) if "rollout-" in os.path.basename(path) else parse_claude(path)
+        if "rollout-" in os.path.basename(path):
+            s = parse_codex(path)
+        elif is_omp_file(path):
+            s = parse_omp(path)
+        else:
+            s = parse_claude(path)
         s["project"] = project_key(s["cwd"])
         out = s
     else:

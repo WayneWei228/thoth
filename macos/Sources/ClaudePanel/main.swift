@@ -159,7 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let prev = prevStates[s.id]
             prevStates[s.id] = s.state
             guard let prev, prev != s.state, !s.isOffline else { continue }
-            if s.sessionState == .needs { post("\(s.name) needs you", s.question.isEmpty ? "Claude is waiting for your choice." : s.question, id: s.id) }
+            if s.sessionState == .needs { post("\(s.name) needs you", s.question.isEmpty ? "\(s.agentName) is waiting for your choice." : s.question, id: s.id) }
             if prev == "working" && s.sessionState == .idle { post("\(s.name) is done", s.last, id: s.id) }
         }
     }

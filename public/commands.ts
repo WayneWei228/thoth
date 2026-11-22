@@ -85,7 +85,7 @@ const baseName = (p: string): string => p.replace(/\/+$/, '').split('/').pop() ?
 export function targets(command: Command, sessions: TargetSession[], defaultFolder: string): Target[] {
   const { folders } = command;
   const out: Target[] = sessions
-    .filter((s) => s.agent !== 'codex' && (folders === undefined || folders.includes(s.folder)))
+    .filter((s) => (s.agent ?? 'claude') === 'claude' && (folders === undefined || folders.includes(s.folder)))
     .toSorted((a, b) => (b.activity ?? 0) - (a.activity ?? 0))
     .map((s) => ({
       id: s.id,

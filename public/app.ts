@@ -189,12 +189,19 @@ function stored(k: string): string | null {
     return null;
   }
 }
-const AGENT_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex' };
+const AGENT_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi' };
+// the agents a new session can run (the New Session picker); Claude Code is always there
+const CLI_AGENTS: readonly { id: string; tool: string }[] = [
+  { id: 'codex', tool: 'the Codex CLI' },
+  { id: 'omp', tool: 'oh-my-pi (omp)' },
+];
 const agentOf = (x: { agent?: string | undefined } | undefined): string => (has(x?.agent) ? x.agent : 'claude');
 const agentName = (x: { agent?: string | undefined } | undefined): string => AGENT_NAME[agentOf(x)] ?? 'Claude';
-// small "Codex" badge; nothing for Claude Code (as in the app)
-const agentBadge = (x: Session): string =>
-  agentOf(x) === 'codex' ? '<span class="pill agent" title="Runs the Codex CLI">Codex</span>' : '';
+// small "Codex" / "oh-my-pi" badge; nothing for Claude Code (as in the app)
+const agentBadge = (x: Session): string => {
+  const a = CLI_AGENTS.find((c) => c.id === agentOf(x));
+  return a ? `<span class="pill agent" title="Runs ${a.tool}">${agentName(x)}</span>` : '';
+};
 function short(p: string | undefined): string {
   return (p ?? '').replace(/^\/(Users|home)\/[^/]+/, '~');
 }
@@ -1684,11 +1691,10 @@ function resultRow(s: BrainSession): HTMLDivElement {
   const sid8 = s.sid.slice(0, 8);
   c.dataset['testid'] = `everywhere.result.${s.device}.${sid8}`;
   const local = localDevice();
-  const codex = s.agent === 'codex';
-  const who = codex ? 'Codex' : 'Claude';
+  const who = agentName(s);
   c.innerHTML =
     `<div class="rr-top"><span class="pill ${s.device === local ? 'dev-local' : 'dev-other'}">${esc(s.device)}</span>` +
-    `<span class="pill ${codex ? 'ag-codex' : 'ag-claude'}">${who}</span>` +
+    `<span class="pill ag-${esc(agentOf(s))}">${esc(who)}</span>` +
     `<span class="rr-title">${esc(displayTitle(s))}</span><span class="rr-time">${esc(s.mtime === undefined ? '' : ago(s.mtime * 1000))}</span></div>` +
     `<div class="rr-you">${has(s.last_prompt) ? 'You: ' + esc(s.last_prompt) : ''}</div>` +
     `<div class="rr-reply">${esc(s.last_reply)}</div><div class="rr-cwd">${esc(s.cwd)}</div>`;
@@ -1725,7 +1731,8 @@ async function openLocal(s: BrainSession): Promise<void> {
     return;
   }
   const body: Record<string, unknown> = { folder: s.cwd ?? '', sid: s.sid };
-  if (s.agent === 'codex') body['agent'] = 'codex'; // the server runs `codex resume <sid>`
+  // the server runs `codex resume <sid>` / `omp --resume <sid>`
+  if (s.agent === 'codex' || s.agent === 'omp') body['agent'] = s.agent;
   try {
     const { id } = await api('new', body);
     if (has(id))
@@ -1737,7 +1744,7 @@ async function openLocal(s: BrainSession): Promise<void> {
   }
 }
 async function confirmHandoff(s: BrainSession): Promise<void> {
-  const who = s.agent === 'codex' ? 'Codex' : 'Claude';
+  const who = agentName(s);
   const i = await alertBox(
     `Continue “${displayTitle(s)}” on ${here()}?`,
     `The brain copies the code from ${s.device} (${s.cwd ?? ''}) to a new folder on ${here()}, writes a summary of what was done and what is left, and opens a ${who} session here with it. Nothing on ${s.device} changes.`,
@@ -1774,9 +1781,7 @@ async function pollHandoff(id: string, tries: number): Promise<void> {
     devStatus(`Handoff ${id} ready: ${h.target_path ?? ''}`);
     const ps = res?.panel_session;
     if (has(ps)) {
-      toast(
-        `Opened on ${here()}. Approve the folder, then ${res?.agent === 'codex' ? 'Codex' : 'Claude'} gets the summary.`,
-      );
+      toast(`Opened on ${here()}. Approve the folder, then ${agentName({ agent: res?.agent })} gets the summary.`);
       openWhenListed(ps, 0);
     }
   } else if (st === 'failed' || st === 'run-failed') {
@@ -1911,7 +1916,7 @@ const addDev = (() => {
     $('#ad-h').textContent = has(rc) ? `Reconnect ${rc}` : 'Add a Computer';
     $('#ad-sub').textContent = has(rc)
       ? `Use this when ${rc} is on and awake but sends nothing: it could not find ${here()} again, or it was set up again. Run one command on it. Its sessions in the brain stay.`
-      : 'Its Claude Code and Codex sessions and memory files go to your brain. You run one command on that computer; nothing else is installed by hand.';
+      : 'Its Claude Code, Codex and oh-my-pi sessions and memory files go to your brain. You run one command on that computer; nothing else is installed by hand.';
     $('#ad-step1').textContent = has(rc) ? '1. The computer' : '1. Name the computer';
     name.value = rc ?? '';
     name.disabled = has(rc);
@@ -2147,7 +2152,13 @@ function renderDetail(): void {
   $('#d-dot').className = `dot ${stateClass(s.state)}`;
   if (!inlineRename) $('#d-name').textContent = s.name;
   $('#d-title').textContent = s.title ?? '';
-  $('#d-agent').classList.toggle('hidden', agentOf(s) !== 'codex');
+  const dAgent = $('#d-agent');
+  const cli = CLI_AGENTS.find((c) => c.id === agentOf(s));
+  dAgent.classList.toggle('hidden', !cli);
+  if (cli) {
+    dAgent.textContent = who;
+    dAgent.title = `Runs ${cli.tool}`;
+  }
   msgBox.placeholder = `Message ${who}…  (paste or drop images and files)`;
   const pill = $('#d-state');
   pill.className = `pill ${stateClass(s.state)}`;
@@ -2618,7 +2629,10 @@ $('#btn-settings').addEventListener('click', openSettings);
 let modalRoute: string | null = null;
 const mFolder = $as('#m-folder', HTMLInputElement);
 const mRecent = $as('#m-recent', HTMLSelectElement);
-const savedAgent = (): string => (stored('ccp.agent') === 'codex' ? 'codex' : 'claude');
+const savedAgent = (): string => {
+  const a = stored('ccp.agent') ?? '';
+  return CLI_AGENTS.some((c) => c.id === a) ? a : 'claude';
+};
 // agent for "Start New Conversation": remembered (newSession.agent in the app); Codex is off when the server says it is not available
 let newAgent = savedAgent();
 function setAgent(a: string, save = true): void {
@@ -2636,18 +2650,23 @@ for (const b of document.querySelectorAll<HTMLElement>('#m-agent [data-agent]'))
   });
 async function loadAgents(): Promise<void> {
   const list = await getJson('/api/agents');
-  const codex = Array.isArray(list) ? (list as Agent[]).find((a) => a.id === 'codex') : undefined;
-  const ok = codex?.available === true;
-  let reason = list === null ? 'This server cannot start Codex.' : 'Codex is not available.';
-  if (has(codex?.reason)) reason = codex.reason;
-  const btn = $as('#m-agent [data-agent="codex"]', HTMLButtonElement);
-  btn.disabled = !ok;
-  btn.title = ok ? 'Start the Codex CLI in this folder' : reason;
+  const notes: string[] = [];
+  for (const { id, tool } of CLI_AGENTS) {
+    const name = AGENT_NAME[id] ?? id;
+    const a = Array.isArray(list) ? (list as Agent[]).find((x) => x.id === id) : undefined;
+    const ok = a?.available === true;
+    let reason = list === null ? `This server cannot start ${name}.` : `${name} is not available.`;
+    if (has(a?.reason)) reason = a.reason;
+    const btn = $as(`#m-agent [data-agent="${id}"]`, HTMLButtonElement);
+    btn.disabled = !ok;
+    btn.title = ok ? `Start ${tool} in this folder` : reason;
+    if (!ok) notes.push(`${name}: ${reason}`);
+    // the agent is off: use Claude Code now, but keep the saved choice for later
+    if (!ok && newAgent === id) setAgent('claude', false);
+  }
   const note = $('#m-agent-note');
-  note.textContent = ok ? '' : `Codex: ${reason}`;
-  note.classList.toggle('hidden', ok);
-  // Codex off: use Claude Code now, but keep the saved choice for later
-  if (!ok && newAgent === 'codex') setAgent('claude', false);
+  note.textContent = notes.join(' ');
+  note.classList.toggle('hidden', notes.length === 0);
 }
 setAgent(newAgent, false);
 let histSel: HistoryEntry | null = null; // the selected row's history item
@@ -2754,7 +2773,7 @@ function historyRow(box: HTMLElement, h: HistoryEntry, i: number, isOpen: boolea
   const when = new Date(h.mtime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
   const title = (has(h.title) ? h.title : (h.first ?? '')).slice(0, 120) + (isOpen ? '   (open in panel)' : '');
   row.innerHTML =
-    `<div class="hist-c" role="gridcell"><div class="hist-t"><span class="pill agent">${agentOf(h) === 'codex' ? 'Codex' : 'Claude Code'}</span><span class="ht">${esc(title)}</span></div>` +
+    `<div class="hist-c" role="gridcell"><div class="hist-t"><span class="pill agent">${agentOf(h) === 'claude' ? 'Claude Code' : agentName(h)}</span><span class="ht">${esc(title)}</span></div>` +
     `<div class="hist-s">${esc(h.first)}</div></div><div class="hist-w" role="gridcell">${esc(when)}</div>`;
   row.addEventListener('click', () => {
     for (const r of box.querySelectorAll('.hist.sel')) r.classList.remove('sel');

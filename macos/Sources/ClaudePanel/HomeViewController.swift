@@ -129,7 +129,7 @@ final class HomeViewController: NSViewController {
         card.setAccessibilityIdentifier("home.needs.\(s.name)")
         let dot = StatusDot(); dot.state = .needs
         let name = label(s.name, size: 13, weight: .semibold)
-        let q = label(s.question.isEmpty ? "\(s.isCodex ? "Codex" : "Claude") is waiting for your choice." : s.question, size: 12, color: .secondaryLabelColor, lines: 2)
+        let q = label(s.question.isEmpty ? "\(s.agentName) is waiting for your choice." : s.question, size: 12, color: .secondaryLabelColor, lines: 2)
         let buttons = NSStackView()
         buttons.spacing = 6
         buttons.translatesAutoresizingMaskIntoConstraints = false

@@ -594,7 +594,7 @@ function screen1(): string {
   const me = thisComputer();
   return `<p class="kicker stepk">Step 1 of 5</p>
       <h2>Which computers do you use?</h2>
-      <p class="lead">Add every computer where you use Claude Code or Codex. This computer is already on the list.</p>
+      <p class="lead">Add every computer where you use Claude Code, Codex or oh-my-pi. This computer is already on the list.</p>
       <div class="stack" id="devlist">
         <div class="box row"><div class="ico on">${glyph(me.os)}</div><div class="grow"><div class="dname">${esc(me.name)}</div><div class="dmeta">${esc(OS[me.os])}</div></div><span class="pill ok">This computer</span></div>
         ${others()
@@ -1133,7 +1133,7 @@ function outRow(r: OutsideRow): string {
   else if (!r.ok) msg = `<div class="msg bad">${esc(r.problem)}</div>`;
   else if (r.move === 'attach') msg = `<div class="msg muted">${esc(r.moveText)}</div>`;
   return `<div class="item"><div class="ico">${glyph('session')}</div>
-      <div class="grow"><div class="dname">${esc(r.name)}${r.agent === 'codex' ? ' <span class="pill">Codex</span>' : ''}</div>
+      <div class="grow"><div class="dname">${esc(r.name)}${r.agent === 'codex' ? ' <span class="pill">Codex</span>' : r.agent === 'omp' ? ' <span class="pill">oh-my-pi</span>' : ''}</div>
         ${has(r.title) ? `<div class="dmeta" style="color:var(--text)">${esc(r.title)}</div>` : ''}
         <div class="dmeta">${esc((r.shown ?? '') || r.folder)}. ${r.kind === 'background' ? 'Background job' : esc(r.status)}.</div></div>
       <div class="dact">${act}</div>${msg}</div>`;
@@ -1144,7 +1144,7 @@ function outList(): string {
   if (has(O.error)) return '';
   const rows = O.outside;
   if (rows.length === 0)
-    return '<div class="list"><div class="none"><b>No Claude Code or Codex sessions are open outside the panel</b>Nothing to move. New sessions you start in the panel stay there.</div></div>';
+    return '<div class="list"><div class="none"><b>No Claude Code, Codex or oh-my-pi sessions are open outside the panel</b>Nothing to move. New sessions you start in the panel stay there.</div></div>';
   return `<p class="small muted" style="margin:-4px 0 10px">Moving a session closes it where it runs now and opens the same conversation in the panel. Nothing is lost.</p>
     <div class="list">${rows.map((r) => outRow(r)).join('')}</div>`;
 }

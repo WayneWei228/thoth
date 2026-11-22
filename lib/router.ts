@@ -48,8 +48,9 @@ const DECISION_PROPS = {
       'for new: ids of sessions whose conversation holds background the new session needs (up to 3, may be empty)',
   },
   agent: {
-    enum: ['claude', 'codex'],
-    description: 'for new: which coding agent runs the new session (claude = Claude Code, codex = OpenAI Codex)',
+    enum: ['claude', 'codex', 'omp'],
+    description:
+      'for new: which coding agent runs the new session (claude = Claude Code, codex = OpenAI Codex, omp = oh-my-pi)',
   },
   task: {
     type: 'string',
@@ -57,6 +58,8 @@ const DECISION_PROPS = {
       'for send/new: the request as the session should get it, when the request has words that only choose the agent or session (e.g. "用 codex", "ask Claude to"); same language and meaning, those words removed. Empty when there is nothing to remove.',
   },
 };
+/** A session's agent as the router names it ('claude' for anything else). */
+const agentName = (a: unknown): 'claude' | 'codex' | 'omp' => (a === 'codex' || a === 'omp' ? a : 'claude');
 export const MAX_TASKS = 5;
 export const ROUTER_SCHEMA = JSON.stringify({
   type: 'object',
@@ -93,6 +96,8 @@ export interface PromptOptions {
   /** where new work goes when no session or project folder fits */
   defaultFolder?: string;
   codexOk?: boolean;
+  /** oh-my-pi (omp) is installed */
+  ompOk?: boolean;
   /** the user's computers (lib/device_pick.ts promptDevices); empty = only this Mac */
   devices?: object[];
 }
@@ -105,7 +110,14 @@ export function buildPrompt(
   text: string,
   sessions: RouterSession[],
   folders: string[],
-  { brain = false, localDevice = '', defaultFolder = '', codexOk = true, devices = [] }: PromptOptions = {},
+  {
+    brain = false,
+    localDevice = '',
+    defaultFolder = '',
+    codexOk = true,
+    ompOk = true,
+    devices = [],
+  }: PromptOptions = {},
 ): string {
   const devicesPart = devices.length
     ? `
@@ -130,7 +142,7 @@ ${JSON.stringify(devices)}`
   const sess = sessions.map((s) => ({
     id: s.id,
     name: s.name,
-    agent: s.agent === 'codex' ? 'codex' : 'claude',
+    agent: agentName(s.agent),
     folder: s.folder,
     title: s.title,
     state: s.state,
@@ -139,7 +151,7 @@ ${JSON.stringify(devices)}`
     recent_topics_in_folder: (s.topics ?? []).slice(0, 5),
     queued_messages: s.queued ?? 0,
   }));
-  return `You route a user's request to one of their coding-agent sessions. A session runs Claude Code (agent "claude") or OpenAI Codex (agent "codex"). Each session works in one project folder and has its own conversation.
+  return `You route a user's request to one of their coding-agent sessions. A session runs Claude Code (agent "claude"), OpenAI Codex (agent "codex") or oh-my-pi (agent "omp", also called omp or pi). Each session works in one project folder and has its own conversation.
 
 Sessions:
 ${JSON.stringify(sess, null, 1)}
@@ -166,7 +178,7 @@ Rules:
 - A session is busy when its state is "working" (it is still doing another job) or it has queued_messages >= ${String(BUSY_QUEUE)}. Never "send" to a busy session, even when it matches; the request must not wait for it. Use "new" in that session's folder with a short name, put that session's id FIRST in context_from (plus up to 2 other sessions whose conversation holds background this request needs), and use that session's agent (a busy Codex session gets a new Codex session) unless the request asks for the other agent. Keep confidence as high as the match is clear. The reason says the session is busy (still working, in Chinese "还在工作") and a new session gets its background, in the language of the request.
 - For every "new": put in context_from the ids of up to 3 sessions whose conversation holds background the new session needs for this request (the project, decisions, files). Leave it empty when no session is related.${handoffRule}
 - confidence: 0.0-1.0. Use >= 0.75 only when the match is clear. If your confidence is below 0.75, the action MUST be "ask" (put your best guess first in alternatives).
-- agent: the user can ask for Codex ("用 codex", "让 codex 做", "ask Codex", "with codex") or for Claude. When the request asks for one agent, "send" only to a session of that agent; if none fits, "new" with that agent. For "new", set agent to "codex" only when the request asks for Codex${codexOk ? '' : ' (Codex is not installed on this computer: never choose it)'}; otherwise "claude".
+- agent: the user can ask for Codex ("用 codex", "让 codex 做", "ask Codex", "with codex"), for oh-my-pi ("用 omp", "ask oh-my-pi") or for Claude. When the request asks for one agent, "send" only to a session of that agent; if none fits, "new" with that agent. For "new", set agent to "codex" only when the request asks for Codex${codexOk ? '' : ' (Codex is not installed on this computer: never choose it)'}; set agent to "omp" only when the request asks for oh-my-pi${ompOk ? '' : ' (oh-my-pi is not installed on this computer: never choose it)'}; otherwise "claude".
 - task: when the request says which agent or session should do it ("用 codex 在 X 里新建 a.txt"), give the request without those words ("在 X 里新建 a.txt"), so the session does not read them as part of the task. Otherwise leave task empty.${deviceRule}
 - tasks (several jobs): when the request holds 2 or more SEPARATE jobs (different goals that can be done on their own, for example "fix the login bug in pixelshop, also write a CSV export for yanba, and look up flights to Tokyo"), split it: one item in "tasks" per job, at most ${String(MAX_TASKS)}. Each item is a full routing decision for that job alone, with these same rules (action, target, folder, name, agent, context_from, confidence, reason) and "task" = the text of that job only, taken from the request's own words: the SAME language as the request (an English request gives English task text; never translate), plus what the job needs from the rest of the request (shared words like the project name or "do not use tools"). Find the relevant sessions${brain ? ' and brain results' : ''} for EACH job on its own${brain ? ' (brain_search per job when the sessions here do not show its project)' : ''}. Prefer "new" for a job that fits no session; never "send" two tasks to the same session (give the second one a "new" session in that folder with the first in context_from). Fill the top-level fields too: action and target of the first task, and a reason that says in one sentence into how many tasks the request was split.
 - One job stays one job: steps of the same job ("build X and test it", "fix the bug and then deploy", "do A, then B with A's result"), or one job with details, is NOT split; leave "tasks" empty and use the top-level fields as usual.
@@ -185,6 +197,7 @@ export interface RouterOptions {
   localDevice?: string;
   defaultFolder?: string;
   codexOk?: boolean;
+  ompOk?: boolean;
   devices?: object[];
 }
 
@@ -192,13 +205,28 @@ export function runRouter(
   text: string,
   sessions: RouterSession[],
   folders: string[],
-  { model, brainMcp = null, localDevice = '', defaultFolder = '', codexOk = true, devices = [] }: RouterOptions = {},
+  {
+    model,
+    brainMcp = null,
+    localDevice = '',
+    defaultFolder = '',
+    codexOk = true,
+    ompOk = true,
+    devices = [],
+  }: RouterOptions = {},
 ): Promise<Decision> {
   return new Promise((resolve, reject) => {
     // sonnet by default (the user's choice when the brain tools were added); CC_ROUTER_MODEL overrides
     const args = [
       '-p',
-      buildPrompt(text, sessions, folders, { brain: Boolean(brainMcp), localDevice, defaultFolder, codexOk, devices }),
+      buildPrompt(text, sessions, folders, {
+        brain: Boolean(brainMcp),
+        localDevice,
+        defaultFolder,
+        codexOk,
+        ompOk,
+        devices,
+      }),
       '--model',
       (model ?? '') || (process.env['CC_ROUTER_MODEL'] ?? '') || 'sonnet',
       '--output-format',
@@ -300,7 +328,7 @@ export function splitTasks(d: Decision | null | undefined, sessions: RouterSessi
         else if (s) name = `${s.name ?? 'undefined'} 2`;
         x.name = name;
         x.context_from = [...new Set([target, ...(x.context_from ?? [])])];
-        if (!ne(x.agent) && s) x.agent = s.agent === 'codex' ? 'codex' : 'claude';
+        if (!ne(x.agent) && s) x.agent = agentName(s.agent);
         x.target = '';
       } else sent.add(x.target);
     }

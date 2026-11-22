@@ -292,6 +292,37 @@ function codexCheck(o: string, env: NodeJS.ProcessEnv): Check {
   };
 }
 
+function ompCheck(o: string, env: NodeJS.ProcessEnv): Check {
+  // oh-my-pi is optional like Codex: needed only to start oh-my-pi sessions (lib/omp.ts).
+  const omp = which('omp', env);
+  const dir = (env['PI_CODING_AGENT_DIR'] ?? '') || path.join(os.homedir(), '.omp', 'agent');
+  const keys = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY'];
+  const auth = keys.some((k) => ne(env[k])) || fs.existsSync(path.join(dir, 'agent.db'));
+  let cause = '';
+  let fix = '';
+  if (!ne(omp)) {
+    cause = 'oh-my-pi is not installed. The panel works without it; you need it only to start oh-my-pi sessions.';
+    fix = 'Install it, then run omp once and sign in:   curl -fsSL https://omp.sh/install | sh';
+  } else if (!auth) {
+    cause = 'oh-my-pi is installed but not signed in, so oh-my-pi sessions cannot start.';
+    fix = 'Run omp once and sign in to a provider.';
+  }
+  let actions: { actions?: Action[] } = {};
+  if (o === 'macos' && !ne(omp))
+    actions = { actions: [{ id: 'install-omp', label: 'Install oh-my-pi', note: 'opens Terminal with the command' }] };
+  else if (o === 'macos' && !auth)
+    actions = { actions: [{ id: 'omp-login', label: 'Sign in to oh-my-pi', note: 'opens Terminal with omp' }] };
+  return {
+    id: 'omp',
+    title: 'oh-my-pi (optional)',
+    optional: true,
+    ok: ne(omp) && auth,
+    cause,
+    fix,
+    ...actions,
+  };
+}
+
 function firewallCheck(blocked: boolean): Check {
   return {
     id: 'firewall',
@@ -367,6 +398,7 @@ export function checks({
       : {}),
   });
   out.push(codexCheck(o, env));
+  out.push(ompCheck(o, env));
   const py = ne(which('python3', env));
   out.push({
     id: 'python3',

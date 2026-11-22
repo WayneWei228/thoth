@@ -20,6 +20,7 @@ import * as Commands from './lib/commands.ts';
 import { TranscriptFile, ChatRevisions, wasSent, wasSentFile, pendingEchoes } from './lib/chat.ts';
 import { claudeArgs, stateHooks } from './lib/claude_args.ts';
 import * as Codex from './lib/codex.ts';
+import * as Omp from './lib/omp.ts';
 import * as Copies from './lib/copies.ts';
 import * as DevicePick from './lib/device_pick.ts';
 import * as Devices from './lib/devices.ts';
@@ -88,9 +89,11 @@ const fail = (message: string, status = 400, extra?: unknown): ActionError =>
   Object.assign(new Error(message), { status, ...(extra === undefined ? {} : { extra }) });
 
 const INST = makeInstance();
-type Agent = 'claude' | 'codex';
-const AGENTS = new Set(['claude', 'codex']);
-const agentOf = (a: unknown): Agent => (a === 'codex' ? 'codex' : 'claude');
+type Agent = 'claude' | 'codex' | 'omp';
+const AGENTS = new Set(['claude', 'codex', 'omp']);
+const agentOf = (a: unknown): Agent => (a === 'codex' || a === 'omp' ? a : 'claude');
+/** The agent's name for people. */
+const AGENT_LABEL: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi' };
 const PORT = INST.port;
 const BRAIN_PORT = Number(env('CC_BRAIN_PORT') || 7879);
 const HOST = '127.0.0.1';
@@ -212,7 +215,7 @@ async function createWindow({
     ['@created', String(Math.floor(Date.now() / 1000))],
     ...(sid ? [['@sid', sid] as [string, string]] : []),
     ...(mcp === 'brain' ? [['@mcp', 'brain'] as [string, string]] : []),
-    ...(agent === 'codex' ? [['@agent', 'codex'] as [string, string]] : []),
+    ...(agent === 'claude' ? [] : [['@agent', agent] as [string, string]]),
   ];
   const winEnv = wslWindowEnv();
   const out = await tmux([
@@ -297,8 +300,24 @@ async function startCodex(id: string, sid: string): Promise<void> {
   await tmux(['send-keys', '-t', id, '-l', '--', Codex.command(isUuid(sid) ? sid : '', brain, hooks)]);
   await tmux(['send-keys', '-t', id, 'Enter']);
 }
+// oh-my-pi in a panel window (lib/omp.ts): the panel's extension (lib/omp_extension.ts) sends the
+// state events and gives the brain's prompt hook and MCP tools. omp writes its session file with the
+// first message; the extension's SessionStart names it before that; @started lets poll() find it when that event is lost.
+async function startOmp(id: string, sid: string): Promise<void> {
+  const brain = env('CC_PANEL_NO_BRAIN') ? null : brainSessionFiles();
+  const hookUrl = env('CC_PANEL_NO_HOOKS') ? '' : `http://${HOST}:${String(PORT)}/api/hook`;
+  await tmux(['set-option', '-w', '-t', id, '@started', String(Date.now())]);
+  // the queue types nothing into this window until the extension's SessionStart (lib/hookstate.ts)
+  if (hookUrl) startGate.starting(id);
+  await tmux(['send-keys', '-t', id, 'C-u']);
+  await tmux(['send-keys', '-t', id, '-l', '--', Omp.command(isUuid(sid) ? sid : '', brain, hookUrl)]);
+  await tmux(['send-keys', '-t', id, 'Enter']);
+}
 function startAgent(id: string, sid: string, agent: unknown): Promise<void> {
-  return agentOf(agent) === 'codex' ? startCodex(id, sid) : startClaude(id, sid);
+  const a = agentOf(agent);
+  if (a === 'codex') return startCodex(id, sid);
+  if (a === 'omp') return startOmp(id, sid);
+  return startClaude(id, sid);
 }
 
 // After a restart of the Mac (no tmux session yet): build the windows again and resume the
@@ -462,6 +481,15 @@ async function scanElsewhere(): Promise<void> {
   } catch {
     /* ps/lsof failed */
   }
+  // oh-my-pi sessions open outside the panel (a terminal): rec.agent = 'omp'
+  try {
+    // the panel's own omp sessions are never guessed for an outside process
+    const claimed = new Set(snapshot.sessions.filter((x) => x.agent === 'omp' && isUuid(x.sid)).map((x) => x.sid));
+    for (const r of Omp.outsideRecords(inPanel, { claimed }))
+      if (!elsewhere.has(r.sessionId)) elsewhere.set(r.sessionId, { ...r });
+  } catch {
+    /* ps/lsof failed */
+  }
 }
 
 // Move a conversation that is open outside the panel into window `id` (user decision,
@@ -491,7 +519,7 @@ async function migrateHere(id: string, sid: string): Promise<boolean> {
   if (alive(plan.pid)) {
     starting.delete(id);
     throw new Error(
-      `The other ${rec?.agent === 'codex' ? 'Codex' : 'Claude'} (pid ${String(plan.pid)}) did not stop; close it there and try again`,
+      `The other ${AGENT_LABEL[agentOf(rec?.agent)]} (pid ${String(plan.pid)}) did not stop; close it there and try again`,
     );
   }
   elsewhere.delete(sid);
@@ -703,6 +731,12 @@ function sessionsOut(): Omit<Snapshot, 'sessions'> & { sessions: object[] } & Re
   return { ...snapshot, ...extra, sessions: merged };
 }
 const prevState = new Map<string, string>();
+// window id -> the menu a poll saw (question and labels) and since when (ms): choose waits until an
+// omp menu is old enough to take an Enter (OMP_MENU_GUARD_MS)
+const menuSince = new Map<string, { key: string; at: number }>();
+const OMP_MENU_GUARD_MS = 500;
+const menuKey = (p: { question: string; options: { label: string }[] }): string =>
+  `${p.question}|${p.options.map((o) => o.label).join('|')}`;
 
 // ---------- hook state (lib/hookstate.ts) ----------
 // window id -> { state, at, sid } from the last hook event. Saved in the state folder, so a server
@@ -768,6 +802,8 @@ async function onHook(event: string, pane: string, payload: HookPayload): Promis
   if (!id) id = ((await tmux(['display-message', '-p', '-t', pane, '#{window_id}'])) ?? '').trim();
   if (!/^@\d+$/.test(id)) return;
   startGate.hook(id, event);
+  // oh-my-pi's extension names its session file (lib/omp.ts noteFile: no search for it later)
+  if (event === 'SessionStart') Omp.noteFile(asText(payload['session_id']), asText(payload['transcript_path']));
   if (event === 'UserPromptSubmit') {
     // Claude got the prompt; its prompt hooks run now (the brain's takes seconds)
     const e = (echoes.get(id) ?? []).find((x) => x.phase === 'sending');
@@ -819,6 +855,13 @@ async function poll(): Promise<void> {
       .filter((c) => c[11] === 'codex' && isUuid(c[6]))
       .map((c) => c[6] ?? ''),
   );
+  // the same for oh-my-pi windows
+  const ompClaimed = new Set(
+    rows
+      .map((r) => r.split('\t'))
+      .filter((c) => c[11] === 'omp' && isUuid(c[6]))
+      .map((c) => c[6] ?? ''),
+  );
   for (const row of rows) {
     const [
       id = '',
@@ -851,9 +894,7 @@ async function poll(): Promise<void> {
     const running = paneRunning(cmd, panePid, paneSid, SHELLS);
     const screen = (await tmux(['capture-pane', '-p', '-J', '-t', id, '-S', '-200'])) ?? '';
     const parsed: ScreenParse = running
-      ? agent === 'codex'
-        ? Codex.parseScreen(screen)
-        : parseScreen(screen)
+      ? screenOf(agent).parse(screen)
       : { state: 'stopped', last: '', options: [], question: '' };
     let state = parsed.state;
     let last = parsed.last;
@@ -878,6 +919,25 @@ async function poll(): Promise<void> {
           await tmux(['set-option', '-w', '-t', id, '@sid', found]);
           sid = found;
           codexClaimed.add(found);
+        }
+      }
+    } else if (agent === 'omp') {
+      // an omp window: the extension's SessionStart names the session (at start, and again after
+      // /new or /resume inside omp, so the window follows it); without it, the session file that
+      // omp wrote in this folder after the window started
+      const hr = hookRecs.get(id);
+      if (running && hr && isUuid(hr.sid) && hr.sid !== sid && !ompClaimed.has(hr.sid)) {
+        await tmux(['set-option', '-w', '-t', id, '@sid', hr.sid]);
+        ompClaimed.delete(sid);
+        sid = hr.sid;
+        ompClaimed.add(hr.sid);
+      }
+      if (running && !isUuid(sid) && Number(started)) {
+        const found = Omp.discover(folder, Number(started), ompClaimed);
+        if (found) {
+          await tmux(['set-option', '-w', '-t', id, '@sid', found]);
+          sid = found;
+          ompClaimed.add(found);
         }
       }
     } else {
@@ -911,7 +971,12 @@ async function poll(): Promise<void> {
         rec = null;
       }
       // another session in this window (a record of the id this conversation was continued from still counts)
-      if (rec && has(rec.sid) && isUuid(sid) && !sameConversation(path.join(PROJECTS, slugOf(folder)), rec.sid, sid))
+      if (
+        rec &&
+        has(rec.sid) &&
+        isUuid(sid) &&
+        (agent === 'claude' ? !sameConversation(path.join(PROJECTS, slugOf(folder)), rec.sid, sid) : rec.sid !== sid)
+      )
         rec = null;
       hooked = !!rec && rec.state !== 'stopped';
       state = HookState.combine({
@@ -927,7 +992,8 @@ async function poll(): Promise<void> {
       if (state === 'needs' && rec?.ask) ask = { tool: asText(rec.ask.tool), detail: asText(rec.ask.detail) };
     }
     const blocked = isBlocked({ running, sid }, elsewhere);
-    const tinfo: TInfo | null = agent === 'codex' ? Codex.info(sid) : transcriptInfo(folder, sid);
+    const tinfo: TInfo | null =
+      agent === 'codex' ? Codex.info(sid) : agent === 'omp' ? Omp.info(sid) : transcriptInfo(folder, sid);
     // Codex: a turn that its record says is still running is "working", even when the screen
     // shows no spinner for a moment (record written in the last 30 minutes, so a crash cannot pin it)
     // (only without hooks: with hooks, Stop and Interrupt say when the turn ends)
@@ -944,7 +1010,7 @@ async function poll(): Promise<void> {
     }
     if (tinfo && (!last || !running)) last = tinfo.reply || last;
     let waits: Waits | null = null;
-    if (state === 'idle' && !blocked && agent !== 'codex') waits = await waitsOf(id, screen, tinfo);
+    if (state === 'idle' && !blocked && agent === 'claude') waits = await waitsOf(id, screen, tinfo);
     else boxSeen.delete(id); // a box seen again later starts its SETTLE_MS again
     sessions.push({
       id,
@@ -970,9 +1036,14 @@ async function poll(): Promise<void> {
       ...(waits ? { waits } : {}),
     });
     prevState.set(id, state);
+    if (parsed.options.length) {
+      const key = menuKey(parsed);
+      if (menuSince.get(id)?.key !== key) menuSince.set(id, { key, at: Date.now() });
+    } else menuSince.delete(id);
   }
   startGate.keep(new Set(sessions.map((x) => x.id)), listedAt);
   for (const k of boxSeen.keys()) if (!sessions.some((x) => x.id === k)) boxSeen.delete(k);
+  for (const k of menuSince.keys()) if (!sessions.some((x) => x.id === k)) menuSince.delete(k);
   snapshot = {
     sessions,
     ts: Date.now(),
@@ -1096,7 +1167,7 @@ async function flushPending(): Promise<void> {
           ? { status: 'sent' }
           : {
               status: 'error',
-              error: `The message was typed but ${s.agent === 'codex' ? 'Codex' : 'Claude'} did not take it; press Enter in the session`,
+              error: `The message was typed but ${AGENT_LABEL[agentOf(s.agent)]} did not take it; press Enter in the session`,
             },
       );
     }
@@ -1123,10 +1194,30 @@ interface ScreenReader {
   parse: (screen: string) => ScreenParse;
   box: (screen: string) => string;
 }
-const screenOf = (agent: unknown): ScreenReader =>
-  agentOf(agent) === 'codex'
-    ? { parse: Codex.parseScreen, box: Codex.inputBoxText }
-    : { parse: parseScreen, box: inputBoxText };
+const screenOf = (agent: unknown): ScreenReader => {
+  const a = agentOf(agent);
+  if (a === 'codex') return { parse: Codex.parseScreen, box: Codex.inputBoxText };
+  if (a === 'omp') return { parse: Omp.parseScreen, box: Omp.inputBoxText };
+  return { parse: parseScreen, box: inputBoxText };
+};
+/** After a paste into omp: a very long paste opens omp's "Pasted N lines" question, whose default
+ * attaches the text as a block; Esc pastes it inline (the whole text is sent as typed). Waits until
+ * the question shows (then Esc) or the box has held text for two looks in a row (at most 2 s). */
+async function ompAfterPaste(id: string, text: string): Promise<void> {
+  if (Paste.inputMethod(text, 'omp') !== 'paste') return;
+  let seen = 0;
+  for (const end = Date.now() + 2000; Date.now() < end;) {
+    const screen = (await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '';
+    if (Omp.pasteDialog(screen)) {
+      await tmux(['send-keys', '-t', id, 'Escape']);
+      await sleep(250);
+      return;
+    }
+    seen = Omp.inputBoxText(screen) ? seen + 1 : 0;
+    if (seen >= 2) return;
+    await sleep(150);
+  }
+}
 async function screenState(id: string, agent: unknown): Promise<string> {
   return screenOf(agent).parse((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '').state;
 }
@@ -1138,8 +1229,10 @@ async function typeMessage(id: string, text: string, agent: Agent = 'claude'): P
   // always: a copy typed while Claude was starting can still be on its way to the box, which then
   // looks empty here, and the two copies joined ("/context/context" was no command any more;
   // a test run, 2026-11-17). Keys arrive in order, so the C-u also clears that late copy.
-  if (agentOf(agent) !== 'codex' || boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '')) {
-    await tmux(['send-keys', '-t', id, 'C-u']);
+  // Codex and omp: only when the box has text. omp: Ctrl-C empties the whole box (C-u only its
+  // line); on an empty box it would start omp's "press again to exit".
+  if (agentOf(agent) === 'claude' || boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '')) {
+    await tmux(['send-keys', '-t', id, agentOf(agent) === 'omp' ? 'C-c' : 'C-u']);
   }
   await typeText(id, one, agentOf(agent));
   // A brand-new Claude draws its input box before it reads keys: the typed text shows up
@@ -1150,6 +1243,12 @@ async function typeMessage(id: string, text: string, agent: Agent = 'claude'): P
   let echoed = false;
   while (Date.now() - typedAt < 10000) {
     const screen = (await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '';
+    // omp asks how to attach a very long paste: Esc pastes it inline (the whole text is sent)
+    if (agentOf(agent) === 'omp' && Omp.pasteDialog(screen)) {
+      await tmux(['send-keys', '-t', id, 'Escape']);
+      await sleep(200);
+      continue;
+    }
     if (parse(screen).state === 'needs') return 'menu';
     if (boxText(screen)) {
       echoed = true;
@@ -1166,7 +1265,7 @@ async function typeMessage(id: string, text: string, agent: Agent = 'claude'): P
   // trying for about 15 s with growing waits.
   // A Claude Code command can open its own dialog (/model, /resume): a menu right after the Enter
   // is the command's answer. The command was sent; typing it again later would run it twice.
-  const command = agentOf(agent) !== 'codex' && Commands.parse(text) !== null;
+  const command = agentOf(agent) === 'claude' && Commands.parse(text) !== null;
   let pressed = false;
   for (const wait of [700, 1000, 1500, 2000, 2500, 3000, 3000]) {
     if ((await screenState(id, agent)) === 'needs') return Commands.menuAfterEnter({ command, pressed, echoed });
@@ -1551,7 +1650,7 @@ setTimeout(() => {
 const IS_WSL = isWsl();
 const beat = {
   projects: { at: 0, key: '\u0000', list: [] as Heartbeat.Project[] },
-  tools: { at: 0, claude: false, codex: false },
+  tools: { at: 0, claude: false, codex: false, omp: false },
   pause: null as Heartbeat.Pause | null,
   lastLog: '',
   /** WSL: the last Windows power state and when it was read (WslHost.AC_EVERY_MS) */
@@ -1624,10 +1723,10 @@ async function onAcPower(): Promise<boolean | null> {
   beat.winAc = { at: now, onAc: WslHost.onAcFromBattery(await runPower(cmd, args, WslHost.TIMEOUT_MS)) };
   return beat.winAc.onAc;
 }
-/** Is the codex CLI there? Async (never blocks the server, unlike Codex.availability). */
-function codexInstalled(): Promise<boolean> {
+/** Is the codex (or omp) CLI there? Async (never blocks the server, unlike Codex.availability). */
+function cliInstalled(bin: 'codex' | 'omp'): Promise<boolean> {
   return new Promise((resolve) => {
-    execFile('codex', ['--version'], { timeout: 10_000 }, (e) => {
+    execFile(bin, ['--version'], { timeout: 10_000 }, (e) => {
       resolve(!e);
     });
   });
@@ -1652,7 +1751,12 @@ async function sendHeartbeat(now: number = Date.now()): Promise<void> {
   if (scanKey !== null)
     beat.projects = { at: now, key: scanKey, list: Heartbeat.findProjects(HOME, [...new Set(folders)]) };
   if (now - beat.tools.at > 5 * 60_000) {
-    beat.tools = { at: now, claude: Setup.which('claude') !== null, codex: await codexInstalled() };
+    beat.tools = {
+      at: now,
+      claude: Setup.which('claude') !== null,
+      codex: await cliInstalled('codex'),
+      omp: await cliInstalled('omp'),
+    };
   }
   const hb = Heartbeat.build({
     role: setupState()['role'],
@@ -1663,6 +1767,7 @@ async function sendHeartbeat(now: number = Date.now()): Promise<void> {
     projects: beat.projects.list,
     claude: beat.tools.claude,
     codex: beat.tools.codex,
+    omp: beat.tools.omp,
     version: THOTH_VERSION,
     commit: OWN_BUILD.commit,
     os: Setup.thisSystem(IS_WSL),
@@ -1727,7 +1832,7 @@ async function handoffRoute(rid: string, device: string, sid: string, text: stri
             folder: hereCwd,
             sid: hereSid,
             name: (asText(here['title']) || path.basename(hereCwd)).slice(0, 30),
-            agent: here['agent'] === 'codex' ? 'codex' : 'claude',
+            agent: agentOf(here['agent']),
           })
         ).id;
     await poll();
@@ -1912,8 +2017,8 @@ async function withBackground(text: string, sources: Session[]): Promise<{ messa
     folder: s.folder,
     dialogue: !isUuid(s.sid)
       ? []
-      : s.agent === 'codex'
-        ? codexDialogue(s.sid)
+      : s.agent === 'codex' || s.agent === 'omp'
+        ? cliDialogue(s.agent, s.sid)
         : Brief.readDialogue(path.join(PROJECTS, slugOf(s.folder), s.sid + '.jsonl')),
   }));
   const brief = await Brief.runBrief(text, withDialogue);
@@ -1922,10 +2027,10 @@ async function withBackground(text: string, sources: Session[]): Promise<{ messa
   return { message: Brief.withBrief(text, brief, briefFrom), briefFrom };
 }
 
-/** The recent user/assistant turns of a Codex session, for a brief ({role, text}[], like Brief.readDialogue). */
-function codexDialogue(sid: string): Brief.Turn[] {
-  return Codex.chat(sid, 40)
-    .items.map((it) => ({
+/** The recent user/assistant turns of a Codex or omp session, for a brief ({role, text}[], like Brief.readDialogue). */
+function cliDialogue(agent: 'codex' | 'omp', sid: string): Brief.Turn[] {
+  return (agent === 'omp' ? Omp.chat(sid, 40) : Codex.chat(sid, 40)).items
+    .map((it) => ({
       role: it.role,
       text:
         it.role === 'user'
@@ -1958,8 +2063,9 @@ async function runDecision(
   prefs: NewSessionPrefs = {},
 ): Promise<void> {
   let text = textIn;
-  // the router picks the agent for a new session (Codex only when the request asks for it)
-  let newAgent: string = d.agent === 'codex' && Codex.availability().available ? 'codex' : 'claude';
+  // the router picks the agent for a new session (Codex or omp only when the request asks for it)
+  let newAgent: string = d.agent === 'codex' || d.agent === 'omp' ? d.agent : 'claude';
+  if (!agentAvailable(newAgent)) newAgent = 'claude';
   // no agent given for the overflow of a busy session: keep that session's agent
   if (!has(d.agent) && d.action === 'new') {
     const busy = (d.context_from ?? [])
@@ -1967,7 +2073,7 @@ async function runDecision(
       .find(
         (x) => x !== undefined && x.folder === d.folder && router.isBusy(x, queuedCount(x.id), startGate.waiting(x.id)),
       );
-    if (busy?.agent === 'codex' && Codex.availability().available) newAgent = 'codex';
+    if (busy && busy.agent !== 'claude' && agentAvailable(busy.agent)) newAgent = busy.agent;
   }
   // the request without the words that only chose the agent ("用 codex …"): a Codex session
   // took "用 codex" as "start the Codex CLI" (a test run, 2026-11-10)
@@ -2177,6 +2283,7 @@ function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
           localDevice: LOCAL_DEVICE,
           defaultFolder: defaultFolder(),
           codexOk: Codex.availability().available,
+          ompOk: Omp.availability().available,
           devices: brain ? DevicePick.promptDevices(LOCAL_DEVICE, brainDevices) : [],
         },
       );
@@ -2307,18 +2414,34 @@ function requireCodex(): void {
   const a = Codex.availability();
   if (!a.available) throw fail(a.reason ?? '');
 }
+function requireOmp(): void {
+  const a = Omp.availability();
+  if (!a.available) throw fail(a.reason ?? '');
+}
+/** Throws when the agent's CLI is not installed (Claude Code always counts as there). */
+function requireAgent(agent: unknown): void {
+  if (agentOf(agent) === 'codex') requireCodex();
+  if (agentOf(agent) === 'omp') requireOmp();
+}
+function agentAvailable(agent: unknown): boolean {
+  const a = agentOf(agent);
+  if (a === 'codex') return Codex.availability().available;
+  if (a === 'omp') return Omp.availability().available;
+  return true;
+}
 /** The coding agents this panel can start (GET /api/agents). */
 function agentsView(): object[] {
-  const c = Codex.availability();
+  const view = (id: string, name: string, c: Codex.Availability): object => ({
+    id,
+    name,
+    available: c.available,
+    ...(has(c.reason) ? { reason: c.reason } : {}),
+    ...(has(c.version) ? { version: c.version } : {}),
+  });
   return [
     { id: 'claude', name: 'Claude Code', available: true },
-    {
-      id: 'codex',
-      name: 'Codex',
-      available: c.available,
-      ...(has(c.reason) ? { reason: c.reason } : {}),
-      ...(has(c.version) ? { version: c.version } : {}),
-    },
+    view('codex', 'Codex', Codex.availability()),
+    view('omp', 'oh-my-pi', Omp.availability()),
   ];
 }
 
@@ -2365,7 +2488,7 @@ interface HistoryItem {
   first: string;
   agent: string;
 }
-/** Claude Code and Codex conversations of a folder, newest first (each item has `agent`). */
+/** Claude Code, Codex and omp conversations of a folder, newest first (each item has `agent`). */
 function history(folder: string): HistoryItem[] {
   let codex: HistoryItem[];
   try {
@@ -2373,7 +2496,13 @@ function history(folder: string): HistoryItem[] {
   } catch {
     codex = [];
   }
-  return [...claudeHistory(folder).map((h) => ({ ...h, agent: 'claude' })), ...codex]
+  let omp: HistoryItem[];
+  try {
+    omp = Omp.history(folder);
+  } catch {
+    omp = [];
+  }
+  return [...claudeHistory(folder).map((h) => ({ ...h, agent: 'claude' })), ...codex, ...omp]
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, 30);
 }
@@ -2707,7 +2836,7 @@ async function setupOutsideView(): Promise<object> {
   }
   const titleOf = (folder: string, sid: string): string => {
     try {
-      const t = transcriptInfo(folder, sid) ?? Codex.info(sid);
+      const t = transcriptInfo(folder, sid) ?? Codex.info(sid) ?? Omp.info(sid);
       return t ? t.title || t.prompt : '';
     } catch {
       return '';
@@ -2859,17 +2988,18 @@ async function newSession({
   if (agent !== undefined && agent !== null && agent !== '' && !AGENTS.has(asText(agent)))
     throw new Error('Unknown agent');
   const label = (asText(name) || path.basename(folder)).slice(0, 30);
-  if (agentOf(agent) === 'codex') {
-    // a Codex conversation already open in the panel: show that window instead of a second copy
-    requireCodex();
+  const cli = agentOf(agent);
+  if (cli !== 'claude') {
+    // a Codex / omp conversation already open in the panel: show that window instead of a second copy
+    requireAgent(cli);
     if (sidText) {
       await poll();
-      const open = snapshot.sessions.find((x) => x.sid === sidText && x.agent === 'codex' && x.running);
+      const open = snapshot.sessions.find((x) => x.sid === sidText && x.agent === cli && x.running);
       if (open) return { id: open.id, already: true };
       // the conversation is open outside the panel: stop it there first, then resume it here
       await scanElsewhere();
       const out = elsewhere.get(sidText);
-      if (out?.agent === 'codex') {
+      if (out?.agent === cli) {
         try {
           process.kill(out.pid, 'SIGTERM');
         } catch {
@@ -2877,17 +3007,19 @@ async function newSession({
         }
         for (let i = 0; i < 50 && alive(out.pid); i++) await sleep(200);
         if (alive(out.pid))
-          throw new Error(`The other Codex (pid ${String(out.pid)}) did not stop; close it there and try again`);
+          throw new Error(
+            `The other ${AGENT_LABEL[cli]} (pid ${String(out.pid)}) did not stop; close it there and try again`,
+          );
         elsewhere.delete(sidText);
       }
-      const stopped = snapshot.sessions.find((x) => x.sid === sidText && x.agent === 'codex');
+      const stopped = snapshot.sessions.find((x) => x.sid === sidText && x.agent === cli);
       if (stopped) {
         await tmux(['send-keys', '-t', stopped.id, 'C-l']);
-        await startCodex(stopped.id, sidText);
+        await startAgent(stopped.id, sidText, cli);
         return { id: stopped.id };
       }
     }
-    const id = await createWindow({ name: label, folder, sid: sidText, run: true, agent: 'codex' });
+    const id = await createWindow({ name: label, folder, sid: sidText, run: true, agent: cli });
     return { id };
   }
   if (sidText) await scanElsewhere();
@@ -3289,6 +3421,10 @@ const actions: Record<string, Action> = {
       requireCodex();
       if (!has(Codex.rolloutFile(sid))) throw new Error(`No Codex conversation ${sid} in ~/.codex/sessions`);
     }
+    if (agent === 'omp') {
+      requireOmp();
+      if (!has(Omp.sessionFile(sid))) throw new Error(`No oh-my-pi conversation ${sid} in ~/.omp/agent/sessions`);
+    }
     if (typeof folder !== 'string' || !folder || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory())
       throw new Error('Folder not found');
     const outside = Number(pid);
@@ -3298,7 +3434,7 @@ const actions: Record<string, Action> = {
     if (s?.running === true) return { id: s.id, already: true };
     let id = s?.id;
     if (!has(id)) {
-      const info = agent === 'codex' ? Codex.info(sid) : transcriptInfo(folder, sid);
+      const info = agent === 'codex' ? Codex.info(sid) : agent === 'omp' ? Omp.info(sid) : transcriptInfo(folder, sid);
       const label = (asText(name) || (info ? info.title : '') || path.basename(folder)).slice(0, 30);
       id = await createWindow({ name: label, folder, sid, run: false, agent });
     }
@@ -3330,7 +3466,7 @@ const actions: Record<string, Action> = {
     }
     if (agent !== undefined && agent !== null && agent !== '') {
       if (typeof agent !== 'string' || !AGENTS.has(agent)) throw new Error('Unknown agent');
-      if (agent === 'codex') requireCodex();
+      requireAgent(agent);
       prefs.agent = agent;
     }
     return { routeId: route(text, truthy(dry), prefs) };
@@ -3342,7 +3478,7 @@ const actions: Record<string, Action> = {
     if (!id) {
       const folder = asText(folderIn) || defaultFolder(); // "New session" without a folder choice
       if (!fs.existsSync(folder)) throw new Error('Folder not found');
-      if (agentOf(agent) === 'codex') requireCodex();
+      requireAgent(agent);
       id = await createWindow({
         name: taskName(asText(name) || r.newName, r.text),
         folder,
@@ -3372,7 +3508,8 @@ const actions: Record<string, Action> = {
     if (id) {
       const s = snapshot.sessions.find((x) => x.id === id);
       if (!s) throw new Error('No such session');
-      if (agentOf(s.agent) === 'codex') throw new Error('Claude Code commands do not run in a Codex session');
+      if (agentOf(s.agent) !== 'claude')
+        throw new Error(`Claude Code commands do not run in a ${AGENT_LABEL[agentOf(s.agent)]} session`);
       name = s.name;
     } else {
       folder = asText(folderIn) || defaultFolder();
@@ -3438,7 +3575,17 @@ const actions: Record<string, Action> = {
       await tmux(['send-keys', '-t', s.id, key]);
       await sleep(40);
     }
+    // omp ignores an Enter that comes right after its menu appears (under 0.3 s, so a typed-ahead
+    // Enter cannot approve a tool; arrows are not held back): wait until the menu a poll first saw
+    // is old enough. One Enter only: a second one could approve a new, unseen menu that looks the same.
+    if (agentOf(s.agent) === 'omp') {
+      const seen = menuSince.get(s.id);
+      const age = seen?.key === menuKey(s) ? Date.now() - seen.at : 0;
+      await sleep(Math.max(0, OMP_MENU_GUARD_MS - age));
+    }
     await tmux(['send-keys', '-t', s.id, 'Enter']);
+    // the next menu gets its full wait even when it looks the same as this one
+    menuSince.delete(s.id);
     pollSoon(300);
     return {};
   },
@@ -3475,6 +3622,7 @@ const actions: Record<string, Action> = {
         (echoes.get(id) ?? []).filter((x) => x !== echo),
       );
     HookState.checkTyped(typed);
+    if (agentOf(target?.agent) === 'omp') await ompAfterPaste(id, full);
     await sleep(80);
     await tmux(['send-keys', '-t', id, 'Enter']);
     return {};
@@ -3597,6 +3745,7 @@ function chatFor(win: string): Chat | null {
   if (!s) return null;
   if (!isUuid(s.sid)) return { sid: '', mtime: 0, items: [] };
   if (s.agent === 'codex') return Codex.chat(s.sid);
+  if (s.agent === 'omp') return Omp.chat(s.sid);
   const file = path.join(PROJECTS, slugOf(s.folder), s.sid + '.jsonl');
   // the file is read as it grows: a change costs the new lines only (lib/chat.ts TranscriptFile)
   let t = chatCache.get(file);
@@ -3928,7 +4077,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   // for the folders of the open Claude sessions (lib/commands.ts)
   if (url.pathname === '/api/commands') {
     const folders = snapshot.sessions
-      .filter((s) => agentOf(s.agent) !== 'codex' && isDir(s.folder))
+      .filter((s) => agentOf(s.agent) === 'claude' && isDir(s.folder))
       .map((s) => s.folder);
     try {
       sendJson(res, 200, { commands: await commandLists.list(defaultFolder(), folders) });
@@ -4819,7 +4968,7 @@ async function handlePeerNew(req: http.IncomingMessage, res: http.ServerResponse
   }
   try {
     const r = RemoteNew.parseRequest(body);
-    if (r.agent === 'codex') requireCodex();
+    requireAgent(r.agent);
     const from = asText(body['from']).slice(0, 60);
     const { job, fresh } = newJobs.start(r.requestId, { name: r.name, agent: r.agent }, async (signal) => {
       await poll();

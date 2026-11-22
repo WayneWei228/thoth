@@ -50,9 +50,9 @@ enum Instance {
         // a test instance (verify): the server then starts Claude without Remote Control (lib/claude_args.ts)
         if let tag = value("CCPanelInstance", "CC_PANEL_INSTANCE") { env["CC_PANEL_INSTANCE"] = tag } else { env.removeValue(forKey: "CC_PANEL_INSTANCE") }
         // a test instance can give its server more settings (its own brain port, device port, and its own
-        // CODEX_HOME so Codex's trust choices never reach the user's ~/.codex): Info.plist CCPanelEnv
+        // CODEX_HOME so Codex's trust choices never reach the user's ~/.codex; PI_CODING_AGENT_DIR the same for oh-my-pi): Info.plist CCPanelEnv
         if isTest, let extra = Bundle.main.object(forInfoDictionaryKey: "CCPanelEnv") as? [String: String] {
-            for (k, v) in extra where k.hasPrefix("CC_") || k == "CODEX_HOME" { env[k] = v }
+            for (k, v) in extra where k.hasPrefix("CC_") || k == "CODEX_HOME" || k == "PI_CODING_AGENT_DIR" { env[k] = v }
         }
         return env
     }

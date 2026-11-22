@@ -364,7 +364,7 @@ final class CommandPicker {
         guard let command = commands.first(where: { $0.name == name }) else { return false }
         if case .sessions = mode { pick(list.selected); return true }
         var targets = Backend.shared.sessions
-            .filter { !$0.isCodex && (command.folders == nil || command.folders!.contains($0.folder)) }
+            .filter { !$0.isOtherAgent && (command.folders == nil || command.folders!.contains($0.folder)) }
             .sorted { $0.activity > $1.activity }
             .map { Target(id: $0.id, title: $0.name, detail: "\($0.folderName) · \($0.sessionState.label)") }
         if command.folders == nil {

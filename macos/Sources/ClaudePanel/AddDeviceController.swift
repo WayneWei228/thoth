@@ -45,7 +45,7 @@ final class AddDeviceController: NSViewController {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 470))
         let title = label(reconnect.map { "Reconnect \($0)" } ?? "Add a Computer", size: 17, weight: .semibold)
         let sub = WrappingLabel(wrappingLabelWithString: reconnect.map { "Use this when \($0) is on and awake but sends nothing: it could not find this Mac again, or it was set up again. Run one command on it. Its sessions in the brain stay." }
-            ?? "Its Claude Code and Codex sessions and memory files go to your brain. You run one command on that computer; nothing else is installed by hand.")
+            ?? "Its Claude Code, Codex and oh-my-pi sessions and memory files go to your brain. You run one command on that computer; nothing else is installed by hand.")
         sub.font = .systemFont(ofSize: 12)
         sub.textColor = .secondaryLabelColor
         let step1 = label(reconnect == nil ? "1. Name the computer" : "1. The computer", size: 13, weight: .semibold)

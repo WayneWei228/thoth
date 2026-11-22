@@ -50,7 +50,7 @@ export function buildPrompt(sessions: TidySession[], now: number = Date.now()): 
   const list = sessions.map((s) => ({
     id: s.id,
     name: s.name,
-    agent: s.agent === 'codex' ? 'codex' : 'claude',
+    agent: s.agent === 'codex' || s.agent === 'omp' ? s.agent : 'claude',
     folder: s.folder,
     title: s.title ?? '',
     state: s.state,

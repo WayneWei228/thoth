@@ -74,12 +74,12 @@ final class LiveSearchField: NSSearchField {
     }
 }
 
-/// All Devices: every Claude Code and Codex session on every device, from the
+/// All Devices: every Claude Code, Codex and oh-my-pi session on every device, from the
 /// central brain. Search, filter by device and agent, add a computer, remove a computer.
 final class EverywhereViewController: NSViewController {
     private let search = LiveSearchField()
     private let devicePopup = NSPopUpButton()
-    private let agentControl = NSSegmentedControl(labels: ["All", "Claude", "Codex"], trackingMode: .selectOne, target: nil, action: nil)
+    private let agentControl = NSSegmentedControl(labels: ["All", "Claude", "Codex", "oh-my-pi"], trackingMode: .selectOne, target: nil, action: nil)
     private let devicesRow = NSStackView()
     private let stack = NSStackView()
     private let status = label("", size: 12, color: .secondaryLabelColor)
@@ -93,7 +93,7 @@ final class EverywhereViewController: NSViewController {
         let root = NSView()
         let title = label("All Devices", size: 24, weight: .semibold)
         title.setAccessibilityIdentifier("everywhere.title")
-        let sub = label("Every Claude Code and Codex session on every device, from your brain. Add a computer here, or remove one.", size: 13, color: .secondaryLabelColor)
+        let sub = label("Every Claude Code, Codex and oh-my-pi session on every device, from your brain. Add a computer here, or remove one.", size: 13, color: .secondaryLabelColor)
 
         search.placeholderString = "Search all sessions (title, request, reply, folder)"
         search.translatesAutoresizingMaskIntoConstraints = false
@@ -324,6 +324,7 @@ final class EverywhereViewController: NSViewController {
         if devicePopup.indexOfSelectedItem > 0, let d = devicePopup.titleOfSelectedItem { q["device"] = d }
         if agentControl.selectedSegment == 1 { q["agent"] = "claude" }
         if agentControl.selectedSegment == 2 { q["agent"] = "codex" }
+        if agentControl.selectedSegment == 3 { q["agent"] = "omp" }
         Backend.shared.get("api/brain/sessions", query: q, as: [BrainSession].self) { [weak self] list in
             guard let self else { return }
             guard let list else {
@@ -446,7 +447,8 @@ final class EverywhereViewController: NSViewController {
         let deviceTag = Pill()
         deviceTag.set(text: s.device, color: s.device == localDevice ? Theme.green : .systemBlue)
         let agentTag = Pill()
-        agentTag.set(text: s.agent == "codex" ? "Codex" : "Claude", color: s.agent == "codex" ? .systemPurple : Theme.accent)
+        let agentColor: NSColor = s.agent == "codex" ? .systemPurple : s.agent == "omp" ? .systemOrange : Theme.accent
+        agentTag.set(text: Agents.name(s.agent), color: agentColor)
         let title = label(s.displayTitle, size: 13, weight: .semibold)
         let when = label(s.mtime.map { ago($0 * 1000) } ?? "", size: 11, color: .tertiaryLabelColor)
         when.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -455,7 +457,7 @@ final class EverywhereViewController: NSViewController {
         let path = label(s.cwd ?? "", size: 11, color: .tertiaryLabelColor)
         [deviceTag, agentTag, title, when, you, reply, path].forEach { c.addSubview($0) }
 
-        let who = s.agent == "codex" ? "Codex" : "Claude"
+        let who = Agents.name(s.agent)
         let canOpen = s.device == localDevice && FileManager.default.fileExists(atPath: s.cwd ?? "")
         let action: NSView
         if canOpen {
@@ -505,7 +507,7 @@ final class EverywhereViewController: NSViewController {
     // MARK: cross-device handoff (phase 3)
 
     private func confirmHandoff(_ s: BrainSession) {
-        let who = s.agent == "codex" ? "Codex" : "Claude"
+        let who = Agents.name(s.agent)
         let a = NSAlert()
         a.messageText = "Continue “\(s.displayTitle)” on this Mac?"
         a.informativeText = """
@@ -535,7 +537,7 @@ final class EverywhereViewController: NSViewController {
                 let res = (h?.result).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
                 self.status.stringValue = "Handoff \(id) ready: \(h?.target_path ?? "")"
                 if let sessionId = res?["panel_session"] as? String {
-                    let who = res?["agent"] as? String == "codex" ? "Codex" : "Claude"
+                    let who = Agents.name(res?["agent"] as? String ?? "claude")
                     Toast.show("Opened on this Mac. Approve the folder, then \(who) gets the summary.")
                     self.openWhenListed(sessionId, tries: 0)
                 }
@@ -561,14 +563,15 @@ final class EverywhereViewController: NSViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.openWhenListed(id, tries: tries + 1) }
     }
 
-    /// Continue a Claude or Codex session of this Mac inside the panel (opens it if it is already there).
+    /// Continue a Claude, Codex or oh-my-pi session of this Mac inside the panel (opens it if it is already there).
     static func openLocal(_ s: BrainSession) {
         if let open = Backend.shared.sessions.first(where: { $0.sid == s.sid }) {
             AppDelegate.shared.window.show(.session(open.id))
             return
         }
         var body: [String: Any] = ["folder": s.cwd ?? "", "sid": s.sid]
-        if s.agent == "codex" { body["agent"] = "codex" }  // the server runs `codex resume <sid>`
+        // the server runs `codex resume <sid>` / `omp --resume <sid>`
+        if s.agent == "codex" || s.agent == "omp" { body["agent"] = s.agent }
         Backend.shared.post("new", body) { r in
             if let id = r["id"] as? String {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { AppDelegate.shared.window.show(.session(id)) }

@@ -19,6 +19,7 @@ export interface BrainDeviceInfo {
   on_ac?: unknown;
   claude?: unknown;
   codex?: unknown;
+  omp?: unknown;
   running_sessions?: unknown;
   cpu_load?: unknown;
   cpus?: unknown;
@@ -36,6 +37,7 @@ export interface Device {
   onAc: boolean | null;
   claude: boolean;
   codex: boolean;
+  omp: boolean;
   running: number;
   load: number;
   projects: DeviceProject[];
@@ -78,6 +80,7 @@ export function readDevices(list: unknown): Device[] {
       onAc: typeof d.on_ac === 'boolean' ? d.on_ac : null,
       claude: d.claude === true,
       codex: d.codex === true,
+      omp: d.omp === true,
       running: num(d.running_sessions),
       load: cpus > 0 ? num(d.cpu_load) / cpus : 0,
       projects,
@@ -159,7 +162,9 @@ export function findNamed(named: string, names: readonly string[]): string | nul
 function unfit(d: Device, agent: string): string {
   if (!d.online) return 'is offline';
   if (!d.helper) return 'is not a helper computer';
-  if (agent === 'codex' ? !d.codex : !d.claude) return `has no ${agent === 'codex' ? 'Codex' : 'Claude Code'}`;
+  if (agent === 'codex' && !d.codex) return 'has no Codex';
+  if (agent === 'omp' && !d.omp) return 'has no oh-my-pi';
+  if (agent !== 'codex' && agent !== 'omp' && !d.claude) return 'has no Claude Code';
   return '';
 }
 

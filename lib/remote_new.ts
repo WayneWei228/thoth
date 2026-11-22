@@ -144,7 +144,7 @@ export function startFolder(folder: string, sub: string): string {
 // ---------------------------------------------------------------- request ----
 export interface PeerNewRequest {
   name: string;
-  agent: 'claude' | 'codex';
+  agent: 'claude' | 'codex' | 'omp';
   text: string;
   remote: string;
   commit: string;
@@ -168,7 +168,7 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 /** The fields of POST /api/peerNew, checked; throws with a message the main panel shows. */
 export function parseRequest(j: Record<string, unknown>): PeerNewRequest {
   const agent = str(j['agent']) || 'claude';
-  if (agent !== 'claude' && agent !== 'codex') throw new Error('Unknown agent');
+  if (agent !== 'claude' && agent !== 'codex' && agent !== 'omp') throw new Error('Unknown agent');
   const text = str(j['text']);
   if (text.length > MAX_TEXT) throw new Error('The request is too long');
   const scratch = j['scratch'] === true;

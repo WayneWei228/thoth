@@ -31,7 +31,7 @@ export interface OutsideRow {
   place: string;
   shown: string;
   name: string;
-  agent: 'codex' | 'claude';
+  agent: 'codex' | 'omp' | 'claude';
   title: string;
   kind: 'background' | 'interactive';
   status: string;
@@ -48,7 +48,7 @@ export interface OutsideOptions {
 }
 
 /**
- * Claude Code and Codex sessions that run outside the panel, as rows for the page.
+ * Claude Code, Codex and omp sessions that run outside the panel, as rows for the page.
  * exists(folder) -> bool; titleOf(folder, sid) -> conversation title or ''; home shortens folders to ~/…
  */
 export function outsideList(
@@ -65,6 +65,7 @@ export function outsideList(
     let fallbackName = 'Claude session';
     if (folder) fallbackName = path.basename(folder);
     else if (r.agent === 'codex') fallbackName = 'Codex session';
+    else if (r.agent === 'omp') fallbackName = 'oh-my-pi session';
     out.push({
       sid,
       pid: r.pid,
@@ -72,7 +73,7 @@ export function outsideList(
       place: folder ? path.basename(folder) : '',
       shown: home && folder.startsWith(home + path.sep) ? '~' + folder.slice(home.length) : folder,
       name: ((r.name ?? '') || fallbackName).slice(0, 60),
-      agent: r.agent === 'codex' ? 'codex' : 'claude',
+      agent: r.agent === 'codex' || r.agent === 'omp' ? r.agent : 'claude',
       title: (titleOf(folder, sid) ?? '').slice(0, 120),
       kind: bg ? 'background' : 'interactive',
       status: statusText(r.status),
@@ -91,7 +92,7 @@ export interface MoveInArgs {
   folder: string;
   sid: string | undefined;
   name: string;
-  agent?: 'codex';
+  agent?: 'codex' | 'omp';
 }
 
 /** Arguments for actions.new() that move one outside session into the panel. Throws in plain words. */
@@ -106,7 +107,7 @@ export function moveInArgs(
     folder,
     sid: rec.sessionId,
     name: ((rec.name ?? '') || path.basename(folder)).slice(0, 30),
-    ...(rec.agent === 'codex' ? { agent: 'codex' as const } : {}),
+    ...(rec.agent === 'codex' || rec.agent === 'omp' ? { agent: rec.agent } : {}),
   };
 }
 

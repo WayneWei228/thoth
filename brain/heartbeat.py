@@ -83,6 +83,7 @@ def clean(body):
         "projects": projects,
         "claude": _bool(b.get("claude")),
         "codex": _bool(b.get("codex")),
+        "omp": _bool(b.get("omp")),
         "thoth_version": v if isinstance(v := b.get("thoth_version"), str) and _VERSION.match(v) else "",
         "thoth_commit": c if isinstance(c := b.get("thoth_commit"), str) and _COMMIT.match(c) else "",
     }

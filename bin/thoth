@@ -95,7 +95,7 @@ NATIVE_APP="$HOME/Applications/Thoth.app"
 # an install from before the rename that has not rebuilt the app yet
 [ -d "$NATIVE_APP" ] || { [ -d "$HOME/Applications/Claude Panel.app" ] && NATIVE_APP="$HOME/Applications/Claude Panel.app"; }
 
-# The Claude Code or Codex process that owns this shell: walk up the parent chain.
+# The Claude Code, Codex or oh-my-pi process that owns this shell: walk up the parent chain.
 # Prints "<agent> <pid>".
 agent_pid() {
   local p=$PPID comm
@@ -105,6 +105,7 @@ agent_pid() {
     case "$(basename "${comm:-x}")" in
       claude|claude.exe) echo "claude $p"; return 0 ;;
       codex|codex.exe) echo "codex $p"; return 0 ;;
+      omp|omp.exe) echo "omp $p"; return 0 ;;
     esac
     p=$(ps -o ppid= -p "$p" | tr -d ' ')
   done
@@ -127,12 +128,30 @@ codex_sid() {
   basename "$f" .jsonl | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 }
 
+# The conversation id of an oh-my-pi process: omp keeps its session file
+# (<agent dir>/sessions/<folder>/<time>_<id>.jsonl) open while it runs, so the file the process has
+# open names its session (never a guess by folder or file time: that could name another omp's
+# conversation, and adopt then stops this one). omp writes the file with the first message. A
+# session resumed with `omp --resume <id>` opens its file only at its next message: then the id
+# comes from that argument.
+omp_sid() {
+  local f
+  f=$(ps -o args= -p "$1" 2>/dev/null | grep -oE '(--resume|-r)[ =][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | grep -oE '[0-9a-f-]{36}$' | head -1)
+  [ -n "$f" ] && { echo "$f"; return 0; }
+  f=$(lsof -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' | grep -E '/sessions/[^/]+/[^/]+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$' | sort -u)
+  [ -n "$f" ] || return 1
+  [ "$(printf '%s\n' "$f" | wc -l | tr -d ' ')" = 1 ] || return 1
+  basename "$f" .jsonl | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+}
+
 adopt() {
   local sid="${1:-}" found agent pid folder="$PWD" resp id
-  found=$(agent_pid) || { echo "thoth adopt: run this from inside Claude Code (type /panel) or Codex (type !thoth adopt)"; exit 1; }
+  found=$(agent_pid) || { echo "thoth adopt: run this from inside Claude Code (type /panel), Codex or oh-my-pi (type !thoth adopt)"; exit 1; }
   agent=${found% *}; pid=${found#* }
   if [ "$agent" = codex ]; then
     [ -n "$sid" ] || sid=$(codex_sid "$pid") || { echo "thoth adopt: this Codex has no conversation yet; send it a message first"; exit 1; }
+  elif [ "$agent" = omp ]; then
+    [ -n "$sid" ] || sid=$(omp_sid "$pid") || { echo "thoth adopt: this oh-my-pi has no conversation yet (send it a message first), or its session cannot be told; run: thoth adopt <session id> (omp shows it with /session info)"; exit 1; }
   else
     sid="${sid:-${CLAUDE_CODE_SESSION_ID:-}}"
     [ -n "$sid" ] || { echo "thoth adopt: no session id (CLAUDE_CODE_SESSION_ID is not set)"; exit 1; }
@@ -144,10 +163,17 @@ adopt() {
   [ -n "$id" ] || { echo "thoth adopt failed: $resp"; exit 1; }
   if [ -x "$NATIVE_APP/Contents/MacOS/ClaudePanel" ]; then open "$SCHEME://session/${id/@/%40}"; else open_window; fi
   if printf '%s' "$resp" | grep -q '"already":true'; then echo "This session is already in Thoth."; return; fi
-  local who=Claude; [ "$agent" = codex ] && who=Codex
+  local who=Claude; [ "$agent" = codex ] && who=Codex; [ "$agent" = omp ] && who=oh-my-pi
   echo "Moving this session to Thoth. This terminal's $who will exit now; the conversation continues in the panel."
   # exit the outside agent after this command returns; the panel resumes it when it is gone
-  ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &
+  # omp ends the whole process group of a `!` command when it returns: the killer leaves that group
+  if [ "$agent" = omp ]; then
+    # (in the foreground: perl leaves the group, then a child of it waits and stops omp; a background
+    # job could be ended with the group before it leaves)
+    perl -e 'setpgrp(0, 0); exit 0 if fork(); sleep 1; kill "TERM", $ARGV[0]' "$pid" >/dev/null 2>&1
+  else
+    ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &
+  fi
   disown 2>/dev/null || true
 }
 
