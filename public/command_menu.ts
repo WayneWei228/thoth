@@ -1,4 +1,4 @@
-import { makePicker } from './commands.js';
+import { COMMANDS_URL, makePicker } from './commands.js';
 import type { Command, Picker, PickerDeps } from './commands.js';
 
 export interface MenuParts extends Omit<PickerDeps, 'view' | 'text' | 'fetchList'> {
@@ -18,7 +18,7 @@ function part(root: ParentNode, s: string): HTMLElement {
 }
 
 async function fetchList(): Promise<Command[]> {
-  const r = await fetch('/api/commands', { signal: AbortSignal.timeout(20_000) });
+  const r = await fetch(COMMANDS_URL, { signal: AbortSignal.timeout(20_000) });
   const j = (await r.json()) as { commands?: unknown };
   return Array.isArray(j.commands) ? (j.commands as Command[]) : [];
 }

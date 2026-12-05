@@ -5,6 +5,31 @@ struct Command: Decodable {
     let description: String
     let hint: String
     let folders: [String]?
+    var agent: String? = nil
+
+    var agentId: String { agent ?? "claude" }
+    func runs(in s: Session) -> Bool { s.agentId == agentId && (folders == nil || folders!.contains(s.folder)) }
+    var detail: String {
+        let text = hint.isEmpty ? description : "\(hint)  \(description)"
+        return Agents.isOther(agentId) ? "\(Agents.name(agentId)) · \(text)" : text
+    }
+
+    struct Target: Equatable { let id: String?; let agent: String?; let title: String; let detail: String }
+
+    static func targets(_ named: [Command], sessions: [Session], defaultFolder: String) -> [Target] {
+        var out = sessions
+            .filter { s in named.contains { $0.runs(in: s) } }
+            .sorted { $0.activity > $1.activity }
+            .map { Target(id: $0.id, agent: nil, title: $0.name, detail: "\($0.folderName) · \($0.sessionState.label)") }
+        let folder = (defaultFolder as NSString).lastPathComponent
+        var agents: [String] = []
+        for c in named where c.folders == nil && !agents.contains(c.agentId) { agents.append(c.agentId) }
+        for a in agents {
+            out.append(Target(id: nil, agent: a, title: Agents.isOther(a) ? "New \(Agents.name(a)) session" : "New session",
+                              detail: folder.isEmpty ? "the default folder" : "in \(folder)"))
+        }
+        return out
+    }
 }
 private struct CommandList: Decodable { let commands: [Command] }
 
@@ -202,8 +227,7 @@ private final class SuggestionRow: NSView {
 }
 
 final class CommandPicker {
-    private enum Mode { case none, commands([Command]), sessions(text: String, files: [String], targets: [Target]) }
-    private struct Target { let id: String?; let title: String; let detail: String }
+    private enum Mode { case none, commands([Command]), sessions(text: String, files: [String], targets: [Command.Target]) }
 
     private let composer: ComposerBox
     private let list: SuggestionList
@@ -252,7 +276,7 @@ final class CommandPicker {
         waiters.append(done)
         if loading { return }
         loading = true
-        Backend.shared.get("api/commands", as: CommandList.self) { [weak self] r in
+        Backend.shared.get("api/commands", query: ["agent": "all"], as: CommandList.self) { [weak self] r in
             guard let self else { return }
             self.loading = false
             if let r, !r.commands.isEmpty { self.commands = r.commands; self.loadedAt = Date() }
@@ -278,8 +302,8 @@ final class CommandPicker {
         let found = Self.matches(commands, String(text.dropFirst()))
         if found.isEmpty { return close() }
         mode = .commands(found)
-        list.show(found.map { .init(title: "/\($0.name)", detail: $0.hint.isEmpty ? $0.description : "\($0.hint)  \($0.description)") },
-                  title: "Claude Code commands · ↑↓ to choose · Enter to pick · Esc to close")
+        list.show(found.map { .init(title: "/\($0.name)", detail: $0.detail) },
+                  title: "Slash commands · ↑↓ to choose · Enter to pick · Esc to close")
     }
 
     private func close() {
@@ -318,7 +342,7 @@ final class CommandPicker {
             guard targets.indices.contains(i) else { return }
             close()
             composer.clear()
-            RouteWatcher.shared.sendCommand(text, files, target: targets[i].id, name: targets[i].title)
+            RouteWatcher.shared.sendCommand(text, files, target: targets[i].id, agent: targets[i].agent, name: targets[i].title)
         }
     }
 
@@ -332,20 +356,14 @@ final class CommandPicker {
                 return true
             }
             askedOnSend = false
-            Toast.show("Could not load Claude Code's commands. Try again in a moment.")
+            Toast.show("Could not load the slash commands. Try again in a moment.")
             return true
         }
         askedOnSend = false
-        guard let command = commands.first(where: { $0.name == name }) else { return false }
+        let named = commands.filter { $0.name == name }
+        guard !named.isEmpty else { return false }
         if case .sessions = mode { pick(list.selected); return true }
-        var targets = Backend.shared.sessions
-            .filter { !$0.isOtherAgent && (command.folders == nil || command.folders!.contains($0.folder)) }
-            .sorted { $0.activity > $1.activity }
-            .map { Target(id: $0.id, title: $0.name, detail: "\($0.folderName) · \($0.sessionState.label)") }
-        if command.folders == nil {
-            let folder = (Backend.shared.defaultFolder as NSString).lastPathComponent
-            targets.append(Target(id: nil, title: "New session", detail: folder.isEmpty ? "the default folder" : "in \(folder)"))
-        }
+        let targets = Command.targets(named, sessions: Backend.shared.sessions, defaultFolder: Backend.shared.defaultFolder)
         guard !targets.isEmpty else { Toast.show("No open session has /\(name)"); return true }
         mode = .sessions(text: text, files: files, targets: targets)
         list.show(targets.map { .init(title: $0.title, detail: $0.detail) }, title: "Run /\(name) in · ↑↓ to choose · Enter to send · Esc to cancel")

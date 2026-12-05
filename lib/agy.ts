@@ -3,11 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { AssistantItem, ChatItem, ToolBlock } from './chat.ts';
+import { type AssistantItem, type ChatItem, type ImageRef, type ToolBlock, filesOf } from './chat.ts';
 import { binVersion, binVersionAsync, findBin } from './agents/bin.ts';
+import * as ForkParents from './fork_parents.ts';
 import { nodeSqlite } from './agents/limits.ts';
 import * as Procs from './procs.ts';
-import type { MenuOption, ScreenState } from './screen.ts';
+import { type MenuOption, type ScreenState, styledLines } from './screen.ts';
 import { ne } from './truthy.ts';
 
 const ANSI = new RegExp(String.raw`${String.fromCodePoint(27)}\[[\d;?]*[A-Za-z]`, 'g');
@@ -60,14 +61,13 @@ export async function availabilityAsync(): Promise<Availability> {
   return availabilityOf(bin, bin === null ? null : await binVersionAsync(bin));
 }
 
-function screenLines(text: string | null | undefined): string[] {
-  const lines = (text ?? '')
-    .replace(ANSI, '')
-    .split('\n')
-    .map((l) => l.replace(/\s+$/, ''));
+function trimmedLines(raw: readonly string[]): string[] {
+  const lines = raw.map((l) => l.replace(/\s+$/, ''));
   while (lines.length > 0 && !at0(lines, lines.length - 1).trim()) lines.pop();
   return lines;
 }
+const screenLines = (text: string | null | undefined): string[] =>
+  trimmedLines((text ?? '').replace(ANSI, '').split('\n'));
 
 const RULE = /^─{10,}$/;
 const SPINNER = /^[⠀-⣿]\s+(\S.*)$/;
@@ -192,12 +192,34 @@ export function parseScreen(text: string | null | undefined): ScreenState {
   };
 }
 
+export const forks = (screen: string | null | undefined): number =>
+  (screen ?? '').match(/⎿\s+Forked conversation\./g)?.length ?? 0;
+
 export function inputBoxText(screen: string | null | undefined): string {
   const lines = screenLines(screen);
   const box = inputBox(lines);
   if (!box) return '';
   if (EMPTY_HINT.test(at0(lines, box.bottom + 1))) return '';
   return box.rows.join(' ').trim();
+}
+
+export function draftText(screen: string | null | undefined): string {
+  const styled = styledLines(screen ?? '');
+  const lines = trimmedLines(styled.map((l) => l.map((c) => c.ch).join('')));
+  const box = inputBox(lines);
+  if (!box || EMPTY_HINT.test(at0(lines, box.bottom + 1))) return '';
+  return styled
+    .slice(box.top + 1, box.bottom)
+    .map((l) =>
+      l
+        .slice(2)
+        .filter((c) => !c.gray && !c.dim)
+        .map((c) => c.ch)
+        .join(''),
+    )
+    .join(' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim();
 }
 
 export interface Summary {
@@ -292,6 +314,16 @@ export function summaries(): Summary[] {
   return rows;
 }
 
+export function recentFolders(): { folder: string; mtime: number }[] {
+  const out = new Map<string, number>();
+  for (const s of summaries()) {
+    if (!ne(sessionFile(s.sid))) continue;
+    const mtime = Math.max(s.input, s.modified);
+    for (const f of s.folders) if ((out.get(f) ?? -1) < mtime) out.set(f, mtime);
+  }
+  return [...out].map(([folder, mtime]) => ({ folder, mtime }));
+}
+
 const inFolder = (s: Summary, want: string): boolean => s.folders.some((f) => real(f) === want);
 
 export function discover(folder: string, sinceMs: number, claimed: ReadonlySet<string> = new Set()): string {
@@ -310,6 +342,9 @@ export function sessionFile(sid: string | null | undefined): string | null {
   const logs = path.join(stateDir(), 'brain', sid, '.system_generated', 'logs');
   return TRANSCRIPTS.map((f) => path.join(logs, f)).find((f) => fs.existsSync(f)) ?? null;
 }
+
+export const conversationStarted = (sid: string): boolean =>
+  SID.test(sid) && fs.existsSync(path.join(stateDir(), 'conversations', `${sid}.db`));
 
 function headTail(file: string, head: number, tail: number): { head: string; tail: string } {
   const fd = fs.openSync(file, 'r');
@@ -370,6 +405,20 @@ export interface AgyInfo {
   title: string;
   mtime: number;
   lastMsg: number;
+  final: string;
+}
+
+export function finalText(lines: readonly string[]): string {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const s = parseStep(at0(lines, i));
+    if (!s) continue;
+    if (s.type === 'USER_INPUT' || s.type === 'GENERIC') return '';
+    if (s.type !== 'PLANNER_RESPONSE') continue;
+    if (calls(s).length > 0) return '';
+    const text = str(s.content).trim();
+    if (text) return text;
+  }
+  return '';
 }
 
 const infoCache = new Map<string, { mtime: number; title: string; v: AgyInfo }>();
@@ -404,7 +453,7 @@ export function info(sid: string): AgyInfo | null {
       if (prompt) break;
     }
   }
-  const v: AgyInfo = { reply, prompt, title, mtime, lastMsg };
+  const v: AgyInfo = { reply, prompt, title, mtime, lastMsg, final: finalText(lines) };
   infoCache.set(file, { mtime, title, v });
   return v;
 }
@@ -454,16 +503,27 @@ const hide = (o: object, k: string, v: unknown): void => {
   Object.defineProperty(o, k, { value: v, enumerable: false, writable: true });
 };
 
-export function parseSession(jsonl: string | null | undefined, { limit = 200 }: { limit?: number } = {}): ChatItem[] {
+const stepNumber = (index: unknown): number | null =>
+  typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < 1e9 ? index : null;
+
+function stepId(index: unknown, lineNo: number, seen: Set<number>, prefix: string): string {
+  const n = stepNumber(index);
+  if (n === null || seen.has(n)) return `${prefix}n${String(lineNo)}`;
+  seen.add(n);
+  return `${prefix}s${String(n)}`;
+}
+
+function parseAll(jsonl: string | null | undefined, prefix = ''): ChatItem[] {
   const items: ChatItem[] = [];
   let current: AssistantItem | null = null;
   let waiting: ToolBlock[] = [];
   const open = (): AssistantItem | null => current;
-  for (const line of (jsonl ?? '').split('\n')) {
+  const seen = new Set<number>();
+  for (const [lineNo, line] of (jsonl ?? '').split('\n').entries()) {
     const s = parseStep(line);
     if (!s) continue;
     const ts = str(s.created_at) || undefined;
-    const id = `s${String(s.step_index ?? items.length)}`;
+    const id = stepId(s.step_index, lineNo, seen, prefix);
     const asst = (): AssistantItem => {
       current ??= ((): AssistantItem => {
         const a: AssistantItem = { id, role: 'assistant', ts, endTs: ts, blocks: [] };
@@ -478,7 +538,8 @@ export function parseSession(jsonl: string | null | undefined, { limit = 200 }: 
       waiting = [];
       current = null;
       const text = userRequest(s.content);
-      if (text) items.push({ id, role: 'user', ts, text, images: [], files: [] });
+      const images: ImageRef[] = [];
+      if (text) items.push({ id, role: 'user', ts, text, images, files: filesOf(text, images) });
     } else if (s.type === 'PLANNER_RESPONSE') {
       const thinking = str(s.thinking).trim();
       if (thinking) {
@@ -508,6 +569,7 @@ export function parseSession(jsonl: string | null | undefined, { limit = 200 }: 
       const out = toolOutput(s.content);
       t.status = 'done';
       t.result = out.slice(0, 2000);
+      if (out.length > 2000) t.resultLines = out.split('\n').length;
       hide(t, 'fullResult', out.slice(0, 256 * 1024));
       const item = open();
       if (item) item.endTs = ts;
@@ -527,13 +589,140 @@ export function parseSession(jsonl: string | null | undefined, { limit = 200 }: 
       if (secs > 0) it.turnSeconds = secs;
     }
   }
-  return out.slice(-limit);
+  return out;
+}
+
+export function parseSession(jsonl: string | null | undefined, { limit = 200 }: { limit?: number } = {}): ChatItem[] {
+  return parseAll(jsonl).slice(-limit);
+}
+
+const ITEM_ID = /^p{0,8}[ns]\d{1,9}$/;
+const TOOL_ID = /^p{0,8}[ns]\d{1,9}:\d{1,4}$/;
+export const isItemId = (id: string): boolean => ITEM_ID.test(id);
+export const isToolId = (id: string): boolean => TOOL_ID.test(id);
+
+const MAX_FORK_DEPTH = 8;
+
+function firstStep(jsonl: string): number | null {
+  for (const line of jsonl.split('\n')) {
+    const n = stepNumber(parseStep(line)?.step_index);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+function stepsBefore(jsonl: string, cut: number): string {
+  const out: string[] = [];
+  for (const line of jsonl.split('\n')) {
+    const n = stepNumber(parseStep(line)?.step_index);
+    if (n !== null && n >= cut) break;
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+export function nextStep(sid: string): number {
+  const file = sessionFile(sid);
+  if (!ne(file)) return 0;
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return 0;
+  }
+  let next = 0;
+  for (const line of text.split('\n')) {
+    const n = stepNumber(parseStep(line)?.step_index);
+    if (n !== null && n >= next) next = n + 1;
+  }
+  return next;
+}
+
+function forkKey(sid: string, depth = 0): string {
+  const p = depth < MAX_FORK_DEPTH ? ForkParents.parentOf(sid) : null;
+  if (!p) return '';
+  const file = sessionFile(p.parent);
+  return `${ForkParents.mark(p)}:${String(ne(file) ? mtimeOf(file) : 0)}:${forkKey(p.parent, depth + 1)}`;
+}
+
+const sourceCache = new Map<string, ChatItem[]>();
+function forkSource(sid: string, own: string, depth: number): ChatItem[] {
+  const point = depth < MAX_FORK_DEPTH ? ForkParents.parentOf(sid) : null;
+  if (!point) return [];
+  const file = sessionFile(point.parent);
+  if (!ne(file)) return [];
+  const cut = firstStep(own) ?? point.upTo;
+  let key: string;
+  let text: string;
+  try {
+    const st = fs.statSync(file);
+    key = `${file}:${String(st.mtimeMs)}:${String(st.size)}:${String(cut)}:${String(depth)}:${forkKey(point.parent, depth + 1)}`;
+    const hit = sourceCache.get(key);
+    if (hit) return hit;
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const items = stitched(point.parent, stepsBefore(text, cut), depth + 1);
+  sourceCache.set(key, items);
+  for (const k of sourceCache.keys()) {
+    if (sourceCache.size <= 8) break;
+    sourceCache.delete(k);
+  }
+  return items;
+}
+
+function stitched(sid: string, jsonl: string, depth = 0): ChatItem[] {
+  return [...forkSource(sid, jsonl, depth), ...parseAll(jsonl, 'p'.repeat(depth))];
+}
+
+const sidOfFile = (file: string): string => path.basename(path.resolve(file, '..', '..', '..'));
+
+const parsedCache = new Map<string, { stamp: string; items: ChatItem[] }>();
+function remember(file: string, stamp: string, items: ChatItem[]): ChatItem[] {
+  parsedCache.delete(file);
+  parsedCache.set(file, { stamp, items });
+  for (const k of parsedCache.keys()) {
+    if (parsedCache.size <= 2) break;
+    parsedCache.delete(k);
+  }
+  return items;
+}
+
+async function allItems(file: string): Promise<ChatItem[]> {
+  const { mtimeMs, size } = await fs.promises.stat(file);
+  const sid = sidOfFile(file);
+  const stamp = `${String(mtimeMs)}:${String(size)}:${forkKey(sid)}`;
+  const c = parsedCache.get(file);
+  if (c?.stamp === stamp) return c.items;
+  return remember(file, stamp, stitched(sid, await fs.promises.readFile(file, 'utf8')));
+}
+
+export async function itemsBefore(
+  file: string,
+  beforeId: string,
+  count: number,
+): Promise<{ items: ChatItem[]; more: boolean }> {
+  const all = await allItems(file);
+  const k = all.findIndex((it) => it.id === beforeId);
+  if (k < 0) return { items: [], more: false };
+  const start = Math.max(0, k - count);
+  return { items: all.slice(start, k), more: start > 0 };
+}
+
+export async function toolIn(file: string, toolId: string): Promise<ToolBlock | null> {
+  for (const it of await allItems(file)) {
+    if (it.role !== 'assistant') continue;
+    for (const b of it.blocks) if (b.type === 'tool' && b.id === toolId) return b;
+  }
+  return null;
 }
 
 export interface AgyChat {
   sid: string;
   mtime: number;
   items: ChatItem[];
+  more: boolean;
 }
 
 const chatCache = new Map<string, { mtime: number; v: AgyChat }>();
@@ -541,17 +730,18 @@ export function chat(sid: string | null | undefined, limit = 300): AgyChat {
   const id = sid ?? '';
   const file = sessionFile(sid);
   const mtime = ne(file) ? mtimeOf(file) : 0;
-  if (!ne(file) || !mtime) return { sid: id, mtime: 0, items: [] };
-  const key = `${file}:${String(limit)}`;
+  if (!ne(file) || !mtime) return { sid: id, mtime: 0, items: [], more: false };
+  const key = `${file}:${String(limit)}:${forkKey(id)}`;
   const c = chatCache.get(key);
   if (c?.mtime === mtime) return c.v;
   let text: string;
   try {
     text = fs.readFileSync(file, 'utf8');
   } catch {
-    return { sid: id, mtime: 0, items: [] };
+    return { sid: id, mtime: 0, items: [], more: false };
   }
-  const v = { sid: id, mtime, items: parseSession(text, { limit }) };
+  const all = stitched(id, text);
+  const v = { sid: id, mtime, items: all.slice(-limit), more: all.length > limit };
   chatCache.set(key, { mtime, v });
   return v;
 }

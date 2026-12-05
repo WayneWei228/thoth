@@ -57,7 +57,8 @@ import {
   sidebarLocalTitle,
 } from './helpers.js';
 import { makeCommandMenu } from './command_menu.js';
-import { retryTarget } from './commands.js';
+import { AGENT_NAME, commandBody, retryTarget } from './commands.js';
+import type { Target } from './commands.js';
 import { SelectMode, asCheckRow, mountBar, onRowsKey, rowClick } from './select.js';
 import type { SelectHooks } from './select.js';
 import {
@@ -228,7 +229,6 @@ function stored(k: string): string | null {
     return null;
   }
 }
-const AGENT_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi', agy: 'Antigravity' };
 const CLI_AGENTS: readonly { id: string; tool: string }[] = [
   { id: 'codex', tool: 'the Codex CLI' },
   { id: 'omp', tool: 'oh-my-pi (omp)' },
@@ -468,11 +468,11 @@ async function sendRequest(text: string, attachments: string[]): Promise<void> {
   toast('Finding the right session…');
   checkMine();
 }
-async function sendCommand(text: string, attachments: string[], target: string | null, name: string): Promise<void> {
+async function sendCommand(text: string, attachments: string[], to: Target): Promise<void> {
   const again = (): void => {
-    void sendCommand(text, attachments, target, name);
+    void sendCommand(text, attachments, to);
   };
-  const body = target === null ? { text, attachments } : { text, attachments, target };
+  const body = commandBody(text, attachments, to);
   const { res, error } = await postRequest('command', body, 'The server did not take the command');
   const routeId = res.routeId;
   if (error || !has(routeId)) {
@@ -480,12 +480,12 @@ async function sendCommand(text: string, attachments: string[], target: string |
     return;
   }
   const retry = (): void => {
-    const s = retryTarget(target, res.id, sessions);
-    if (s) void sendCommand(text, attachments, s.id, s.name);
+    const s = retryTarget(to.id, res.id, sessions);
+    if (s) void sendCommand(text, attachments, { id: s.id, agent: null, title: s.name, detail: '' });
     else again();
   };
   mine.set(routeId, { text, attachments, retry });
-  toast(`Sending to ${name}…`);
+  toast(`Sending to ${to.title}…`);
   checkMine();
 }
 let failedReq: Request | null = null;
@@ -1014,8 +1014,8 @@ const picker = makeCommandMenu({
   sessions: () => sessions,
   defaultFolder: () => defaultFolder,
   toast,
-  send: (text, files, target, name) => {
-    void sendCommand(text, files, target, name);
+  send: (text, files, target) => {
+    void sendCommand(text, files, target);
   },
 });
 

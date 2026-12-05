@@ -62,6 +62,18 @@ export function typed(text: unknown): string | null {
   return c.args ? `/${c.name} ${c.args.replaceAll(/[\r\n]+/g, ' ')}` : `/${c.name} `;
 }
 
+export function commandAgent(
+  asked: string,
+  providers: readonly { id: string; name: string; can: { commands: boolean } }[],
+): string {
+  const withCommands = providers.filter((p) => p.can.commands);
+  if (asked === '') return withCommands[0]?.id ?? providers[0]?.id ?? '';
+  const p = providers.find((x) => x.id === asked);
+  if (!p) throw new Error('Unknown agent');
+  if (!p.can.commands) throw new Error(`${p.name} has no slash commands`);
+  return p.id;
+}
+
 export function menuAfterEnter(seen: { command: boolean; pressed: boolean; echoed: boolean }): 'sent' | 'menu' {
   return seen.command && seen.pressed && seen.echoed ? 'sent' : 'menu';
 }
@@ -143,12 +155,14 @@ interface Entry {
   at: number;
   list?: Command[];
   pending?: Promise<Command[]> | null;
+  failed?: { at: number; error: unknown };
 }
 
 export function cache({
   ttl = 60_000,
+  failTtl = 30_000,
   askFn = (folder: string): Promise<unknown> => ask(folder),
-}: { ttl?: number; askFn?: (folder: string) => Promise<unknown> } = {}): {
+}: { ttl?: number; failTtl?: number; askFn?: (folder: string) => Promise<unknown> } = {}): {
   forFolder: (folder: string) => Promise<Command[]>;
   list: (base: string, folders: string[]) => Promise<Command[]>;
 } {
@@ -156,14 +170,18 @@ export function cache({
   function forFolder(folder: string): Promise<Command[]> {
     const e = lists.get(folder) ?? { at: 0 };
     if (e.list && Date.now() - e.at < ttl) return Promise.resolve(e.list);
+    if (!e.pending && !e.list && e.failed && Date.now() - e.failed.at < failTtl)
+      return Promise.reject(e.failed.error instanceof Error ? e.failed.error : new Error(String(e.failed.error)));
     if (!e.pending) {
       e.pending = askFn(folder)
         .then((raw) => {
           e.list = clean(raw);
           e.at = Date.now();
+          delete e.failed;
           return e.list;
         })
         .catch((error: unknown) => {
+          e.failed = { at: Date.now(), error };
           if (e.list) return e.list;
           throw error;
         })
@@ -183,4 +201,50 @@ export function cache({
     return merge(baseList, Object.fromEntries(others.map((f, i) => [f, rest[i] ?? []])));
   }
   return { forFolder, list };
+}
+
+export type CommandCache = ReturnType<typeof cache>;
+
+const within = <T>(p: Promise<T>, ms: number, late: T): Promise<T> =>
+  ms <= 0
+    ? p
+    : Promise.race([
+        p,
+        new Promise<T>((resolve) => {
+          setTimeout(() => {
+            resolve(late);
+          }, ms);
+        }),
+      ]);
+
+export async function listFor(
+  caches: ReadonlyMap<string, CommandCache>,
+  choice: string,
+  {
+    fallback,
+    base,
+    sessions,
+    grace = 2500,
+  }: { fallback: string; base: string; sessions: readonly { agent: string; folder: string }[]; grace?: number },
+): Promise<(Command & { agent?: string })[]> {
+  const listOf = (id: string, c: CommandCache): Promise<Command[]> =>
+    c.list(
+      base,
+      sessions.filter((s) => s.agent === id).map((s) => s.folder),
+    );
+  if (choice !== 'all') {
+    const id = choice === '' ? fallback : choice;
+    const c = caches.get(id);
+    if (!c) throw new Error(`No slash commands for ${id}`);
+    return listOf(id, c);
+  }
+  const all = [...caches.entries()];
+  const got = await Promise.allSettled(
+    all.map(([id, c]) => (id === fallback ? listOf(id, c) : within(listOf(id, c), grace, []))),
+  );
+  const failed = got.find((g) => g.status === 'rejected');
+  if (failed && got.every((g) => g.status === 'rejected')) throw failed.reason;
+  return got.flatMap((g, i) =>
+    g.status === 'fulfilled' ? g.value.map((c) => ({ ...c, agent: all[i]?.[0] ?? '' })) : [],
+  );
 }

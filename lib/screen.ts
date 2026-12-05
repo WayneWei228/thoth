@@ -310,12 +310,20 @@ export function inputBoxText(screen: string): string {
   return /^Try ".*"$/.test(text) ? '' : text;
 }
 
-export function draftText(screen: string): string {
+export interface Cell {
+  ch: string;
+  dim: boolean;
+  inv: boolean;
+  gray: boolean;
+}
+
+export function styledLines(screen: string): Cell[][] {
   const text = screen.replaceAll(new RegExp(String.raw`${ESC}\][^\u0007${ESC}]*(?:\u0007|${ESC}\\)`, 'g'), '');
   const sgr = new RegExp(String.raw`${ESC}\[([\d;:]*)m|${ESC}\[[\d;?]*[A-Za-z]`, 'y');
-  const lines: { ch: string; dim: boolean; inv: boolean }[][] = [[]];
+  const lines: Cell[][] = [[]];
   let dim = false;
   let inverse = false;
+  let gray = false;
   for (let i = 0; i < text.length;) {
     sgr.lastIndex = i;
     const m = sgr.exec(text);
@@ -323,32 +331,43 @@ export function draftText(screen: string): string {
       const params = (m[1] ?? 'x').split(';');
       for (let k = 0; k < params.length; k++) {
         const p = params[k] ?? '';
-        if (p === '' || p === '0') dim = inverse = false;
+        if (p === '' || p === '0') dim = inverse = gray = false;
         else if (p === '22') dim = false;
         else if (p === '2') dim = true;
         else if (p === '7') inverse = true;
         else if (p === '27') inverse = false;
-        else if (/^[345]8$/.test(p)) k += params[k + 1] === '5' ? 2 : params[k + 1] === '2' ? 4 : 0;
+        else if (p === '90') gray = true;
+        else if (p === '39' || /^3[0-7]$/.test(p) || /^9[1-7]$/.test(p)) gray = false;
+        else if (/^[345]8$/.test(p)) {
+          if (p === '38') gray = false;
+          k += params[k + 1] === '5' ? 2 : params[k + 1] === '2' ? 4 : 0;
+        }
       }
       i += m[0].length;
       continue;
     }
     const ch = String.fromCodePoint(text.codePointAt(i) ?? 0);
     if (ch === '\n') lines.push([]);
-    else lines.at(-1)?.push({ ch, dim, inv: inverse });
+    else lines.at(-1)?.push({ ch, dim, inv: inverse, gray });
     i += ch.length;
   }
+  return lines;
+}
+
+export function draftText(screen: string): string {
+  const lines = styledLines(screen);
   const plain = lines.map((l) => l.map((c) => c.ch).join(''));
   const rules = plain.flatMap((l, i) => (/^─{10,}/.test(l.trim()) ? [i] : []));
   const end = rules.at(-1) ?? -1;
   const start = rules.at(-2) ?? -1;
   if (start < 0) return '';
-  const box = lines.slice(start + 1, end).flatMap((l, i) => (i ? [{ ch: ' ', dim: false, inv: false }, ...l] : l));
+  const box = lines
+    .slice(start + 1, end)
+    .flatMap((l, i) => (i ? [{ ch: ' ', dim: false, inv: false, gray: false }, ...l] : l));
   const at = box.findIndex((c) => c.ch === '❯');
   if (at < 0) return '';
   const rest = box.slice(at + 1);
-  const typed = (c: { ch: string; dim: boolean; inv: boolean }, i: number): boolean =>
-    !c.dim && c.ch.trim() !== '' && !(c.inv && rest[i + 1]?.dim === true);
+  const typed = (c: Cell, i: number): boolean => !c.dim && c.ch.trim() !== '' && !(c.inv && rest[i + 1]?.dim === true);
   if (!rest.some(typed)) return '';
   return rest
     .map((c) => c.ch)

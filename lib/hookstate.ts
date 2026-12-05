@@ -48,7 +48,7 @@ export function hookState(event: string, payload: HookEventPayload = {}): HookSt
       return runningTasks(payload) > 0 ? 'working' : 'idle';
     }
     case 'Interrupt': {
-      return 'idle';
+      return runningTasks(payload) > 0 ? 'working' : 'idle';
     }
     case 'SessionEnd': {
       return 'stopped';
@@ -147,7 +147,7 @@ export function applyHook(
     if (ask) next.ask = ask;
   }
   const bg =
-    event === 'Stop' || event === 'StopFailure'
+    event === 'Stop' || event === 'StopFailure' || (event === 'Interrupt' && Array.isArray(payload.background_tasks))
       ? runningTasks(payload)
       : event === 'SessionStart' || event === 'SessionEnd'
         ? 0

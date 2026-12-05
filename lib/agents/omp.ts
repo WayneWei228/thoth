@@ -36,9 +36,7 @@ export const omp: AgentProvider = {
     images: true,
     commands: false,
     asks: false,
-    transcript: false,
     migrate: false,
-    folderTrust: false,
     fork: false,
   },
   input: {

@@ -1,4 +1,4 @@
-import type { ChatItem } from '../chat.ts';
+import type { ChatItem, ToolBlock } from '../chat.ts';
 import type { BrainFiles } from '../claude_args.ts';
 import type { ProcessRecord } from '../elsewhere.ts';
 import type { LimitHit } from './limits.ts';
@@ -90,10 +90,15 @@ export interface Capabilities {
   images: boolean;
   commands: boolean;
   asks: boolean;
-  transcript: boolean;
   migrate: boolean;
-  folderTrust: boolean;
   fork: boolean;
+}
+
+export interface TranscriptReader {
+  itemId: (id: string) => boolean;
+  toolId: (id: string) => boolean;
+  before: (file: string, beforeId: string, count: number) => Promise<{ items: ChatItem[]; more: boolean }>;
+  tool: (file: string, toolId: string) => Promise<ToolBlock | null>;
 }
 
 export interface InputRules {
@@ -141,6 +146,7 @@ export interface AgentProvider {
   readonly input: InputRules;
   availability: () => Availability;
   probeQuota?: (io: QuotaIo) => Promise<ProbeReading>;
+  probeAfterFailure?: boolean;
   limitFromHook?: (event: string, payload: unknown, nowMs: number) => LimitHit | null;
   statusLineQuota?: (input: unknown, nowMs: number) => ProbeReading | null;
   availabilityAsync: () => Promise<Availability>;
@@ -148,7 +154,14 @@ export interface AgentProvider {
   start: (ctx: StartContext) => StartPlan;
   parseScreen: (screen: string) => ScreenRead;
   inputBoxText: (screen: string) => string;
+  forkInput?: string;
+  forks?: (screen: string) => number;
+  forkPoint?: (sid: string) => number;
+  draftText?: (styledScreen: string) => string;
+  listCommands?: (folder: string) => Promise<unknown[]>;
   pasteDialog?: (screen: string) => boolean;
+  trustFolder?: (o: { folder: string; workRoot: string }) => 'trusted' | 'already';
+  trustOwnFolder?: (folder: string) => 'trusted' | 'already';
   received?: (win: { sid: string; folder: string; started: number }, text: string, since: number) => boolean;
   noteSessionFile?: (sid: string, file: string) => void;
   resolveSid: (i: SidInput) => string;
@@ -156,6 +169,8 @@ export interface AgentProvider {
   info: (sid: string, folder: string) => SessionInfo | null;
   chat: (sid: string, folder: string, limit?: number) => SessionChat;
   sessionFile: (sid: string, folder: string) => string | null;
+  conversationStarted?: (sid: string) => boolean;
+  transcript?: TranscriptReader;
   readonly recordsDir: string;
   dialogue: (sid: string, folder: string) => Turn[];
   history: (folder: string) => HistoryItem[];

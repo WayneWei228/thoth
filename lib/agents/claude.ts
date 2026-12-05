@@ -5,13 +5,14 @@ import path from 'node:path';
 
 import * as Asks from '../asks.ts';
 import { claudeQueue, readDialogue, readTail } from '../brief.ts';
-import { TranscriptFile } from '../chat.ts';
+import { TranscriptFile, isToolId, itemsBefore, toolInTranscript } from '../chat.ts';
 import { claudeArgs, stateHooks } from '../claude_args.ts';
+import { ask as askCommands } from '../commands.ts';
 import { newestSid, sameConversation } from '../continued.ts';
 import { outsideHolders, paneSessions, readRecords } from '../elsewhere.ts';
 import * as Paste from '../paste.ts';
-import { parseScreen, inputBoxText } from '../screen.ts';
-import { isTrusted } from '../trust.ts';
+import { draftText, parseScreen, inputBoxText } from '../screen.ts';
+import { isTrusted, trustFolder } from '../trust.ts';
 import { ne } from '../truthy.ts';
 import { accountHash, located } from './detect.ts';
 import { claudeHookLimit } from './limits.ts';
@@ -246,9 +247,7 @@ export const claude: AgentProvider = {
     images: true,
     commands: true,
     asks: true,
-    transcript: true,
     migrate: true,
-    folderTrust: true,
     fork: true,
   },
   input: {
@@ -265,6 +264,7 @@ export const claude: AgentProvider = {
   availabilityAsync: () => Promise.resolve({ available: true }),
   probeQuota: async (io) => readingOf(await probeClaude({ home: io.home, env: io.env, now: Date.now() })),
   limitFromHook: claudeHookLimit,
+  trustFolder: (o) => trustFolder(o),
   statusLineQuota: claudeStatusQuota,
   detect,
   start: (c) => {
@@ -283,6 +283,8 @@ export const claude: AgentProvider = {
   },
   parseScreen,
   inputBoxText,
+  draftText,
+  listCommands: (folder) => askCommands(folder),
   resolveSid: (i) => {
     const exact = i.running ? i.paneSid : '';
     const newest = newestSid(path.join(projectsDir(), slugOf(i.folder)), exact || i.sid);
@@ -296,6 +298,12 @@ export const claude: AgentProvider = {
     if (!isUuid(sid)) return null;
     const file = transcriptPath(folder, sid);
     return fs.existsSync(file) ? file : null;
+  },
+  transcript: {
+    itemId: isUuid,
+    toolId: isToolId,
+    before: (file, beforeId, count) => itemsBefore(file, beforeId, { count }),
+    tool: (file, id) => toolInTranscript(file, id),
   },
   recordsDir: '~/.claude/projects',
   history,

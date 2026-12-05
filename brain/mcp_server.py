@@ -40,7 +40,7 @@ location = brain_location
 TOKEN_FILE = os.path.expanduser(os.environ.get("CC_BRAIN_DIR", "~/.config/cc-brain")) + "/token"
 PROTOCOL = "2025-06-18"
 
-ABOUT = ("The central brain indexes every Claude Code, Codex and oh-my-pi session and memory file on ALL of the user's "
+ABOUT = ("The central brain indexes every Claude Code, Codex, oh-my-pi and Antigravity (agy) session and memory file on ALL of the user's "
          "devices (for example a Mac and Windows PCs). ")
 
 TOOLS = [

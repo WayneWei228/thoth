@@ -61,8 +61,8 @@ export async function switchMode(target: PickableMode, io: ModeIo, settleMs = 25
   return now;
 }
 
-export function refuseSwitch(state: string, canCommands: boolean): string | null {
-  if (!canCommands) return 'Permission modes switch only in a Claude Code session';
+export function refuseSwitch(state: string, isClaude: boolean): string | null {
+  if (!isClaude) return 'Permission modes switch only in a Claude Code session';
   if (state === 'needs') return 'Answer the question first, then switch the mode';
   if (state !== 'idle' && state !== 'working') return 'Claude Code has not started in this window yet';
   return null;

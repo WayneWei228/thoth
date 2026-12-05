@@ -49,7 +49,7 @@ export function newRequest<T>(
 ): Promise<T> {
   const rid = args['requestId'];
   return validId(rid)
-    ? once.run(rid, () => start(args), content(args, ['folder', 'agent', 'sid', 'name', 'mcp']))
+    ? once.run(rid, () => start(args), content(args, ['folder', 'agent', 'sid', 'name', 'mcp', 'text']))
     : start(args);
 }
 

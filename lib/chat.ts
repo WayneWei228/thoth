@@ -212,7 +212,7 @@ export function toolDetail(name: string | undefined, input: Record<string, unkno
   return full && full !== summary ? full : null;
 }
 
-function filesOf(text: string, images: ImageRef[]): FileRef[] {
+export function filesOf(text: string, images: ImageRef[]): FileRef[] {
   const files: FileRef[] = [];
   for (const p of text.match(ATTACH_RE) ?? []) {
     if (IMAGE_RE.test(p)) images.push({ path: p });

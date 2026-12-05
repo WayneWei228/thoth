@@ -1,8 +1,12 @@
 import path from 'node:path';
 
 import * as Agy from '../agy.ts';
+import { ask as askCommands } from '../agy_commands.ts';
 import { agyHookEnv } from '../agy_hooks.ts';
-import { located } from './detect.ts';
+import { trustAgyFolder, trustOwnAgyFolder } from '../trust.ts';
+import { agyHookLimit, probeAgy } from './agy_quota.ts';
+import { findBin } from './bin.ts';
+import { located, realIo } from './detect.ts';
 import { hookSidFree, turnsOf } from './turns.ts';
 import type { AgentProvider, DetectIo, Detection } from './types.ts';
 
@@ -32,6 +36,8 @@ async function detect(io: DetectIo): Promise<Detection> {
   };
 }
 
+const agySettingsFile = (): string => path.join(Agy.stateDir(), 'settings.json');
+
 export const agy: AgentProvider = {
   id: 'agy',
   name: Agy.NAME,
@@ -40,13 +46,11 @@ export const agy: AgentProvider = {
   sessionEnv: '',
   can: {
     resume: true,
-    images: false,
-    commands: false,
-    asks: false,
-    transcript: false,
+    images: true,
+    commands: true,
+    asks: true,
     migrate: false,
-    folderTrust: false,
-    fork: false,
+    fork: true,
   },
   input: {
     clearKey: 'C-u',
@@ -60,14 +64,30 @@ export const agy: AgentProvider = {
   },
   availability: Agy.availability,
   availabilityAsync: Agy.availabilityAsync,
+  probeQuota: (io) => probeAgy(io.which('agy'), io.env[Agy.DIR_ENV] ?? '', realIo.run, Date.now),
+  probeAfterFailure: true,
+  limitFromHook: agyHookLimit,
   detect,
   start: (c) => {
     const env = agyHookEnv(c, { geminiDir: Agy.geminiDir() });
     const envPrefix = env.length > 0 ? `env ${env.join(' ')} ` : '';
     return { command: Agy.command(c.sid, '', envPrefix), gate: false, markStarted: true };
   },
+  trustFolder: (o) => trustAgyFolder({ ...o, settingsFile: agySettingsFile() }),
+  trustOwnFolder: (folder) => trustOwnAgyFolder({ folder, settingsFile: agySettingsFile() }),
   parseScreen: Agy.parseScreen,
   inputBoxText: Agy.inputBoxText,
+  forkInput: '/fork',
+  forks: Agy.forks,
+  forkPoint: Agy.nextStep,
+  draftText: Agy.draftText,
+  listCommands: (folder) => {
+    const a = Agy.availability();
+    const bin = findBin('agy');
+    return a.available && bin !== null
+      ? askCommands(folder, { bin })
+      : Promise.reject(new Error(a.reason ?? `${Agy.NAME} is not installed`));
+  },
   resolveSid: (i) => {
     if (!i.running) return '';
     const hooked = hookSidFree(i.hookSid, i.claimed, isUuid);
@@ -80,10 +100,18 @@ export const agy: AgentProvider = {
   chat: (sid, _folder, limit) => Agy.chat(sid, limit),
   dialogue: (sid) => turnsOf(Agy.chat(sid, 40)),
   sessionFile: (sid) => Agy.sessionFile(sid),
+  conversationStarted: Agy.conversationStarted,
+  transcript: {
+    itemId: Agy.isItemId,
+    toolId: Agy.isToolId,
+    before: Agy.itemsBefore,
+    tool: Agy.toolIn,
+  },
   get recordsDir() {
     return path.join(Agy.stateDir(), 'brain');
   },
   history: (folder) => Agy.history(folder),
+  recentFolders: Agy.recentFolders,
   outside: (o) => ({
     records: Agy.outsideRecords(o.inPanel, { claimed: o.claimed, ps: o.ps ?? null }).map((r) => ({ ...r })),
   }),

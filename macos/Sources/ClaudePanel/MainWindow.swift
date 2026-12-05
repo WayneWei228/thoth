@@ -74,15 +74,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func addSidebarButton(_ w: NSWindow) {
-        let b = NSButton(image: Theme.icon("sidebar.left", "Show or Hide Sidebar")!, target: split,
-                         action: #selector(NSSplitViewController.toggleSidebar(_:)))
-        b.bezelStyle = .accessoryBarAction
-        b.isBordered = false
-        b.contentTintColor = .secondaryLabelColor
+        let b = ChromeButton(symbol: "sidebar.left", label: "Show or Hide Sidebar", target: split,
+                             action: #selector(NSSplitViewController.toggleSidebar(_:)))
         b.toolTip = "Show or Hide Sidebar (⌃⌘S)"
         b.setAccessibilityIdentifier("window.sidebarToggle")
-        b.frame = NSRect(x: 6, y: 0, width: 28, height: 28)
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 36, height: 28))
+        b.translatesAutoresizingMaskIntoConstraints = true
+        b.frame = NSRect(x: 4, y: (ChromeButton.rowHeight - ChromeButton.side) / 2, width: ChromeButton.side, height: ChromeButton.side)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: ChromeButton.side + 8, height: ChromeButton.rowHeight))
         box.addSubview(b)
         let acc = NSTitlebarAccessoryViewController()
         acc.view = box
@@ -259,9 +257,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private var hints: [String: String] { sel.hints }
     private let tidyFollow = TidyFollow()
     private var deciding: Set<String> = []
-    private var renaming: InlineRenameField?
-    private var pendingNames: [String: String] = [:]
-    private var reloadWaiting = false
     private static let joinHeader = "Wants to join"
     private static let confirmHeader = "Needs your confirmation"
     private let bar = NSView()
@@ -300,7 +295,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         table.delegate = self
         table.target = self
         table.action = #selector(rowClicked)
-        table.doubleAction = #selector(rowDoubleClicked)
         table.registerForDraggedTypes([Self.dragType])
         table.setDraggingSourceOperationMask(.move, forLocal: true)
         table.draggingDestinationFeedbackStyle = .gap
@@ -320,9 +314,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         mark.isHidden = !web
         mark.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(mark)
-        let newBtn = NSButton(image: Theme.icon("plus", "New Session")!, target: self, action: #selector(newSession))
-        newBtn.bezelStyle = .accessoryBarAction
-        newBtn.isBordered = false
+        let newBtn = ChromeButton(symbol: "plus", label: "New Session", target: self, action: #selector(newSession))
         newBtn.toolTip = "New session in a folder"
         newBtn.setAccessibilityIdentifier("sidebar.newSession")
         newBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -356,15 +348,15 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             barLabel.trailingAnchor.constraint(lessThanOrEqualTo: allBtn.leadingAnchor, constant: -6),
         ])
         NSLayoutConstraint.activate([
-            brand.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            mark.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 116),
+            brand.centerYAnchor.constraint(equalTo: root.topAnchor, constant: ChromeButton.rowHeight / 2),
+            mark.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 110),
             mark.centerYAnchor.constraint(equalTo: brand.centerYAnchor, constant: 1),
             web ? brand.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 7)
-                : brand.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 118),
+                : brand.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 110),
             newBtn.centerYAnchor.constraint(equalTo: brand.centerYAnchor),
             brand.trailingAnchor.constraint(lessThanOrEqualTo: newBtn.leadingAnchor, constant: -6),
-            newBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: root.topAnchor, constant: 44),
+            newBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
+            scroll.topAnchor.constraint(equalTo: root.topAnchor, constant: ChromeButton.rowHeight + 10),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: settingsBtn.topAnchor, constant: -6),
@@ -442,9 +434,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func reload() {
-        if renaming != nil { reloadWaiting = true; return }
         let sessions = Backend.shared.sessions
-        for s in sessions where pendingNames[s.id] == s.name { pendingNames[s.id] = nil }
         followTidy()
         sel.reconcile(sessions.map(Self.item))
         let local = sessions.filter { !$0.isRemote }
@@ -517,7 +507,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        guard !selecting, renaming == nil, sections.indices.contains(row), sections[row] != nil,
+        guard !selecting, sections.indices.contains(row), sections[row] != nil,
               case .session(let s) = rows[row] else { return nil }
         let item = NSPasteboardItem()
         item.setString(s.id, forType: Self.dragType)
@@ -754,7 +744,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             } else {
                 let d = StatusDot(); d.state = s.sessionState; dot = d
             }
-            let name: NSTextField = renaming?.sessionId == s.id ? renaming! : label(pendingNames[s.id] ?? s.name, .body, weight: .medium)
+            let name = label(s.name, .body, weight: .medium)
             let time = label(s.sessionState == .needs ? "Needs you" : ago(s.activity), .caption, color: s.sessionState == .needs ? Theme.red : .tertiaryLabelColor)
             time.setContentCompressionResistancePriority(.required, for: .horizontal)
             v.addSubview(dot); v.addSubview(name); v.addSubview(time)
@@ -925,52 +915,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return rv
     }
 
-    @objc private func rowDoubleClicked() {
-        let row = table.clickedRow
-        guard !selecting, row >= 0, row < rows.count, case .session(let s) = rows[row] else { return }
-        DispatchQueue.main.async { [weak self] in self?.beginRename(s) }
-    }
-
-    func beginRename(_ s: Session) {
-        guard InlineRename.allowed(s), renaming == nil, isViewLoaded else { return }
-        let field = InlineRenameField(s)
-        field.stringValue = pendingNames[s.id] ?? s.name
-        field.delegate = self
-        reload()
-        renaming = field
-        reloadWaiting = false
-        if let row = rows.firstIndex(where: { if case .session(let x) = $0 { return x.id == s.id } else { return false } }) {
-            suppress = true
-            table.reloadData(forRowIndexes: [row], columnIndexes: [0])
-            _ = table.view(atColumn: 0, row: row, makeIfNecessary: true)
-            select(selectedPage)
-            suppress = false
-        }
-        guard field.window != nil else { renaming = nil; return }
-        field.window?.makeFirstResponder(field)
-        field.currentEditor()?.selectAll(nil)
-    }
-
-    private func endRename(commit: Bool) {
-        guard let field = renaming else { return }
-        renaming = nil
-        let draft = field.currentEditor()?.string ?? field.stringValue
-        field.delegate = nil
-        if commit, let s = Backend.shared.sessions.first(where: { $0.id == field.sessionId }),
-           let name = InlineRename.nameToCommit(draft: draft, current: pendingNames[s.id] ?? s.name) {
-            pendingNames[s.id] = SessionMenu.keptName(name)
-            InlineRename.send(s, name) { [weak self] in
-                self?.pendingNames[s.id] = nil
-                self?.reload()
-            }
-        }
-        if view.window?.firstResponder === field.currentEditor() { view.window?.makeFirstResponder(table) }
-        reloadWaiting = false
-        reload()
-    }
-
     @objc private func rowClicked() {
-        if renaming != nil { return }
         let row = table.clickedRow
         guard row >= 0, row < rows.count, case .session(let s) = rows[row] else { return }
         if selecting {
@@ -988,22 +933,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case .session(let s): selectedPage = .session(s.id); onSelect?(.session(s.id))
         case .header, .device, .join, .confirm: break
         }
-    }
-}
-
-extension SidebarViewController: NSTextFieldDelegate {
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        guard control === renaming, !textView.hasMarkedText() else { return false }
-        switch InlineRename.action(for: commandSelector) {
-        case .commit: endRename(commit: true); return true
-        case .cancel: endRename(commit: false); return true
-        case .passThrough: return false
-        }
-    }
-
-    func controlTextDidEndEditing(_ obj: Notification) {
-        guard let field = obj.object as? InlineRenameField, field === renaming else { return }
-        endRename(commit: true)
     }
 }
 
@@ -1028,7 +957,7 @@ extension SidebarViewController: NSMenuDelegate {
         }
         guard row >= 0, case .session(let s) = rows[row] else { return }
         let m = SessionMenu.make(for: s, open: { [weak self] in self?.onSelect?(.session(s.id)) },
-                                 rename: { [weak self] in DispatchQueue.main.async { self?.beginRename(s) } })
+                                 rename: { SessionMenu.askRename(s) })
         for item in m.items { m.removeItem(item); menu.addItem(item) }
         addGroupItems(menu, s, row: row)
     }
@@ -1135,5 +1064,57 @@ enum LastPage {
         let v = saved
         guard v["id"] == id, let sid = v["sid"], !sid.isEmpty else { return nil }
         return sid
+    }
+}
+
+final class ChromeButton: NSButton {
+    static let side: CGFloat = 24
+    static let rowHeight: CGFloat = 28
+    private var tracking: NSTrackingArea?
+    private var hovering = false { didSet { paint() } }
+
+    init(symbol: String, label: String, target: AnyObject?, action: Selector) {
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        imagePosition = .imageOnly
+        imageScaling = .scaleNone
+        self.target = target
+        self.action = action
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        contentTintColor = .secondaryLabelColor
+        setAccessibilityLabel(label)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: Self.side).isActive = true
+        heightAnchor.constraint(equalToConstant: Self.side).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func paint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill = isHighlighted ? NSColor.labelColor.withAlphaComponent(0.16) : hovering ? NSColor.labelColor.withAlphaComponent(0.09) : .clear
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.allowsImplicitAnimation = true
+                layer?.backgroundColor = fill.cgColor
+            }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(t)
+        tracking = t
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseDown(with event: NSEvent) {
+        isHighlighted = true; paint()
+        super.mouseDown(with: event)
+        isHighlighted = false; paint()
     }
 }

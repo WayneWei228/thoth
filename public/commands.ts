@@ -3,6 +3,7 @@ export interface Command {
   description: string;
   hint: string;
   folders?: string[];
+  agent?: string;
 }
 
 export interface TargetSession {
@@ -16,6 +17,7 @@ export interface TargetSession {
 
 export interface Target {
   id: string | null;
+  agent: string | null;
   title: string;
   detail: string;
 }
@@ -50,10 +52,24 @@ export function matches(all: Command[], query: string): Command[] {
 export const listOpen = (text: string, dismissedFor: string | null): boolean =>
   text.startsWith('/') && !/\s/.test(text) && text !== dismissedFor;
 
-export const rowOf = (c: Command): { title: string; detail: string } => ({
-  title: `/${c.name}`,
-  detail: c.hint === '' ? c.description : `${c.hint}  ${c.description}`,
-});
+export const COMMANDS_URL = '/api/commands?agent=all';
+
+export const AGENT_NAME: Record<string, string> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  omp: 'oh-my-pi',
+  agy: 'Antigravity',
+};
+export const commandAgent = (c: { agent?: string | undefined }): string =>
+  c.agent === undefined || c.agent === '' ? 'claude' : c.agent;
+const agentLabel = (id: string): string => AGENT_NAME[id] ?? id;
+const withAgent = (agent: string, text: string): string =>
+  agent === 'claude' ? text : `${agentLabel(agent)} · ${text}`;
+
+export function rowOf(c: Command): { title: string; detail: string } {
+  const text = c.hint === '' ? c.description : `${c.hint}  ${c.description}`;
+  return { title: `/${c.name}`, detail: withAgent(commandAgent(c), text) };
+}
 
 const STATE_LABEL: Record<string, string> = {
   needs: 'Needs you',
@@ -66,20 +82,28 @@ const STATE_LABEL: Record<string, string> = {
 };
 const baseName = (p: string): string => p.replace(/\/+$/, '').split('/').pop() ?? '';
 
-export function targets(command: Command, sessions: TargetSession[], defaultFolder: string): Target[] {
-  const { folders } = command;
+const runsIn = (c: Command, s: TargetSession): boolean =>
+  commandAgent(s) === commandAgent(c) && (c.folders === undefined || c.folders.includes(s.folder));
+
+export function targets(named: Command[], sessions: TargetSession[], defaultFolder: string): Target[] {
   const out: Target[] = sessions
-    .filter((s) => (s.agent ?? 'claude') === 'claude' && (folders === undefined || folders.includes(s.folder)))
+    .filter((s) => named.some((c) => runsIn(c, s)))
     .toSorted((a, b) => (b.activity ?? 0) - (a.activity ?? 0))
     .map((s) => ({
       id: s.id,
+      agent: null,
       title: s.name,
-      detail: `${baseName(s.folder)} · ${STATE_LABEL[s.state] ?? 'Ready'}`,
+      detail: withAgent(commandAgent(s), `${baseName(s.folder)} · ${STATE_LABEL[s.state] ?? 'Ready'}`),
     }));
-  if (folders === undefined) {
-    const folder = baseName(defaultFolder);
-    out.push({ id: null, title: 'New session', detail: folder === '' ? 'the default folder' : `in ${folder}` });
-  }
+  const folder = baseName(defaultFolder);
+  const agents = [...new Set(named.filter((c) => c.folders === undefined).map(commandAgent))];
+  for (const agent of agents)
+    out.push({
+      id: null,
+      agent,
+      title: agent === 'claude' ? 'New session' : `New ${agentLabel(agent)} session`,
+      detail: folder === '' ? 'the default folder' : `in ${folder}`,
+    });
   return out;
 }
 
@@ -129,7 +153,7 @@ export interface PickerDeps {
   sessions: () => TargetSession[];
   defaultFolder: () => string;
   toast: (msg: string) => void;
-  send: (text: string, files: string[], target: string | null, name: string) => void;
+  send: (text: string, files: string[], target: Target) => void;
   fetchList: () => Promise<Command[]>;
   now?: () => number;
 }
@@ -206,7 +230,7 @@ export function makePicker(d: PickerDeps): Picker {
       return;
     }
     mode = { kind: 'commands', found };
-    show(found.map(rowOf), 'Claude Code commands · ↑↓ to choose · Enter to pick · Esc to close');
+    show(found.map(rowOf), 'Slash commands · ↑↓ to choose · Enter to pick · Esc to close');
   }
 
   function textChanged(): void {
@@ -234,7 +258,7 @@ export function makePicker(d: PickerDeps): Picker {
       const { text, files } = mode;
       close();
       d.clear();
-      d.send(text, files, t.id, t.title);
+      d.send(text, files, t);
     }
   }
 
@@ -267,17 +291,17 @@ export function makePicker(d: PickerDeps): Picker {
         return true;
       }
       askedOnSend = false;
-      d.toast("Could not load Claude Code's commands. Try again in a moment.");
+      d.toast('Could not load the slash commands. Try again in a moment.');
       return true;
     }
     askedOnSend = false;
-    const command = commands.find((c) => c.name === name);
-    if (!command) return false;
+    const named = commands.filter((c) => c.name === name);
+    if (named.length === 0) return false;
     if (mode.kind === 'sessions') {
       pick(selected);
       return true;
     }
-    const list = targets(command, d.sessions(), d.defaultFolder());
+    const list = targets(named, d.sessions(), d.defaultFolder());
     if (list.length === 0) {
       d.toast(`No open session has /${name}`);
       return true;
@@ -297,6 +321,15 @@ export function makePicker(d: PickerDeps): Picker {
       select(i, false);
     },
   };
+}
+
+export function commandBody(
+  text: string,
+  attachments: string[],
+  to: Target,
+): { text: string; attachments: string[]; target?: string; agent?: string } {
+  if (to.id !== null) return { text, attachments, target: to.id };
+  return to.agent === null ? { text, attachments } : { text, attachments, agent: to.agent };
 }
 
 export function retryTarget(

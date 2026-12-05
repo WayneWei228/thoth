@@ -13,6 +13,9 @@ export const provider = (id: unknown): AgentProvider => PROVIDERS.find((p) => p.
 export const agentId = (id: unknown): string => provider(id).id;
 export const validChoice = (id: unknown): boolean => id === undefined || id === null || id === '' || isAgent(id);
 
+export const hasConversation = (p: AgentProvider, sid: string, folder: string): boolean =>
+  (p.sessionFile(sid, folder) ?? '') !== '' || p.conversationStarted?.(sid) === true;
+
 export function registerForTest(p: AgentProvider): () => void {
   if (isAgent(p.id)) throw new Error(`agent ${p.id} is registered already`);
   PROVIDERS.push(p);

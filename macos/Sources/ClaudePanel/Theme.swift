@@ -374,24 +374,44 @@ enum Toast {
         min(ceil(textHeight), max(40, (windowHeight * 0.4).rounded(.down)))
     }
 
+    static let errorFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    static let errorCloseSize: CGFloat = 24
+
+    static func errorTextWidth(box width: CGFloat) -> CGFloat {
+        max(1, width - 12 - 8 - errorCloseSize - 6)
+    }
+
+    static func errorTextHeight(_ text: String, font: NSFont, width: CGFloat) -> CGFloat {
+        let measured = NSAttributedString(string: text, attributes: [.font: font])
+            .boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading])
+            .height
+        return max(ceil(measured), ceil(font.ascender - font.descender + font.leading))
+    }
+
     static func error(_ text: String) {
         guard let content = host else { return }
         errorView?.removeFromSuperview()
+        errorView = errorBox(text, in: content)
+        announce("Error: \(text)", high: true)
+    }
+
+    static func errorBox(_ text: String, in content: NSView) -> NSView {
         let box = NSView()
         box.wantsLayer = true
         box.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.92).cgColor
         box.layer?.cornerRadius = 8
         box.setAccessibilityIdentifier("main.errorToast")
-        let width = min(content.bounds.width * 0.8, 560)
-        let textWidth = max(120, width - 12 - 38)
+        let width = min((content.bounds.width * 0.8).rounded(.down), 560)
+        let textWidth = errorTextWidth(box: width)
         let scroll = NSTextView.scrollableTextView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         scroll.setAccessibilityIdentifier("main.errorToast.scroll")
-        guard let tv = scroll.documentView as? NSTextView else { return }
+        let tv = scroll.documentView as! NSTextView
         tv.string = text
-        tv.font = .systemFont(ofSize: 13, weight: .medium)
+        tv.font = errorFont
         tv.textColor = .white
         tv.drawsBackground = false
         tv.isEditable = false
@@ -400,8 +420,7 @@ enum Toast {
         tv.textContainer?.lineFragmentPadding = 0
         tv.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
         tv.setAccessibilityIdentifier("main.errorToast.text")
-        tv.layoutManager?.ensureLayout(for: tv.textContainer!)
-        let textHeight = tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 18
+        let textHeight = errorTextHeight(text, font: errorFont, width: textWidth)
         let close = ActionButton("", symbol: "xmark") { [weak box] in box?.removeFromSuperview(); if errorView === box { errorView = nil } }
         close.setAccessibilityLabel("Close error")
         close.setAccessibilityIdentifier("main.errorToast.close")
@@ -419,11 +438,10 @@ enum Toast {
             close.leadingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: 8),
             close.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -6),
             close.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
-            close.widthAnchor.constraint(greaterThanOrEqualToConstant: 24),
-            close.heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
+            close.widthAnchor.constraint(equalToConstant: errorCloseSize),
+            close.heightAnchor.constraint(equalToConstant: errorCloseSize),
         ])
-        errorView = box
-        announce("Error: \(text)", high: true)
+        return box
     }
 
     static func show(_ text: String) {

@@ -129,6 +129,22 @@ export function claudeEvent(input: unknown): ClaudeEvent | null {
     };
   if (name === 'Stop') {
     const extra = i['fullyIdle'] === false ? { background_tasks: [{ status: 'running' }] } : {};
+    if (i['terminationReason'] === 'ERROR')
+      return {
+        event: 'StopFailure',
+        payload: {
+          hook_event_name: 'StopFailure',
+          ...base,
+          ...extra,
+          error: str(i['error']).slice(0, 4096),
+          model: str(i['modelName']).slice(0, 200),
+        },
+      };
+    if (i['terminationReason'] === 'USER_CANCELED')
+      return {
+        event: 'Interrupt',
+        payload: { hook_event_name: 'Interrupt', ...base, background_tasks: extra.background_tasks ?? [] },
+      };
     return { event: 'Stop', payload: { hook_event_name: 'Stop', ...base, ...extra } };
   }
   return null;

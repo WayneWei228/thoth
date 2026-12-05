@@ -50,10 +50,10 @@ final class RouteWatcher {
         }
     }
 
-    func sendCommand(_ text: String, _ files: [String], target: String?, name: String) {
-        let again: () -> Void = { [weak self] in self?.sendCommand(text, files, target: target, name: name) }
+    func sendCommand(_ text: String, _ files: [String], target: String?, agent: String? = nil, name: String) {
+        let again: () -> Void = { [weak self] in self?.sendCommand(text, files, target: target, agent: agent, name: name) }
         var body: [String: Any] = ["text": text, "attachments": files]
-        if let target { body["target"] = target }
+        if let target { body["target"] = target } else if let agent { body["agent"] = agent }
         Backend.shared.send("command", body, fail: { [weak self] error in
             self?.failed(text: text, files: files, error: error, retry: again)
         }) { [weak self] r in

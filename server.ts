@@ -17,17 +17,7 @@ import * as Closed from './lib/closed.ts';
 import * as GitPlace from './lib/git_place.ts';
 import * as Changes from './lib/changes.ts';
 import * as Commands from './lib/commands.ts';
-import {
-  ChatRevisions,
-  wasSent,
-  wasSentFile,
-  missingChatStatus,
-  itemsBefore,
-  toolInTranscript,
-  isToolId,
-  crossSite,
-  TranscriptReads,
-} from './lib/chat.ts';
+import { ChatRevisions, wasSent, wasSentFile, missingChatStatus, crossSite, TranscriptReads } from './lib/chat.ts';
 import * as PhonePages from './lib/phone_pages.ts';
 import * as Echoes from './lib/echoes.ts';
 import * as Queue from './lib/queue.ts';
@@ -39,7 +29,9 @@ import { failoverAsk, reroute } from './lib/agents/reroute.ts';
 import { AgentQuotas } from './lib/agents/quotas.ts';
 import type { AgentReport } from './lib/agents/report.ts';
 import { AgentReports } from './lib/agents/reports.ts';
-import type { SessionChat } from './lib/agents/types.ts';
+import type { AgentProvider, SessionChat, TranscriptReader } from './lib/agents/types.ts';
+import { olderRead, toolRead } from './lib/agents/transcript.ts';
+import type { TranscriptSession } from './lib/agents/transcript.ts';
 import * as DiffView from './lib/diff_view.ts';
 import * as SessionFile from './lib/session_file.ts';
 import * as Copies from './lib/copies.ts';
@@ -68,6 +60,7 @@ import * as Media from './lib/media.ts';
 import * as Pairing from './lib/pairing.ts';
 import { isTempFolder } from './lib/paths.ts';
 import { pyArgs, python } from './lib/python.ts';
+import * as PaneCwd from './lib/pane_cwd.ts';
 import * as Paste from './lib/paste.ts';
 import * as Procs from './lib/procs.ts';
 import * as DevicePush from './lib/device_push.ts';
@@ -79,6 +72,8 @@ import * as PeerTidy from './lib/peer_tidy.ts';
 import * as Permissions from './lib/permissions.ts';
 import * as PermNeed from './lib/permneed.ts';
 import * as FolderAccess from './lib/folder_access.ts';
+import { forkInWindow } from './lib/fork_wait.ts';
+import * as ForkParents from './lib/fork_parents.ts';
 import * as FileSearch from './lib/file_search.ts';
 import * as RelayConfig from './lib/relay_client.ts';
 import * as PhonePush from './lib/phone_push.ts';
@@ -93,7 +88,7 @@ import * as UpdateJobs from './lib/update_jobs.ts';
 import * as AppBuild from './lib/app_build.ts';
 import { isWsl } from './lib/wsl.ts';
 import * as router from './lib/router.ts';
-import { ANSI, inputBoxText, draftText, type MenuOption } from './lib/screen.ts';
+import { ANSI, draftText, type MenuOption } from './lib/screen.ts';
 import * as Asks from './lib/asks.ts';
 import * as Choose from './lib/choose.ts';
 import * as Setup from './lib/setup.ts';
@@ -103,13 +98,14 @@ import * as SetupPrompt from './lib/setup_prompt.ts';
 import { joinState } from './lib/thoth_setup.ts';
 import * as Thumb from './lib/thumb.ts';
 import * as Tidy from './lib/tidy.ts';
+import * as Trust from './lib/trust.ts';
+import * as LocalNew from './lib/local_new.ts';
 import * as LogTime from './lib/log_time.ts';
 import * as Perf from './lib/perf.ts';
 import * as PollGate from './lib/poll_gate.ts';
 import { answerFailure, requestUrl } from './lib/request_url.ts';
 import * as StaticCache from './lib/static_cache.ts';
 import * as TidyJobs from './lib/tidy_jobs.ts';
-import * as Trust from './lib/trust.ts';
 import * as WindowTarget from './lib/window_target.ts';
 import * as ModeKeys from './lib/mode_keys.ts';
 import * as AskMulti from './lib/ask_multi.ts';
@@ -245,6 +241,23 @@ async function windowFolder(id: string): Promise<string> {
       .find((f) => f !== '') ?? ''
   );
 }
+function realFolder(p: string): string | null {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+async function fixPaneCwd(id: string, folder: string): Promise<void> {
+  if (INST.mux || folder === '') return;
+  const pane = ((await tmux(['display-message', '-p', '-t', id, '#{pane_current_path}'])) ?? '').trim();
+  const cd = PaneCwd.cdCommand(pane, folder, realFolder);
+  if (cd === null) return;
+  console.log(`window ${id}: pane folder ${pane || '?'} is not ${folder}: cd`);
+  await tmux(['send-keys', '-t', id, 'C-u']);
+  await tmux(['send-keys', '-t', id, '-l', '--', cd]);
+  await tmux(['send-keys', '-t', id, 'Enter']);
+}
 async function createWindow({
   name,
   folder,
@@ -299,6 +312,7 @@ async function createWindow({
   if (!has(out)) throw new Error('tmux new-window failed');
   const id = out.trim();
   await waitForPrompt(id);
+  await fixPaneCwd(id, folder);
   await tmux(['send-keys', '-t', id, 'C-l']);
   if (run) {
     starting.add(id);
@@ -333,6 +347,15 @@ async function brainSessionFiles(): Promise<{ mcp: string; settings: string } | 
     : null;
 }
 
+const FORK_MARK = '@forkof';
+ForkParents.useFile(path.join(INST.home, 'fork-parents.json'));
+async function adoptFork(id: string, sid: string): Promise<void> {
+  const point = ForkParents.unmark(await tmux(['show-options', '-wqv', '-t', id, FORK_MARK]));
+  if (!point || point.parent === sid) return;
+  if (!ForkParents.record(sid, point)) console.log(`fork ${id}: could not save that ${sid} forks ${point.parent}`);
+  await tmux(['set-option', '-wu', '-t', id, FORK_MARK]);
+}
+
 async function startAgent(id: string, sid: string, agent: unknown, fork = false): Promise<string> {
   const { code, text: blocked } = await folderCheck(await windowFolder(id), true);
   if (blocked) {
@@ -343,9 +366,11 @@ async function startAgent(id: string, sid: string, agent: unknown, fork = false)
     return blocked;
   }
   await tmux(['set-option', '-wu', '-t', id, '@blocked']);
+  const folder = ((await tmux(['show-options', '-wqv', '-t', id, '@folder'])) ?? '').trim();
+  await fixPaneCwd(id, folder);
   const plan = Agents.provider(agent).start({
     sid: isUuid(sid) ? sid : '',
-    folder: ((await tmux(['show-options', '-wqv', '-t', id, '@folder'])) ?? '').trim(),
+    folder,
     brain: env('CC_PANEL_NO_BRAIN') ? null : await brainSessionFiles(),
     hookPort: env('CC_PANEL_NO_HOOKS') ? null : PORT,
     hookHost: HOST,
@@ -416,6 +441,10 @@ function ensureSession(): void {
   restoring = true;
   void (async () => {
     try {
+      if (home) {
+        await waitForPrompt(home);
+        await fixPaneCwd(home, HOME);
+      }
       await scanElsewhere();
       let windows = Restore.plan(
         saved as Parameters<typeof Restore.plan>[0],
@@ -1054,6 +1083,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
       });
       if (found && found !== sid) {
         await tmux(['set-option', '-w', '-t', id, '@sid', found]);
+        await adoptFork(id, found);
         if (!run.current()) return;
         claimed.delete(sid);
         sid = found;
@@ -1115,7 +1145,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
     if (tinfo && (!last || !running)) last = tinfo.reply || last;
     let waits: Waits | null = null;
     if (HookState.takesInput({ state, background }) && !blocked && prov.can.asks)
-      waits = timed('waits', performance.now(), await waitsOf(id, screen, tinfo, run.current));
+      waits = timed('waits', performance.now(), await waitsOf(id, prov, screen, tinfo, run.current));
     else boxSeen.delete(id);
     if (running && !prov.can.asks && prov.inputBoxText(screen) !== '') unsentBox.add(id);
     else unsentBox.delete(id);
@@ -1205,6 +1235,7 @@ const asksJudge = new Asks.AsksJudge(Asks.claudeAsks(path.join(INST.home, 'route
 
 async function waitsOf(
   id: string,
+  prov: Pick<AgentProvider, 'inputBoxText' | 'draftText'>,
   screen: string,
   tinfo: TInfo | null,
   current: () => boolean = () => true,
@@ -1214,10 +1245,10 @@ async function waitsOf(
     boxSeen.delete(id);
     return Asks.waitsFrom(undefined, asksJudge.of(tinfo?.final ?? ''), now);
   }
-  const box = inputBoxText(screen);
+  const box = prov.inputBoxText(screen);
   const old = boxSeen.get(id);
   const draft = Asks.needsCapture(old, box, now)
-    ? draftText((await tmux(['capture-pane', '-p', '-e', '-t', id])) ?? '')
+    ? (prov.draftText ?? draftText)((await tmux(['capture-pane', '-p', '-e', '-t', id])) ?? '')
     : null;
   if (!current()) return null;
   const seen = Asks.seeBox(old, box, draft, now);
@@ -1495,7 +1526,12 @@ try {
 } catch {
   routes = [];
 }
-const commandLists = Commands.cache();
+const commandLists = new Map(
+  Agents.providers().flatMap((p) => {
+    const ask = p.listCommands;
+    return p.can.commands && ask ? [[p.id, Commands.cache({ askFn: (folder) => ask(folder) })] as const] : [];
+  }),
+);
 const folderLists = FileSearch.sharedLister();
 let routeSeq = Date.now();
 const nextRouteId = (): string => `r${String(++routeSeq)}`;
@@ -2928,6 +2964,7 @@ async function setupCloudCode(nameIn: unknown): Promise<{
   };
 }
 interface NewSessionArgs {
+  ownApp?: boolean;
   folder?: unknown;
   sid?: unknown;
   name?: unknown;
@@ -2936,6 +2973,7 @@ interface NewSessionArgs {
   fork?: unknown;
 }
 async function newSession({
+  ownApp = false,
   folder,
   sid,
   name,
@@ -2952,14 +2990,47 @@ async function newSession({
   if (!Agents.validChoice(agent)) throw new Error('Unknown agent');
   const label = (asText(name) || path.basename(folder)).slice(0, 30);
   const cli = agentOf(agent);
+  const trustHere = (): void => {
+    if (ownApp) Trust.trustBeforeStart(Agents.provider(cli), folder, console.log);
+  };
   if (fork === true) {
     if (!sidText) throw new Error('Fork needs the conversation to copy');
-    if (!Agents.provider(cli).can.fork) throw new Error(`${agentLabel(cli)} cannot fork a conversation`);
+    const prov = Agents.provider(cli);
+    if (!prov.can.fork) throw new Error(`${agentLabel(cli)} cannot fork a conversation`);
     requireAgent(cli);
-    return { id: await createWindow({ name: label, folder, run: true, agent: cli, forkFrom: sidText }) };
+    const point = prov.forkPoint ? { parent: sidText, upTo: prov.forkPoint(sidText) } : null;
+    trustHere();
+    const id = await createWindow({ name: label, folder, run: true, agent: cli, forkFrom: sidText });
+    const then = prov.forkInput;
+    const count = prov.forks;
+    if (has(then) && count) {
+      await poll();
+      const done = await forkInWindow({
+        read: async () => (await tmux(['capture-pane', '-p', '-J', '-S', '-500', '-t', id])) ?? '',
+        count,
+        ready: (screen) => prov.parseScreen(screen).state === 'idle',
+        deliver: async () => {
+          await deliver(id, then, null);
+        },
+        close: async () => {
+          failPending(id, `${prov.name} did not fork`);
+          await tmux(['kill-window', '-t', id]);
+          pollSoon(100);
+        },
+        sleep,
+        now: Date.now,
+      });
+      if (!done)
+        throw new Error(
+          `${prov.name} did not confirm the fork in time; the new window was closed so it cannot write into the original conversation`,
+        );
+    }
+    if (point) await tmux(['set-option', '-w', '-t', id, FORK_MARK, ForkParents.mark(point)]);
+    return { id };
   }
   if (!Agents.provider(cli).can.migrate) {
     requireAgent(cli);
+    trustHere();
     if (sidText) {
       await poll();
       const open = snapshot.sessions.find((x) => x.sid === sidText && x.agent === cli && x.running);
@@ -3477,7 +3548,7 @@ const actions: Record<string, Action> = {
     if (sid === '') requireAgent(agent);
     else if (!prov.can.migrate) {
       requireAgent(agent);
-      if (!has(prov.sessionFile(sid, asText(folder))))
+      if (!Agents.hasConversation(prov, sid, asText(folder)))
         throw new Error(`No ${prov.name} conversation ${sid} in ${prov.recordsDir}`);
     }
     if (typeof folder !== 'string' || !folder || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory())
@@ -3546,7 +3617,7 @@ const actions: Record<string, Action> = {
     await deliver(id, r.task ?? r.text, r.id);
     return { id };
   },
-  async command({ text: textIn, target, folder: folderIn, attachments }) {
+  async command({ text: textIn, target, folder: folderIn, attachments, agent: agentIn }) {
     const text = withAttachments(textOrNull(textIn), attachments);
     const keys = Commands.typed(text);
     const cmd = Commands.parse(text);
@@ -3559,12 +3630,12 @@ const actions: Record<string, Action> = {
       const s = snapshot.sessions.find((x) => x.id === id);
       if (!s) throw new Error('No such session');
       if (!Agents.provider(s.agent).can.commands)
-        throw new Error(`Claude Code commands do not run in a ${agentLabel(s.agent)} session`);
+        throw new Error(`Slash commands do not run in a ${agentLabel(s.agent)} session`);
       name = s.name;
     } else {
       folder = asText(folderIn) || defaultFolder();
       if (!isDir(folder)) throw new Error('Folder not found');
-      const agent = Agents.providers().find((p) => p.can.commands)?.id ?? Agents.defaultProvider().id;
+      const agent = Commands.commandAgent(asText(agentIn), Agents.providers());
       id = await createWindow({ name: taskName('', `/${cmd.name}`), folder, sid: '', run: true, agent });
       await poll();
     }
@@ -3602,11 +3673,18 @@ const actions: Record<string, Action> = {
     broadcast();
     return {};
   },
-  new(body) {
+  async new(body) {
     const device = asText(body['device']);
     if (device && device !== LOCAL_DEVICE)
       throw new Error('A session on another computer can be started only from this Mac’s own Thoth');
-    return newSession(body);
+    const { result } = await LocalNew.startLocalNew(body, {
+      ownApp: ownAppArgs.has(body),
+      start: newSession,
+      poll,
+      deliver: (id, text) => deliver(id, text, null),
+      log: console.log,
+    });
+    return result;
   },
   async start({ id }) {
     const s = await findSession(id);
@@ -3625,10 +3703,7 @@ const actions: Record<string, Action> = {
   async permissionMode({ id, mode }) {
     const s = await findSession(id);
     if (!s) throw new Error('No such session');
-    const refused = ModeKeys.refuseSwitch(
-      s.options.length > 0 ? 'needs' : s.state,
-      Agents.provider(s.agent).can.commands,
-    );
+    const refused = ModeKeys.refuseSwitch(s.options.length > 0 ? 'needs' : s.state, s.agent === 'claude');
     if (refused !== null) throw new Error(refused);
     const read = async (): Promise<string> => (await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? '';
     if (mode === undefined || mode === null || mode === '') {
@@ -3807,7 +3882,13 @@ const actions: Record<string, Action> = {
       }
     }
     if (Restore.isLastWindow(await tmux(['list-windows', '-t', S, '-F', '#{window_id}']), id)) {
-      await tmux(['new-window', '-d', '-t', `${S}:`, '-n', 'home', '-c', HOME]);
+      const home = (
+        (await tmux(['new-window', '-d', '-P', '-F', '#{window_id}', '-t', `${S}:`, '-n', 'home', '-c', HOME])) ?? ''
+      ).trim();
+      if (home !== '') {
+        await waitForPrompt(home);
+        await fixPaneCwd(home, HOME);
+      }
     }
     await tmux(['kill-window', '-t', id]);
     return {};
@@ -3883,11 +3964,9 @@ async function sendRead(res: http.ServerResponse, read: Promise<unknown> | null)
   sendJson(res, 200, v);
 }
 
-function transcriptFileOf(win: string): string | null {
+function transcriptSession(win: string): TranscriptSession | null {
   const s = snapshot.sessions.find((x) => x.id === win);
-  if (!s || !isUuid(s.sid)) return null;
-  const p = Agents.provider(s.agent);
-  return p.can.transcript ? p.sessionFile(s.sid, s.folder) : null;
+  return s ? { provider: Agents.provider(s.agent), sid: s.sid, folder: s.folder } : null;
 }
 
 function chatFor(win: string): Chat | null {
@@ -4411,11 +4490,18 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
     return;
   }
   if (url.pathname === '/api/commands') {
-    const folders = snapshot.sessions
-      .filter((s) => Agents.provider(s.agent).can.commands && isDir(s.folder))
-      .map((s) => s.folder);
+    if (crossSite(req.headers)) {
+      sendJson(res, 403, { error: 'Cross-site request' });
+      return;
+    }
+    const sessions = snapshot.sessions.filter((s) => isDir(s.folder));
     try {
-      sendJson(res, 200, { commands: await commandLists.list(defaultFolder(), folders) });
+      const commands = await Commands.listFor(commandLists, url.searchParams.get('agent') ?? '', {
+        fallback: Agents.defaultProvider().id,
+        base: defaultFolder(),
+        sessions,
+      });
+      sendJson(res, 200, { commands });
     } catch (error) {
       sendJson(res, 200, { commands: [], error: errMsg(error) });
     }
@@ -4536,15 +4622,17 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
         sendJson(res, 403, { error: 'Cross-site request' });
         return;
       }
-      if (!isUuid(before)) {
+      const ts = transcriptSession(win);
+      const route = ts ? olderRead(ts, before) : { kind: 'none' as const };
+      if (route.kind === 'bad') {
         sendJson(res, 400, { error: 'before must be an item id' });
         return;
       }
-      const file = transcriptFileOf(win);
-      if (file === null) {
+      if (route.kind === 'none') {
         sendJson(res, 200, { items: [], more: false });
         return;
       }
+      const { file, reader } = route;
       const asked = PhonePages.pageLimit(url.searchParams.get('limit'));
       const count = asked ?? 200;
       if (asked !== undefined && url.searchParams.get('media') === '1') {
@@ -4555,10 +4643,10 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
         }
       }
       const read = transcriptReads.run(`before:${file}:${before}:${String(count)}`, () =>
-        itemsBefore(file, before, { count }),
+        reader.before(file, before, count),
       );
       if (url.searchParams.get('media') === '1' && read !== null) {
-        let page: Awaited<ReturnType<typeof itemsBefore>>;
+        let page: Awaited<ReturnType<TranscriptReader['before']>>;
         try {
           page = await read;
         } catch {
@@ -4805,13 +4893,15 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
     const id = url.searchParams.get('id') ?? '';
     let t: ToolBlock | null = null;
     for (const it of c?.items ?? []) for (const b of blocksOf(it)) if (b.type === 'tool' && b.id === id) t = b;
-    const file = transcriptFileOf(url.searchParams.get('win') ?? '');
-    if (!t && file !== null && isToolId(id)) {
+    const ts = transcriptSession(url.searchParams.get('win') ?? '');
+    const tr = ts ? toolRead(ts, id) : null;
+    if (!t && tr !== null) {
       if (crossSite(req.headers)) {
         sendJson(res, 403, { error: 'Cross-site request' });
         return;
       }
-      const read = transcriptReads.run(`tool:${file}:${id}`, () => toolInTranscript(file, id));
+      const { file, reader } = tr;
+      const read = transcriptReads.run(`tool:${file}:${id}`, () => reader.tool(file, id));
       if (read === null) {
         sendJson(res, 503, { error: 'Busy reading other transcripts; try again' });
         return;
@@ -5849,9 +5939,10 @@ async function handlePeerNew(req: http.IncomingMessage, res: http.ServerResponse
       const projects = Heartbeat.findProjects(HOME, [...new Set(snapshot.sessions.map((x) => x.folder))]);
       const workRoot = path.join(INST.home, 'remote-work');
       const p = await RemoteNew.prepare({ workRoot, projects, req: r, signal });
-      if (Agents.provider(r.agent).can.folderTrust)
+      const trust = Agents.provider(r.agent).trustFolder;
+      if (trust)
         try {
-          Trust.trustFolder({ folder: p.start, workRoot });
+          trust({ folder: p.start, workRoot });
         } catch (e) {
           console.log(`remote new: ${p.start} not marked trusted: ${errMsg(e)}`);
         }

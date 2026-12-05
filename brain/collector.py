@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import platform
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
+from urllib.parse import quote, unquote, urlparse
 
 VERSION = 2
 HOME = os.path.expanduser("~")
@@ -17,6 +20,9 @@ CODEX_AGENTS_MD = os.path.join(HOME, ".codex", "AGENTS.md")
 CODEX_MEMORIES = os.path.join(HOME, ".codex", "memories")
 OMP_DIR = os.path.join(os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".omp", "agent"), "sessions")
 OMP_FILE = re.compile(r"^.+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
+AGY_STATE = os.path.join(os.environ.get("CC_PANEL_AGY_DIR") or os.path.join(HOME, ".gemini"), "antigravity-cli")
+AGY_SID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+AGY_TRANSCRIPTS = ("transcript_full.jsonl", "transcript.jsonl")
 MEMORY_MAX = 6000
 STATE_DIR = os.path.join(HOME, ".cc-brain")
 STATE_FILE = os.path.join(STATE_DIR, "collector-state.json")
@@ -235,6 +241,118 @@ def parse_omp(path):
         if j.get("type") == "title_change" and j.get("title"):
             s["title"] = clip(j["title"], 120)
             break
+    return s
+
+
+def agy_sid_of(path):
+    parts = os.path.normpath(path).split(os.sep)
+    return parts[-4] if len(parts) >= 4 and AGY_SID.match(parts[-4]) else ""
+
+
+def is_agy_file(path):
+    return os.path.basename(path) in AGY_TRANSCRIPTS and bool(agy_sid_of(path))
+
+
+def agy_request(content):
+    t = content if isinstance(content, str) else ""
+    a = t.find("<USER_REQUEST>\n")
+    if a < 0:
+        return t.strip()
+    b = t.rfind("\n</USER_REQUEST>")
+    return (t[a + 15:b] if b > a else t[a + 15:]).strip()
+
+
+def agy_message(j):
+    if j.get("type") == "USER_INPUT":
+        return "user", agy_request(j.get("content"))
+    if j.get("type") == "PLANNER_RESPONSE":
+        return "assistant", j.get("content") if isinstance(j.get("content"), str) else ""
+    return None, ""
+
+
+def agy_tools(j):
+    if j.get("type") != "PLANNER_RESPONSE":
+        return []
+    out = []
+    for c in j.get("tool_calls") or []:
+        if not isinstance(c, dict):
+            continue
+        a = c.get("args") if isinstance(c.get("args"), dict) else {}
+        brief = ""
+        for k in ("CommandLine", "AbsolutePath", "TargetFile", "Path", "File", "DirectoryPath", "toolSummary"):
+            v = a.get(k)
+            if isinstance(v, str) and v:
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    pass
+                brief = v if isinstance(v, str) else json.dumps(v)
+                break
+        out.append("%s %s" % (c.get("name"), (brief or json.dumps(a))[:300]))
+    return out
+
+
+def agy_folder(uri):
+    p = unquote(urlparse(uri).path)
+    return p[1:].replace("/", "\\") if re.match(r"^/[A-Za-z]:/", p) else p
+
+
+def agy_summary(sid):
+    db = os.path.join(AGY_STATE, "conversation_summaries.db")
+    if not os.path.isfile(db):
+        return None
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % quote(db), uri=True, timeout=1)
+        try:
+            row = con.execute("SELECT title, workspace_uris, parent_conversation_id FROM conversation_summaries "
+                              "WHERE conversation_id = ?", (sid,)).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    cwd = ""
+    try:
+        uris = json.loads(row[1] or "[]")
+    except ValueError:
+        uris = []
+    for u in uris if isinstance(uris, list) else []:
+        if isinstance(u, str) and u.startswith("file://"):
+            cwd = agy_folder(u)
+            break
+    return row[0] or "", cwd, row[2] or ""
+
+
+AGY_LATER = "later"
+
+
+def parse_agy(path, summary=None, subagents=False):
+    sid = agy_sid_of(path)
+    summary = summary or agy_summary(sid)
+    if summary is None:
+        return AGY_LATER
+    title, cwd, parent = summary
+    if parent and not subagents:
+        return None
+    head, tail = read_lines(path)
+    hj, tj = parse_json_lines(head), parse_json_lines(tail)
+    s = {"agent": "agy", "sid": sid, "path": path, "cwd": cwd, "title": clip(title, 120), "first_prompt": "",
+         "last_prompt": "", "last_reply": "", "started": "", "updated": ""}
+    for j in hj:
+        if not s["started"] and j.get("created_at"):
+            s["started"] = j["created_at"]
+        role, t = agy_message(j)
+        if not s["first_prompt"] and role == "user" and t.strip():
+            s["first_prompt"] = clip(t)
+    for j in reversed(tj):
+        if not s["updated"] and j.get("created_at"):
+            s["updated"] = j["created_at"]
+        role, t = agy_message(j)
+        if not s["last_reply"] and role == "assistant" and t.strip():
+            s["last_reply"] = clip(t)
+        if not s["last_prompt"] and role == "user" and t.strip():
+            s["last_prompt"] = clip(t)
     return s
 
 
@@ -554,10 +672,18 @@ def apply_bundle(data, hid, name):
 def dialogue_items(path):
     is_codex = "rollout-" in os.path.basename(path)
     is_omp = is_omp_file(path)
+    is_agy = is_agy_file(path)
     items = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for j in parse_json_lines(f):
             ts = j.get("timestamp") or ""
+            if is_agy:
+                ts = j.get("created_at") or ""
+                role, t = agy_message(j)
+                if role and t.strip():
+                    items.append((role, t.strip(), ts))
+                items.extend(("tool", t, ts) for t in agy_tools(j))
+                continue
             if is_omp:
                 role, t = omp_message(j)
                 if role and t.strip():
@@ -653,6 +779,15 @@ def session_files():
             for f in os.listdir(full):
                 if OMP_FILE.match(f):
                     yield "omp", os.path.join(full, f)
+    agy_brain = os.path.join(AGY_STATE, "brain")
+    if os.path.isdir(agy_brain):
+        for d in os.listdir(agy_brain):
+            if not AGY_SID.match(d):
+                continue
+            logs = os.path.join(agy_brain, d, ".system_generated", "logs")
+            f = next((os.path.join(logs, n) for n in AGY_TRANSCRIPTS if os.path.isfile(os.path.join(logs, n))), None)
+            if f:
+                yield "agy", f
 
 
 def load_state():
@@ -710,6 +845,9 @@ def collect(all_sessions=False, dialogue_too=True):
         except OSError:
             continue
         stamp = "%d:%d" % (int(st.st_mtime), st.st_size) + (":v%d" % VERSION if dialogue_too else "")
+        summary = agy_summary(agy_sid_of(path)) if agent == "agy" else None
+        if summary:
+            stamp += ":" + hashlib.sha1(summary[0].encode("utf-8")).hexdigest()[:8]
         new_state[path] = stamp
         if state.get(path) == stamp:
             continue
@@ -718,6 +856,16 @@ def collect(all_sessions=False, dialogue_too=True):
                 s = parse_claude(path)
             elif agent == "omp":
                 s = parse_omp(path)
+            elif agent == "agy":
+                s = parse_agy(path, summary)
+                if s == AGY_LATER:
+                    if path in state:
+                        new_state[path] = state[path]
+                    else:
+                        del new_state[path]
+                    continue
+                if s is None:
+                    continue
             else:
                 s = parse_codex(path, names)
             if not (s["first_prompt"] or s["last_prompt"] or s["title"]):
@@ -765,6 +913,8 @@ def main(argv):
             s = parse_codex(path)
         elif is_omp_file(path):
             s = parse_omp(path)
+        elif is_agy_file(path):
+            s = parse_agy(path, agy_summary(agy_sid_of(path)) or ("", "", ""), subagents=True)
         else:
             s = parse_claude(path)
         s["project"] = project_key(s["cwd"])

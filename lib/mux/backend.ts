@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,17 +24,17 @@ export interface Backend {
   ) => Attachment;
 }
 
-export function tmuxBackend(tmuxArgs: string[]): Backend {
+export function tmuxBackend(tmuxArgs: string[], home: string = os.homedir()): Backend {
   return {
     run: (args) =>
       new Promise((resolve) => {
-        execFile('tmux', [...tmuxArgs, ...args], { maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+        execFile('tmux', [...tmuxArgs, ...args], { cwd: home, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
           resolve(err ? null : out);
         });
       }),
     runIn: (args, input) =>
       new Promise((resolve) => {
-        const child = execFile('tmux', [...tmuxArgs, ...args], (err, out) => {
+        const child = execFile('tmux', [...tmuxArgs, ...args], { cwd: home }, (err, out) => {
           resolve(err ? null : out);
         });
         child.stdin?.on('error', () => {});
@@ -41,7 +42,7 @@ export function tmuxBackend(tmuxArgs: string[]): Backend {
       }),
     runSync: (args) => {
       try {
-        return execFileSync('tmux', [...tmuxArgs, ...args], { encoding: 'utf8' });
+        return execFileSync('tmux', [...tmuxArgs, ...args], { cwd: home, encoding: 'utf8' });
       } catch {
         return null;
       }

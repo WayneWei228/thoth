@@ -348,7 +348,7 @@ def enrich(db, prompt, cwd="", session_id="", lock=None, search_only=False):
     local = next((d["name"] for d in load_devices() if d.get("transport") == "local"), "this Mac")
     with _enrich_lock:
         given = "\n\n".join(_enrich_given.get(session_id or "-", []))[-6000:]
-    task = f"""You are the retrieval step of the user's central brain. The brain indexes the Claude Code, Codex and oh-my-pi
+    task = f"""You are the retrieval step of the user's central brain. The brain indexes the Claude Code, Codex, oh-my-pi and Antigravity
 sessions and memories of ALL the user's devices and knows how to reach each device.
 
 The user just sent this message to a Claude Code session on the device "{local}", working in the folder
