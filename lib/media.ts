@@ -1,23 +1,12 @@
-// Images and files of a chat for a remote client (GET /api/chat?media=1, /api/media, /api/file,
-// /api/toolResult). Pure except `checkFile` (it reads the file system).
-//
-// 1. Base64 images in the transcript (pasted images, screenshots in tool results) are replaced by
-//    a content id (`mediaId`): the chat answer stays small, the phone loads a thumbnail and, on tap,
-//    the full image by id. The server resolves an id only to an image block of the same session's
-//    transcript (`phoneView(...).media`).
-// 2. Files: the server serves a file only when (a) this session's transcript names it in one of the
-//    ways listed at `namedPaths` (never in a tool RESULT), (b) its extension is in ALLOWED_EXT and no
-//    part of the path is in the deny rules (`denied`), (c) it is a regular file whose real path
-//    (symlinks resolved) passes the same rules, under MAX_FILE bytes. (d) is the server's token check.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { isUnder, pathParts, winDenyReason, winLinkToNetwork, winOddPath } from './paths.ts';
 import { ne, text as textOfValue, truthy } from './truthy.ts';
 
 export const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif']);
-// documents the phone can show with QuickLook, images, and source/text files Claude writes
 const DOC_EXT = new Set([
   'pdf',
   'txt',
@@ -101,10 +90,31 @@ const MIME: Record<string, string> = {
 export const extOf = (p: unknown): string => path.extname(textOfValue(p)).slice(1).toLowerCase();
 export const mimeOf = (p: unknown): string => MIME[extOf(p)] ?? 'text/plain; charset=utf-8';
 
-// a file name that often holds a secret, whatever its extension
 const SECRET_NAME =
   /(secret|credential|passw|token|private[-_.]?key|id_rsa|id_ed25519|id_ecdsa|keychain|cookies?\.|\.env)/i;
-// folders that hold secrets or system files (also covered by the dot rule for ~/.ssh, ~/.aws, ~/.config …)
+const SECRET_EXT = new Set(['pem', 'key', 'p12', 'pfx', 'keystore', 'jks', 'asc', 'gpg', 'kdbx']);
+const SECRET_BASES = new Set(['.npmrc', '.netrc', '.pgpass', '.git-credentials', '.pypirc', '.dockercfg']);
+export function secretFile(
+  p: string,
+  home: string = os.homedir(),
+  { platform = process.platform, env = process.env }: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+): boolean {
+  const win = platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  const base = P.basename(p);
+  if (SECRET_NAME.test(base) || SECRET_BASES.has(win ? base.toLowerCase() : base) || SECRET_EXT.has(extOf(base)))
+    return true;
+  if (!P.isAbsolute(p)) return win && winOddPath(p) !== '';
+  if (win) {
+    if (winDenyReason(p, home, env)) return true;
+    if (home === '' || !isUnder(p, home, 'win32') || isUnder(home, p, 'win32')) return false;
+    return P.relative(home, p).startsWith('.');
+  }
+  if (DENY_ROOTS.some((r) => p === r || p.startsWith(r + '/'))) return true;
+  if (home === '' || !p.startsWith(home + '/')) return false;
+  if (p.slice(home.length + 1).startsWith('.')) return true;
+  return DENY_DIRS.some((d) => p.startsWith(path.join(home, d) + '/'));
+}
 const DENY_DIRS = [
   'Library/Keychains',
   'Library/Cookies',
@@ -131,27 +141,34 @@ const DENY_ROOTS = [
 export interface RuleOptions {
   home?: string;
   allowDirs?: string[];
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
 }
 
-/**
- * Why `p` (absolute, normalized) must not be served, or '' when the rules allow it.
- * `allowDirs`: folders whose files are served although a part of their path starts with a dot
- * (the panel's attachments folder in ~/.config/cc-panel).
- */
-export function denied(p: unknown, { home = os.homedir(), allowDirs = [] }: RuleOptions = {}): string {
-  if (typeof p !== 'string' || !path.isAbsolute(p) || p.includes('\0')) return 'not an absolute path';
-  const ext = extOf(p);
+export function denied(
+  p: unknown,
+  { home = os.homedir(), allowDirs = [], platform = process.platform, env = process.env }: RuleOptions = {},
+): string {
+  const win = platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  if (typeof p !== 'string' || !P.isAbsolute(p) || p.includes('\0')) return 'not an absolute path';
+  const ext = extOf(P.basename(p));
   if (!ALLOWED_EXT.has(ext)) return `type .${ext || '(none)'} is not served`;
-  const base = path.basename(p);
+  const base = P.basename(p);
   if (SECRET_NAME.test(base)) return 'the name looks like a secret';
-  if (DENY_ROOTS.some((r) => p === r || p.startsWith(r + '/'))) return 'system folder';
-  if (home && DENY_DIRS.some((d) => p.startsWith(path.join(home, d) + '/'))) return 'private folder';
-  const inAllowed = allowDirs.some((d) => d !== '' && p.startsWith(d + path.sep));
-  if (!inAllowed && p.split('/').some((seg) => seg.startsWith('.'))) return 'hidden file or folder';
+  if (win) {
+    const why = winDenyReason(p, home, env);
+    if (why) return why;
+  } else {
+    if (DENY_ROOTS.some((r) => p === r || p.startsWith(r + '/'))) return 'system folder';
+    if (home && DENY_DIRS.some((d) => p.startsWith(path.join(home, d) + '/'))) return 'private folder';
+  }
+  const inAllowed = allowDirs.some(
+    (d) => d !== '' && (win ? isUnder(p, d, 'win32') && !isUnder(d, p, 'win32') : p.startsWith(d + path.sep)),
+  );
+  if (!inAllowed && pathParts(p, platform).some((seg) => seg.startsWith('.'))) return 'hidden file or folder';
   return '';
 }
-
-// ---------- images ----------
 
 export function mediaId(b64: string): string {
   return crypto.createHash('sha256').update(b64).digest('hex').slice(0, 32);
@@ -162,7 +179,6 @@ export interface Size {
   h: number;
 }
 
-/** Width and height from the first bytes of a PNG, JPEG, GIF or WebP; null when unknown. */
 export function imageSize(buf: Buffer | null | undefined): Size | null {
   if (!buf || buf.length < 24) return null;
   if (buf[0] === 0x89 && buf.toString('latin1', 1, 4) === 'PNG')
@@ -195,7 +211,6 @@ export function imageSize(buf: Buffer | null | undefined): Size | null {
   return null;
 }
 
-/** An image of a chat item: base64 data, a file path, or (after phoneView) a media id. */
 export interface ImageIn {
   src?: string | undefined;
   path?: string | undefined;
@@ -208,7 +223,6 @@ export interface Media {
   b64: string;
 }
 
-/** `{src: 'data:…'}` → `{id, mime, w, h, bytes}` and the bytes kept in `media`; other images unchanged. */
 function imageRef(im: ImageIn | null | undefined, media: Map<string, Media>): ImageIn | object | null | undefined {
   if (!im || typeof im.src !== 'string' || !im.src.startsWith('data:'))
     return im && ne(im.path) ? { path: im.path, mime: mimeOf(im.path) } : im;
@@ -228,18 +242,24 @@ function imageRef(im: ImageIn | null | undefined, media: Map<string, Media>): Im
   };
 }
 
-// ---------- files named in the transcript ----------
+const realpath = (p: string): string => {
+  if (process.platform !== 'win32') return fs.realpathSync(p);
+  if (winLinkToNetwork(p)) throw new Error('link to a network path');
+  return fs.realpathSync.native(p);
+};
 
 const EXT_ALT = [...ALLOWED_EXT].toSorted((a, b) => b.length - a.length).join('|');
-// an absolute or ~/ path with an allowed extension, ending at white space or punctuation
 const BARE_PATH = new RegExp(
-  String.raw`(?:^|[\s(\["'<*_])((?:~|/)[^\s"'<>()\[\]\`*]*?\.(?:${EXT_ALT}))(?=$|[\s)\]"'>.,;:!?*_\`])`,
+  String.raw`(?:^|[\s(\["'<*_])((?:~|/|[a-z]:[\\/])[^\s"'<>()\[\]\`*]*?\.(?:${EXT_ALT}))(?=$|[\s)\]"'>.,;:!?*_\`])`,
   'gim',
 );
-const TICK_PATH = new RegExp(String.raw`\`((?:~|/)[^\`\n]*?\.(?:${EXT_ALT}))\``, 'gi');
+const TICK_PATH = new RegExp(String.raw`\`((?:~|/|[a-z]:[\\/])[^\`\n]*?\.(?:${EXT_ALT}))\``, 'gi');
 const LINK_TARGET = /\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 
-function expand(p: string, cwd: string | null | undefined, home: string): string | null {
+const DRIVE = /^[a-z]:[\\/]/i;
+
+function expand(p: string, cwd: string | null | undefined, home: string, platform: NodeJS.Platform): string | null {
+  const P = platform === 'win32' ? path.win32 : path.posix;
   let s = p.trim();
   if (/^file:\/\//i.test(s)) {
     try {
@@ -247,25 +267,31 @@ function expand(p: string, cwd: string | null | undefined, home: string): string
     } catch {
       return null;
     }
+    if (platform === 'win32' && /^\/[a-z]:\//i.test(s)) s = s.slice(1);
   }
-  if (s.startsWith('~/')) s = path.join(home, s.slice(2));
-  if (!path.isAbsolute(s)) {
+  if (s.startsWith('~/') || (platform === 'win32' && s.startsWith('~\\'))) s = P.join(home, s.slice(2));
+  if (!P.isAbsolute(s)) {
     if (!ne(cwd)) return null;
-    s = path.join(cwd, s);
+    s = P.join(cwd, s);
   }
-  return path.resolve(s);
+  return P.resolve(s);
 }
 
-/**
- * Paths of allowed type that a text names: absolute or ~/ paths, `file://` URLs, paths in `back ticks`
- * (may hold spaces) and Markdown link / image targets (relative ones resolved against `cwd`).
- */
-export function pathsInText(text: unknown, cwd: string | null | undefined, home: string = os.homedir()): string[] {
+export function pathsInText(
+  text: unknown,
+  cwd: string | null | undefined,
+  home: string = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string[] {
   const out = new Set<string>();
+  const win = platform === 'win32';
   const add = (raw: string | undefined, relOk: boolean): void => {
-    if (!ne(raw) || (/^[a-z][\d+.a-z-]*:/i.test(raw) && !/^file:/i.test(raw))) return; // http:, mailto: …
-    if (!relOk && !/^(~\/|\/|file:)/i.test(raw)) return;
-    const p = expand(raw, cwd, home);
+    if (!ne(raw)) return;
+    const drive = DRIVE.test(raw);
+    if (drive && !win) return;
+    if (!drive && /^[a-z][\d+.a-z-]*:/i.test(raw) && !/^file:/i.test(raw)) return;
+    if (!relOk && !drive && !/^(~\/|\/|file:)/i.test(raw) && !(win && raw.startsWith('~\\'))) return;
+    const p = expand(raw, cwd, home, platform);
     if (ne(p) && ALLOWED_EXT.has(extOf(p))) out.add(p);
   };
   const s = truthy(text) ? textOfValue(text) : '';
@@ -278,7 +304,6 @@ export function pathsInText(text: unknown, cwd: string | null | undefined, home:
 
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Read']);
 
-/** A block of a chat item (lib/chat.ts or lib/codex.ts), the fields this file reads. */
 export interface BlockIn {
   type: string;
   text?: string | undefined;
@@ -293,7 +318,6 @@ export interface BlockIn {
   result?: string | undefined;
 }
 
-/** A chat item (lib/chat.ts or lib/codex.ts), the fields this file reads. */
 export interface ItemIn {
   role: string;
   cwd?: string | undefined;
@@ -302,14 +326,6 @@ export interface ItemIn {
   blocks?: BlockIn[] | undefined;
 }
 
-/**
- * Every path this transcript names in a way that lets the phone open it:
- *  - files and images the user attached (user items' `files` / `images[].path`),
- *  - files Claude sent with SendUserFile (any type),
- *  - targets of Write, Edit, MultiEdit, NotebookEdit and Read (the tool's input, not its result),
- *  - paths in Claude's own text blocks (not in tool results, not in thinking, not in user text).
- * Returns a Set of resolved absolute paths.
- */
 export function namedPaths(items: readonly ItemIn[] | null | undefined, home: string = os.homedir()): Set<string> {
   const out = new Set<string>();
   for (const it of items ?? []) {
@@ -333,10 +349,6 @@ export interface PatchFile {
   lines: string[];
 }
 
-/**
- * A Codex apply_patch text → [{ path, op: 'update'|'add'|'delete', lines }] (`lines` keep their
- * leading ' ', '-', '+'; '@@' lines start a hunk). Paths are resolved against `cwd`.
- */
 export function codexPatch(text: string | null | undefined, cwd: string | null | undefined): PatchFile[] {
   const files: PatchFile[] = [];
   let f: PatchFile | null = null;
@@ -376,14 +388,8 @@ export interface CheckFileOptions extends RuleOptions {
 export type CheckFileResult =
   { fd: number; size: number; real: string; mime: string; mtime: number } | { error: string; code: number };
 
-/** Types the Mac app opens in their default app: they do not run code (HTML, SVG, scripts, Office do). */
 export const OPEN_EXT = new Set([...IMAGE_EXT, 'pdf', 'txt', 'md', 'csv', 'tsv', 'log']);
 
-/**
- * /api/file check=1 (the Mac app, before it opens a file Claude sent): only a file this session SENT
- * (`sent`), under the same rules as checkFile. Gives the real path and `open`: the app opens it in its
- * default app, or else shows it in Finder. Never the content.
- */
 export function checkOpen(
   requested: unknown,
   sent: (p: string) => boolean,
@@ -398,10 +404,6 @@ export function checkOpen(
   return { path: r.real, open: OPEN_EXT.has(extOf(r.real)) };
 }
 
-/**
- * Checks `requested` against the rules and opens it. Returns { fd, size, real, mime } or { error, code }.
- * The caller closes `fd`. `named`: namedPaths() of this session's transcript.
- */
 export function checkFile(
   requested: unknown,
   named: Set<string>,
@@ -414,13 +416,13 @@ export function checkFile(
   if (why) return { error: why, code: 403 };
   let real: string;
   try {
-    real = fs.realpathSync(p);
+    real = realpath(p);
   } catch {
     return { error: 'not found', code: 404 };
   }
   const realAllow = allowDirs.map((d) => {
     try {
-      return fs.realpathSync(d);
+      return realpath(d);
     } catch {
       return d;
     }
@@ -443,12 +445,19 @@ export function checkFile(
     return { error: 'cannot open', code: 404 };
   }
   const fst = fs.fstatSync(fd);
-  // the file changed between the checks and the open (a swap to a link or a FIFO): refuse
-  if (!fst.isFile() || fst.ino !== st.ino || fst.dev !== st.dev || fst.size > maxBytes) {
+  if (!fst.isFile() || !sameFile(st, fst) || fst.size > maxBytes) {
     fs.closeSync(fd);
     return { error: 'file changed', code: 409 };
   }
   return { fd, size: fst.size, real, mime: mimeOf(real), mtime: fst.mtimeMs };
+}
+
+export function sameFile(
+  a: { ino: number; dev: number },
+  b: { ino: number; dev: number },
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return a.ino === b.ino && (platform === 'win32' || a.dev === b.dev);
 }
 
 export interface FileCard {
@@ -460,19 +469,18 @@ export interface FileCard {
   image: boolean;
 }
 
-/** { path, name, ext, size } for a named file the rules allow and that exists; null otherwise. */
 function fileCard(p: string, opts: RuleOptions, kind: string): FileCard | null {
   if (denied(p, opts)) return null;
   let real: string, st: fs.Stats;
   try {
-    real = fs.realpathSync(p);
+    real = realpath(p);
     st = fs.statSync(real);
   } catch {
     return null;
   }
   const realAllow = (opts.allowDirs ?? []).map((d) => {
     try {
-      return fs.realpathSync(d);
+      return realpath(d);
     } catch {
       return d;
     }
@@ -481,8 +489,6 @@ function fileCard(p: string, opts: RuleOptions, kind: string): FileCard | null {
   if (CODE_EXT.has(extOf(real)) && st.mode & 0o111) return null;
   return { path: p, name: path.basename(p), ext: extOf(p), size: st.size, kind, image: IMAGE_EXT.has(extOf(p)) };
 }
-
-// ---------- tool details for the phone's cards ----------
 
 const cut = (s: unknown, n: number): { text: string; more: boolean } => {
   const t = s === null || s === undefined ? '' : textOfValue(s);
@@ -571,7 +577,6 @@ interface TodoIn {
   status?: unknown;
 }
 
-/** Extra fields of a tool block for the phone: diff, written text, todos, URL, file card. */
 function toolExtras(b: BlockIn, cardOpts: RuleOptions, cardCache: Map<string, FileCard | null>): Extras {
   const input = b.input ?? {};
   const r =
@@ -626,7 +631,6 @@ function toolExtras(b: BlockIn, cardOpts: RuleOptions, cardCache: Map<string, Fi
   else if (b.name === 'Read') kind = 'read';
   for (const p of toolPaths(b)) {
     if (!cardCache.has(p)) cardCache.set(p, fileCard(p, cardOpts, kind));
-    // a path named earlier (in Claude's text, or read or written) and then sent is a sent file
     const had = cardCache.get(p);
     if (kind === 'sent' && had && had.kind !== 'sent') cardCache.set(p, { ...had, kind: 'sent' });
     const c = cardCache.get(p);
@@ -642,10 +646,6 @@ export interface PhoneView {
   named: Set<string>;
 }
 
-/**
- * The chat items as the phone gets them: images by id, file cards (only files the rules allow),
- * tool details. Returns { items, media: Map(id → {mime, b64}), named: Set(paths) }.
- */
 export function phoneView(
   items: readonly ItemIn[] | null | undefined,
   { home = os.homedir(), allowDirs = [] }: RuleOptions = {},
@@ -658,8 +658,6 @@ export function phoneView(
     return cardCache.get(p) ?? null;
   };
   const named = namedPaths(items, home);
-  // a file image (attachment, SendUserFile): its width and height from the file's first bytes, when the
-  // rules allow the file; the phone then keeps the right space before the image loads
   const sized = new Map<string, Size | null>();
   const withSize = <I>(im: I): I => {
     const ref = im as ImageIn | null | undefined;
@@ -706,7 +704,6 @@ export function phoneView(
       };
       if (b.sent)
         t['sent'] = {
-          // the phone shows the other sent files as file cards (`files` above), not from here
           caption: b.sent.caption,
           images: b.sent.images.map((im) => withSize({ path: im.path, mime: mimeOf(im.path) })),
         };

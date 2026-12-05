@@ -1,12 +1,18 @@
 #!/bin/bash
-# brain-server: manage a self-hosted Thoth brain (installed by brain/deploy/install-server.sh).
-#
-#   brain-server status              services, health, certificate, firewall, SSH, last backup
-#   brain-server update <bundle>     back up, install the new code, keep data and settings, roll back if it fails
-#   brain-server backup              back up brain.db now (nightly backups run by themselves; 7 kept)
-#   brain-server logs [-f]           brain and Caddy logs
-#   brain-server connect-link        print the owner's connect link (ccbrain://<host>/#<token>) and a QR code
-#   brain-server uninstall [--purge] remove services, code, Caddy; --purge also deletes the data
+usage() {
+  cat <<'USAGE'
+brain-server: manage a self-hosted Thoth brain (installed by brain/deploy/install-server.sh).
+
+  brain-server status              services, health, certificate, firewall, SSH, last backup
+  brain-server update <bundle>     back up, install the new code, keep data and settings, roll back if it fails
+  brain-server backup              back up brain.db now (nightly backups run by themselves; 7 kept)
+  brain-server logs [-f]           brain and Caddy logs
+  brain-server first-device        print a one-time link for the first computer (only while the brain has none)
+  brain-server recovery-key <sha256>|--clear   keep the hash of the recovery key Thoth made (replaces an old one) / remove it
+  brain-server uninstall [--purge] remove services, code, Caddy; --purge also deletes the data
+set -uo pipefail
+USAGE
+}
 set -uo pipefail
 
 CODE=/opt/claude-brain
@@ -20,8 +26,6 @@ HOST=""; [ -f "$CONF" ] && HOST=$(. "$CONF"; echo "${HOST:-}")
 line() { printf '  %-6s %s\n' "$1" "$2"; }
 
 check_ssh() {
-  # Key-only SSH: password and keyboard-interactive logins off, root without password.
-  # Only reports. It never changes sshd: a wrong change locks the owner out.
   local t pa kb pr bad=0
   t=$(sshd -T 2>/dev/null) || { line WARN "could not read the SSH settings (sshd -T failed)"; return 1; }
   pa=$(awk '$1=="passwordauthentication"{print $2}' <<<"$t")
@@ -44,16 +48,20 @@ EOF
   return 1
 }
 
-connect_link() {
-  [ -n "$HOST" ] && [ -s "$DATA/owner-token" ] || { echo "not installed (no $CONF or owner token)"; return 1; }
-  local link="ccbrain://$HOST/#$(tr -d '[:space:]' < "$DATA/owner-token")"
+brain_py() {
+  runuser -u ccbrain -- env CC_BRAIN_DIR="$DATA" HOME="$DATA" PYTHONDONTWRITEBYTECODE=1 \
+    python3 -I "$CODE/brain/brain.py" "$@"
+}
+
+first_device() {
+  [ -n "$HOST" ] || { echo "not installed (no $CONF)"; return 1; }
+  local out link
+  out=$(brain_py first-device-code --host "$HOST") || return 1
   echo
-  echo " Connect link (keep it secret: it gives full access to your brain)."
-  echo " In Thoth on your Mac: Setup > Connect to my cloud brain > paste it."
+  echo "$out" | sed 's/^/ /'
+  link=$(echo "$out" | grep -o 'ccbrain://[^ ]*' | head -1)
   echo
-  echo "   $link"
-  echo
-  if command -v qrencode >/dev/null && [ -t 1 ]; then qrencode -t ANSIUTF8 -m 2 "$link"; fi
+  if [ -n "$link" ] && command -v qrencode >/dev/null && [ -t 1 ]; then qrencode -t ANSIUTF8 -m 2 "$link"; fi
 }
 
 status() {
@@ -109,7 +117,6 @@ uninstall() {
   rm -f /etc/systemd/system/claude-brain.service /etc/systemd/system/claude-brain-backup.service /etc/systemd/system/claude-brain-backup.timer
   systemctl daemon-reload
   systemctl disable --now caddy 2>/dev/null
-  # remove keeps Caddy's certificates (/var/lib/caddy), so a reinstall does not ask Let's Encrypt again
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -y -qq "$([ $purge = 1 ] && echo purge || echo remove)" caddy >/dev/null 2>&1
   [ $purge = 1 ] && rm -rf /var/lib/caddy /etc/caddy /var/log/caddy
   rm -f /etc/apt/sources.list.d/caddy-stable.list /usr/share/keyrings/caddy-stable-archive-keyring.gpg
@@ -119,7 +126,7 @@ uninstall() {
   if [ $purge = 1 ]; then
     rm -rf "$DATA"; userdel ccbrain 2>/dev/null; echo "Deleted the data in $DATA and the user ccbrain."
   else
-    echo "Data kept in $DATA (database, backups, owner token). Delete it with: sudo rm -rf $DATA"
+    echo "Data kept in $DATA (database, backups, settings). Delete it with: sudo rm -rf $DATA"
   fi
   rm -f /usr/local/bin/brain-server
 }
@@ -129,8 +136,10 @@ case "${1:-}" in
   update) update "${2:-}" ;;
   backup) backup ;;
   logs) shift; journalctl -u claude-brain -u caddy -u claude-brain-backup -n 200 --no-pager "$@" ;;
-  connect-link) connect_link ;;
+  first-device) first_device ;;
+  recovery-key) [ -n "${2:-}" ] || { echo "usage: brain-server recovery-key <sha256 from Thoth> | --clear"; exit 2; }
+    brain_py recovery-key "$2" ;;
   uninstall) uninstall "${2:-}" ;;
   check-ssh) check_ssh ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; [ -z "${1:-}" ] || exit 2 ;;
+  *) usage; [ -z "${1:-}" ] || exit 2 ;;
 esac

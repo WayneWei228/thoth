@@ -1,16 +1,11 @@
-// Brief: background for a NEW session, taken from other sessions' conversations.
-// Used when the router starts a new session (for example because the matching session is busy
-// with a long queue): the new session has no history, so the panel reads the recent dialogue of
-// the related sessions and has one headless Claude call write what the new session must know.
-import { execFile } from 'node:child_process';
+import { execSubscription } from './subscriptions.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { instance } from './instance.ts';
+import * as Paste from './paste.ts';
 import { ne, truthy } from './truthy.ts';
 
-// A session with this many messages waiting in the panel's delivery queue is busy:
-// the router does not add more to it and starts a new session instead.
 export const BUSY_QUEUE = Number(process.env['CC_BUSY_QUEUE']) || 2;
 
 interface ContentBlock {
@@ -18,15 +13,14 @@ interface ContentBlock {
   text?: unknown;
 }
 
-/** Text of one transcript message, or '' for tool calls, tool results and panel/system noise. */
 function messageText(content: unknown): string {
-  if (typeof content === 'string') return content;
+  if (typeof content === 'string') return Paste.unwrapPastes(content);
   if (!Array.isArray(content)) return '';
   return (content as (ContentBlock | null)[])
     .filter(
       (c): c is ContentBlock & { text: string } => c?.type === 'text' && typeof c.text === 'string' && c.text !== '',
     )
-    .map((c) => c.text)
+    .map((c) => Paste.unwrapPastes(c.text))
     .join('\n');
 }
 
@@ -49,11 +43,6 @@ interface TranscriptLine {
   operation?: unknown;
 }
 
-/**
- * The user/assistant dialogue in a transcript (JSONL text), newest last.
- * Returns at most maxTurns entries, each cut to maxChars, the whole set cut to totalChars
- * (oldest dropped first).
- */
 export function parseDialogue(
   jsonl: string | null | undefined,
   { maxTurns = 30, maxChars = 800, totalChars = 12_000 }: DialogueOptions = {},
@@ -75,7 +64,6 @@ export function parseDialogue(
     )
       continue;
     let text = messageText(j.message.content).trim();
-    // command wrappers, reminders and hook output start with a tag; they are not the dialogue
     if (!text || /^<[a-z-]+[ >]/i.test(text)) continue;
     text = text.replaceAll(/\s+/g, ' ');
     if (text.length > maxChars) text = text.slice(0, maxChars) + '…';
@@ -86,7 +74,6 @@ export function parseDialogue(
   return turns;
 }
 
-/** The last `bytes` of a file as text ('' when it cannot be read). */
 export function readTail(file: string, bytes: number = 2 * 1024 * 1024): string {
   let fd: number | undefined;
   try {
@@ -103,16 +90,10 @@ export function readTail(file: string, bytes: number = 2 * 1024 * 1024): string 
   }
 }
 
-/** The recent dialogue of a session from its transcript file (reads the last 2 MB). */
 export function readDialogue(file: string, opts?: DialogueOptions): Turn[] {
   return parseDialogue(readTail(file), opts);
 }
 
-/**
- * Messages waiting in Claude Code's OWN queue (typed into the session while Claude works).
- * Claude Code writes {"type":"queue-operation","operation":"enqueue"|"dequeue"|"remove"} lines.
- * Only meaningful while the session works: an idle Claude has taken every queued message.
- */
 export function claudeQueue(jsonl: string | null | undefined): number {
   let n = 0;
   for (const line of (jsonl ?? '').split('\n')) {
@@ -130,7 +111,6 @@ export function claudeQueue(jsonl: string | null | undefined): number {
   return n;
 }
 
-/** The language to write the brief in: the request's, not the conversations' (eval: english-request). */
 export function requestLanguage(text: string): 'Chinese' | 'English' {
   return /[\u4E00-\u9FFF]/.test(text) ? 'Chinese' : 'English';
 }
@@ -142,7 +122,6 @@ export interface BriefSource {
   dialogue: Turn[];
 }
 
-/** text: the user's request; sources: the related sessions and their recent dialogue. */
 export function buildBriefPrompt(text: string, sources: BriefSource[]): string {
   const blocks = sources
     .map(
@@ -171,7 +150,6 @@ export interface RunOptions {
   cwd?: string;
 }
 
-/** One headless Claude call -> the brief text, or '' when nothing is relevant or the call fails. */
 export function runBrief(text: string, sources: BriefSource[], { model, cwd }: RunOptions = {}): Promise<string> {
   const usable = sources.filter((s) => s.dialogue.length > 0);
   if (usable.length === 0) return Promise.resolve('');
@@ -192,7 +170,7 @@ export function runBrief(text: string, sources: BriefSource[], { model, cwd }: R
     ];
     const dir = (cwd ?? '') || path.join(instance().home, 'router');
     fs.mkdirSync(dir, { recursive: true });
-    execFile('claude', args, { cwd: dir, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 }, (_err, out) => {
+    execSubscription(args, { cwd: dir, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 }, (_err, out) => {
       let r: string;
       try {
         const result = (JSON.parse(out) as { result?: unknown } | null)?.result;
@@ -205,7 +183,6 @@ export function runBrief(text: string, sources: BriefSource[], { model, cwd }: R
   });
 }
 
-/** The message the new session gets: the background first, then the request. */
 export function withBrief(text: string, brief: string | null | undefined, names: string[]): string {
   if (!ne(brief)) return text;
   return `[Background from the session${names.length > 1 ? 's' : ''} ${names.map((n) => `"${n}"`).join(', ')}, prepared by Thoth] ${brief}\n\n[Request] ${text}`;

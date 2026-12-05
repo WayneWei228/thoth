@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-device handoff (phase 3).
+USAGE = """Cross-device handoff (phase 3).
 
   python3 brain/handoff.py --from my-pc --sid <session id or prefix> --to my-mac \
       [--run none|headless|panel] [--notes "extra context"] [--json]
@@ -51,7 +51,6 @@ PACKET_SCHEMA = {
 
 ALLOWED_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash(python:*)", "Bash(python3:*)", "Bash(py:*)",
                  "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
-                 # Windows: Claude Code runs commands through PowerShell
                  "PowerShell(py:*)", "PowerShell(python:*)", "PowerShell(git status:*)", "PowerShell(git diff:*)"]
 
 
@@ -61,14 +60,10 @@ def arg(name, default=None):
 
 
 def session_mcp_config():
-    """MCP config that gives a session the brain tools (only for sessions the panel or a handoff
-    starts; the user's own Claude/Codex config is not changed)."""
     return json.dumps({"mcpServers": {"brain": {"command": "python3", "args": ["-I", os.path.join(HERE, "mcp_server.py")]}}})
 
 
 def brain_knowledge(db, session, src, dst):
-    """What the brain knows that the next agent needs: how to reach the source device, whether it
-    is online, and the memories about that device and this project from every device."""
     access = []
     if src.get("transport") == "ssh":
         ssh = " ".join(["ssh"] + list(src["ssh"]))
@@ -100,8 +95,6 @@ def brain_knowledge(db, session, src, dst):
 
 
 def find_session(db, device, sid, known=None):
-    """The session to hand over. When another device has a newer copy of it (this device's copy is an
-    older part of it: brain.copies), that copy, if the brain can reach its device (`known` names)."""
     rows = [dict(r) for r in db.execute("SELECT * FROM sessions WHERE device=? AND sid LIKE ? ORDER BY mtime DESC",
                                         (device, sid + "%"))]
     if not rows:
@@ -116,7 +109,6 @@ def find_session(db, device, sid, known=None):
 
 
 def newest_on(db, session, device):
-    """True when `device` has the newest copy of the session (or one with the same dialogue)."""
     return any(c["device"] == device and c["relation"] in ("main", "same")
                for c in brain.copies(db, session["agent"], session["sid"]))
 
@@ -161,7 +153,7 @@ Transcript of the session (user requests, agent replies, tools used):
 <<<
 {digest}
 >>>"""
-    cmd = ["claude", "-p", prompt, "--model", PACKET_MODEL, "--output-format", "json", "--no-session-persistence",
+    cmd = [sys.executable, "-I", os.path.join(HERE, "subscriptions.py"), "--", "-p", prompt, "--model", PACKET_MODEL, "--output-format", "json", "--no-session-persistence",
            "--json-schema", json.dumps(PACKET_SCHEMA), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
            "--disallowedTools", "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch,Task,Agent"]
     os.makedirs(os.path.expanduser("~/.cc-brain"), exist_ok=True)
@@ -241,7 +233,6 @@ print("ok")
 
 
 def run_headless(dev, target, message):
-    # the brain runs on the always-on device; a local target gets the brain tools
     extra = ["--mcp-config", session_mcp_config(), "--allowedTools", "mcp__brain__*"] if D.is_local(dev) else []
     code = f"""
 import json, subprocess, sys
@@ -266,9 +257,6 @@ def panel_post(action, body):
 
 
 def run_panel(target, name, message, agent="claude"):
-    """Open the panel session with the source session's agent. A Codex session in the panel always
-    gets the brain tools (server.ts startCodex), so does an oh-my-pi session (startOmp, its extension);
-    a Claude session gets them with mcp=brain."""
     body = {"folder": target, "name": name[:30]}
     if agent in ("codex", "omp"):
         body["agent"] = agent
@@ -285,7 +273,7 @@ def main():
     src_name, sid, dst_name = arg("--from"), arg("--sid"), arg("--to")
     mode = arg("--run", "none")
     if not (src_name and sid and dst_name) or mode not in ("none", "headless", "panel"):
-        raise SystemExit(__doc__)
+        raise SystemExit(USAGE)
     dst = D.device(dst_name)
     if mode == "panel" and not D.is_local(dst):
         raise SystemExit("--run panel needs the target to be this Mac (the panel runs here)")

@@ -1,8 +1,3 @@
-// The brain lists a session once even when several devices have a copy of it (brain.merge_copies).
-// A routing decision "handoff" from another device is not needed when this computer has the
-// newest copy itself (for example the same Mac joined twice, or a session copied by Migration
-// Assistant that went on here): the panel resumes it here instead.
-
 export interface BrainSession {
   device?: string;
   [key: string]: unknown;
@@ -16,11 +11,6 @@ export interface BrainRead {
   copies?: BrainCopy[];
 }
 
-/**
- * read: the brain's answer to GET /api/session?sid=… without a device ({session, copies?}).
- * Returns this computer's copy ({sid, cwd, agent, …}) when it is the newest or has the same
- * dialogue as the newest, otherwise null.
- */
 export function newestHere(
   read: BrainRead | null | undefined,
   localDevice: string | null | undefined,

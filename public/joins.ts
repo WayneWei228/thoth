@@ -1,10 +1,3 @@
-// Join requests in the web panel, as the Mac app: a computer ran `thoth setup --role helper` and waits
-// for the owner's Approve on the cloud brain. The server puts the requests in the state message (`joins`)
-// and sends one `joinNotice` per request id (server.ts announceJoins). The sidebar shows them under the
-// pages (MainWindow.swift joinCell); the notice is shown also when the panel is in front (main.swift
-// notifyJoin). The rules without DOM are tested in a test
-
-/** A computer waiting for the owner's Approve on the cloud brain (lib/join_requests.ts). */
 export interface JoinRequest {
   id: string;
   name: string;
@@ -12,12 +5,15 @@ export interface JoinRequest {
   host?: string;
   title: string;
   system: string;
+  digits?: string;
+  detail?: string;
   notice?: string;
 }
 
-export const HEADER = 'Wants to Join';
+export const CONFIRM = 'Approve only if this computer shows the same digits.';
 
-// whole characters, as Swift's String.prefix: an emoji is not cut in half
+export const HEADER = 'Wants to join';
+
 const segmenter = new Intl.Segmenter();
 function prefix(s: string, n: number): string {
   let out = '';
@@ -29,7 +25,6 @@ function prefix(s: string, n: number): string {
   return out;
 }
 
-/** The notification's title and text (main.swift notifyJoin limits them to 80 and 200 characters). */
 export const joinNotice = (j: JoinRequest): { title: string; body: string } => ({
   title: prefix(j.title, 80),
   body: prefix(j.notice ?? j.system, 200),
@@ -37,22 +32,23 @@ export const joinNotice = (j: JoinRequest): { title: string; body: string } => (
 
 export const approveTip = (name: string): string => `Let ${name} send its sessions to your brain`;
 export const ignoreTip = (name: string): string =>
-  `Do not let ${name} join (you can Unignore it in File > Set Up Devices…)`;
+  `Do not let ${name} join (you can Unignore it in Settings > Change the brain…)`;
 
-/** The list redraws only when this changes (Backend.swift uses the same fields). */
-export const joinsKey = (list: JoinRequest[]): string => JSON.stringify(list.map((r) => [r.id, r.name, r.os]));
+export const joinsKey = (list: JoinRequest[]): string =>
+  JSON.stringify(list.map((r) => [r.id, r.name, r.os, r.digits ?? '']));
 
-// SF Symbol desktopcomputer
 const ICON =
   '<svg class="ji" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><rect x="2" y="3" width="16" height="10.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 13.5v3M6.5 16.8h7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
 
-/** The item's inside: icon, name, the server's notice (system, host, time asked, warning), Approve, Ignore. */
 export function joinRowHtml(r: JoinRequest, esc: (s: string) => string): string {
   const n = esc(r.name);
   return (
     `<span class="jh">${ICON}<span class="nm">${n}</span></span>` +
-    `<span class="sub">${esc(r.notice ?? r.system)}</span>` +
-    `<span class="jb"><button class="btn small primary" title="${esc(approveTip(r.name))}" data-testid="join.approve.${n}">Approve</button>` +
+    `<span class="sub">${esc(r.detail ?? r.system)}</span>` +
+    (r.digits !== undefined && r.digits !== ''
+      ? `<span class="jd" data-testid="join.digits.${n}">${esc(r.digits)}</span><span class="jc">${CONFIRM}</span>`
+      : '') +
+    `<span class="jb"><button class="btn small primary" data-guarded title="${esc(approveTip(r.name))}" data-testid="join.approve.${n}">Approve</button>` +
     `<button class="btn small" title="${esc(ignoreTip(r.name))}" data-testid="join.ignore.${n}">Ignore</button></span>`
   );
 }
@@ -60,18 +56,16 @@ export function joinRowHtml(r: JoinRequest, esc: (s: string) => string): string 
 export interface JoinDeps {
   esc: (s: string) => string;
   header: (t: string) => HTMLElement;
-  /** POST /api/<name>; shows the error as a toast and throws */
   api: (name: string, body: Record<string, unknown>) => Promise<unknown>;
   toast: (t: string) => void;
 }
 
-/** The sidebar list and the notice. `show` takes the state's `joins`, `notice` a `joinNotice` message. */
 export function joinRequests(
   box: HTMLElement,
   d: JoinDeps,
 ): { show: (list: JoinRequest[]) => void; notice: (j: JoinRequest) => void } {
   let key: string | null = null;
-  const deciding = new Set<string>(); // ids with an Approve / Ignore on the way
+  const deciding = new Set<string>();
 
   function row(r: JoinRequest): HTMLDivElement {
     const el = document.createElement('div');
@@ -89,12 +83,11 @@ export function joinRequests(
     const decide = (decision: 'approve' | 'ignore') => (): void => {
       set(true);
       deciding.add(r.id);
-      d.api('setupCloudDevice', { id: r.id, decision }).then(
+      d.api('setupCloudDevice', { id: r.id, decision, digits: r.digits ?? '' }).then(
         () => {
           d.toast(decision === 'approve' ? `${r.name} can join now` : `${r.name} is ignored`);
         },
         () => {
-          // the error is shown as a toast; the buttons work again
           deciding.delete(r.id);
           set(false);
         },
@@ -120,7 +113,6 @@ export function joinRequests(
   function notice(j: JoinRequest): void {
     if (!('Notification' in globalThis)) return;
     if (Notification.permission === 'default') {
-      // the browser has not answered yet: ask (public/fixes.ts mayAskNotices); the notice shows on a yes
       void Notification.requestPermission()
         .then((p) => {
           if (p === 'granted') post(j);
@@ -133,15 +125,12 @@ export function joinRequests(
   function post(j: JoinRequest): void {
     const { title, body } = joinNotice(j);
     try {
-      // one per request id; the request is at the top of the sidebar, so a click only brings the page up
       const n = new Notification(title, { body, tag: `join-${j.id}` });
       n.addEventListener('click', () => {
         globalThis.focus();
         n.close();
       });
-    } catch {
-      /* some browsers allow notices only from a service worker */
-    }
+    } catch {}
   }
 
   return { show, notice };

@@ -1,12 +1,9 @@
-// AI tidy: suggests which panel sessions to close (user request, 2026-11-15).
-// One headless Claude call sorts the sessions into ongoing work (keep) and one-off tasks that
-// are done (close). The app shows the suggestion in select mode with the "close" ones ticked;
-// the user confirms with "Close N". Nothing is closed here.
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import * as Agents from './agents/index.ts';
 import { instance } from './instance.ts';
+import { execSubscription } from './subscriptions.ts';
 import { truthy } from './truthy.ts';
 
 export const TIDY_SCHEMA = JSON.stringify({
@@ -38,7 +35,6 @@ export interface TidySession {
   activity?: number | null;
   prompt?: string | null;
   last?: string | null;
-  /** an idle session that waits for the owner (server.ts Session.waits): never suggested for closing */
   waits?: unknown;
 }
 
@@ -50,7 +46,7 @@ export function buildPrompt(sessions: TidySession[], now: number = Date.now()): 
   const list = sessions.map((s) => ({
     id: s.id,
     name: s.name,
-    agent: s.agent === 'codex' || s.agent === 'omp' ? s.agent : 'claude',
+    agent: Agents.agentId(s.agent),
     folder: s.folder,
     title: s.title ?? '',
     state: s.state,
@@ -81,7 +77,6 @@ Sessions:
 ${JSON.stringify(list, null, 1)}`;
 }
 
-/** Sessions the AI must not close: working, waiting for the user, or the caller's own window. */
 export function protectedIds(sessions: TidySession[], keepIds: string[] = []): Set<string> {
   return new Set([
     ...keepIds,
@@ -103,7 +98,6 @@ interface RawDecision {
   reason?: unknown;
 }
 
-/** The model's answer -> one decision per known session (missing ones are kept). */
 export function normalize(answer: unknown, sessions: TidySession[], keepIds: string[] = []): TidyDecision[] {
   const known = new Map(sessions.map((s) => [s.id, s]));
   const prot = protectedIds(sessions, keepIds);
@@ -123,8 +117,6 @@ export function normalize(answer: unknown, sessions: TidySession[], keepIds: str
   });
 }
 
-/** The answer in the output of `claude -p --output-format json`: structured_output, else the result
- * text (a ```json fence is stripped). null when there is no usable answer. */
 export function parseAnswer(out: string): object | null {
   let j: unknown;
   try {
@@ -152,9 +144,10 @@ export function parseAnswer(out: string): object | null {
 export interface TidyOptions {
   model?: string;
   cwd?: string;
+  signal?: AbortSignal;
 }
 
-export function runTidy(sessions: TidySession[], { model, cwd }: TidyOptions = {}): Promise<object> {
+export function runTidy(sessions: TidySession[], { model, cwd, signal }: TidyOptions = {}): Promise<object> {
   return new Promise((resolve, reject) => {
     const args = [
       '-p',
@@ -174,14 +167,18 @@ export function runTidy(sessions: TidySession[], { model, cwd }: TidyOptions = {
     ];
     const dir = (cwd ?? '') || path.join(instance().home, 'router');
     fs.mkdirSync(dir, { recursive: true });
-    execFile('claude', args, { cwd: dir, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 }, (err, out) => {
-      if (err && !out) {
-        reject(new Error('Tidy failed: ' + (err.message.split('\n')[0] ?? '')));
-        return;
-      }
-      const answer = parseAnswer(out);
-      if (answer) resolve(answer);
-      else reject(new Error('Tidy gave no answer'));
-    });
+    execSubscription(
+      args,
+      { cwd: dir, timeout: 60_000, maxBuffer: 4 * 1024 * 1024, ...(signal ? { signal } : {}) },
+      (err, out) => {
+        if (err && !out) {
+          reject(new Error('Tidy failed: ' + (err.message.split('\n')[0] ?? '')));
+          return;
+        }
+        const answer = parseAnswer(out);
+        if (answer) resolve(answer);
+        else reject(new Error('Tidy gave no answer'));
+      },
+    );
   });
 }

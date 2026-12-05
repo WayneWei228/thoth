@@ -1,19 +1,13 @@
-// Claude Code commands in the Ask box: the list under the box (CommandMenu.swift SuggestionList). The
-// picker's rules and state are in commands.ts (makePicker); this file only draws the rows and turns
-// mouse moves, clicks and keys into its calls.
 import { makePicker } from './commands.js';
 import type { Command, Picker, PickerDeps } from './commands.js';
 
 export interface MenuParts extends Omit<PickerDeps, 'view' | 'text' | 'fetchList'> {
   text: HTMLTextAreaElement;
-  list: HTMLElement; // holds .cmd-head and .cmd-scroll
+  list: HTMLElement;
 }
 export interface Menu {
-  /** A key in the Ask box; true = the list used it (the box does not see it). */
   key: (e: KeyboardEvent) => boolean;
-  /** The Ask box is about to send; true = do not send and keep the text (a command waits for its session). */
   sending: (text: string, files: string[]) => boolean;
-  /** The text of the Ask box changed. */
   textChanged: () => void;
 }
 
@@ -24,7 +18,6 @@ function part(root: ParentNode, s: string): HTMLElement {
 }
 
 async function fetchList(): Promise<Command[]> {
-  // a cap, so a request that never ends cannot hold every later load (the server answers in about 8 s)
   const r = await fetch('/api/commands', { signal: AbortSignal.timeout(20_000) });
   const j = (await r.json()) as { commands?: unknown };
   return Array.isArray(j.commands) ? (j.commands as Command[]) : [];
@@ -34,11 +27,8 @@ export function makeCommandMenu(p: MenuParts): Menu {
   const head = part(p.list, '.cmd-head');
   const scroll = part(p.list, '.cmd-scroll');
   let rows: HTMLElement[] = [];
-  // Where the mouse was when it last selected a row. A row that scrolls in under a mouse that did not
-  // move must not take the selection from the arrow keys (CommandMenu.swift hover).
   let mouseAt = '';
 
-  /** Scroll just enough to show row `i`, with a short smooth scroll. */
   function reveal(i: number): void {
     const r = rows[i];
     if (!r) return;
@@ -75,7 +65,6 @@ export function makeCommandMenu(p: MenuParts): Menu {
           d.className = 'cmd-detail';
           d.textContent = it.detail;
           r.append(t, d);
-          // the Ask box keeps the focus (and the keys)
           r.addEventListener('mousedown', (e) => {
             e.preventDefault();
           });
@@ -84,7 +73,7 @@ export function makeCommandMenu(p: MenuParts): Menu {
           });
           r.addEventListener('mousemove', (e) => {
             const at = `${String(e.screenX)},${String(e.screenY)}`;
-            if (at === mouseAt) return; // the row moved under the mouse, the mouse did not move
+            if (at === mouseAt) return;
             mouseAt = at;
             picker.hover(i);
           });

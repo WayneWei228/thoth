@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Back up the brain database with SQLite's online backup API (safe while the brain runs).
-
-Writes CC_BRAIN_DIR/backups/brain-<UTC time>.db (0600), checks it with PRAGMA integrity_check,
-then keeps only the newest CC_BRAIN_BACKUP_KEEP (default 7). Run by claude-brain-backup.service
-(nightly timer) and by `brain-server backup`.
-"""
 import glob
 import os
 import sqlite3

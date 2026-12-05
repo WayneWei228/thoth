@@ -1,24 +1,11 @@
-// Attachments: files the user sends with a message (web panel, Mac app, remote client).
-// The file goes into the panel's attachments folder; its absolute path goes into the message text,
-// which Claude Code reads (tested: a path to a PNG or PDF is read).
-//
-// Upload rules (POST /api/upload, also from a remote client through the remote listener or the relay):
-//  - only the types Claude Code can read by path (ATTACH_EXT); a name without an extension is a
-//    pasted image from the web panel and becomes .png
-//  - at most MAX_BYTES; the file name is made here (time, random part, a cleaned short form of the
-//    given name), so a name can never leave the folder or hold a space
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|heic)$/i;
-// files Claude Code can read by path: images, PDFs, text, data and code (ONE list: ATTACH_EXT and PATH_RE)
 const EXTS =
   'png|jpe?g|gif|webp|heic|pdf|txt|md|csv|tsv|json|ya?ml|xml|html?|log|ipynb|py|js|ts|swift|java|go|rs|c|cpp|h|rb|sh|sql';
 export const ATTACH_EXT = new RegExp(String.raw`\.(${EXTS})$`, 'i');
-/** The type an attached file is served with (GET /api/attachment), or null when it is not an attachment
- * type. Images and PDFs as they are; every other type (HTML, XML, code, text) as plain text, so a
- * browser never runs it. */
 export function attachmentType(file: string): { mime: string } | null {
   if (!ATTACH_EXT.test(file)) return null;
   const ext = path.extname(file).slice(1).toLowerCase();
@@ -27,9 +14,6 @@ export function attachmentType(file: string): { mime: string } | null {
   return { mime: 'text/plain; charset=utf-8' };
 }
 
-/** GET /api/attachment?path=: the file to send and its headers, or the error code. Only a file in
- * `dir` (also after links) of an attachment type. Every type but PDF gets a sandbox policy (Chrome
- * shows no PDF under one; a PDF runs no page script). */
 export async function attachmentFile(
   requested: string,
   dir: string,
@@ -56,12 +40,8 @@ export async function attachmentFile(
   };
 }
 export const MAX_BYTES = 20 * 1024 * 1024;
-// the JSON body of an upload: base64 of MAX_BYTES (4/3) plus the name and a margin. An encoder that
-// writes "/" as "\/" (Apple's JSONSerialization without .withoutEscapingSlashes, as older remote client
-// builds send) makes the base64 up to 1/64 longer, so that is allowed too.
 export const MAX_UPLOAD_BODY = Math.ceil((((MAX_BYTES * 4) / 3) * 65) / 64) + 64 * 1024;
 
-/** The file name for an upload called `name`, or an Error for a type that is not allowed. */
 export function uploadFileName(
   name: string | null | undefined,
   now: number = Date.now(),
@@ -89,7 +69,6 @@ export interface SavedUpload {
   bytes: number;
 }
 
-/** Writes an upload ({name, data: base64}) into `dir`. Returns { path, name, bytes }. */
 export function saveUpload(dir: string, { name, data }: Upload = {}): SavedUpload {
   const file = uploadFileName(name);
   const b64 = data ?? '';
@@ -97,9 +76,8 @@ export function saveUpload(dir: string, { name, data }: Upload = {}): SavedUploa
   const buf = Buffer.from(b64, 'base64');
   if (buf.length === 0) throw new Error('The file is empty');
   if (buf.length > MAX_BYTES) throw new Error('The file is larger than 20 MB');
-  // only this account can read what the user attaches (photos, documents)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dir, 0o700); // a folder made before this rule
+  fs.chmodSync(dir, 0o700);
   const p = path.join(dir, file);
   fs.writeFileSync(p, buf, { flag: 'wx', mode: 0o600 });
   return { path: p, name: file, bytes: buf.length };
@@ -117,11 +95,6 @@ export interface AttachmentOptions {
   onlyIn?: string;
 }
 
-/**
- * The attachment paths of a message, checked: absolute, an allowed type, no white space, the file
- * exists. With `onlyIn`, every path must be a file in that folder (a remote client sends only files it
- * uploaded). Throws when one path fails, so a message never goes out without a file the user chose.
- */
 export function attachmentPaths(attachments: unknown, { onlyIn = '' }: AttachmentOptions = {}): string[] {
   if (attachments === undefined || attachments === null) return [];
   if (!Array.isArray(attachments)) return [];
@@ -145,15 +118,12 @@ function isAttachment(p: unknown, root: string): p is string {
   );
 }
 
-/** The files of a saved draft that can still be sent (in `dir`, still there): a crash restore drops the
- * rest, as Composer.swift loadDraft drops files that no longer exist. At most 20 are checked. */
 export function existingAttachments(paths: unknown, dir: string): string[] {
   if (!Array.isArray(paths)) return [];
   const root = path.resolve(dir);
   return (paths as unknown[]).slice(0, 20).filter((p): p is string => isAttachment(p, root));
 }
 
-/** The message text with the attachment paths after it. */
 export function withAttachments(
   text: string | null | undefined,
   attachments: unknown,
@@ -163,7 +133,6 @@ export function withAttachments(
 }
 
 export const PATH_RE = new RegExp(String.raw`(\/[^\s'"]+\.(?:${EXTS}))(?=\s|$)`, 'gi');
-/** The router may write the task in its own words: the files of `original` stay on it. */
 export function keepAttachments(original: unknown, task: string, dir?: string | null): string {
   const lost = (String(original).match(PATH_RE) ?? []).filter(
     (p) => ((dir ?? '') === '' || (path.resolve(p) === p && path.dirname(p) === dir)) && !task.includes(p),

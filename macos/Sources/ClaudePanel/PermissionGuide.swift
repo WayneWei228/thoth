@@ -1,12 +1,5 @@
 import AppKit
 
-/// The macOS permission guide, like `agent-desktop permissions --guide` (user, 2026-11-15):
-/// System Settings opens at the right Privacy & Security pane and comes to the front; a small
-/// floating window next to it shows the app's icon, which the user drags into the list.
-/// It checks the state every second (GET /api/permissions, the probe that runs in the sessions' tmux
-/// server) and goes on to the next missing permission by itself.
-/// Setup does not ask for permissions (user, 2026-11-15): the server sends `permAsk` when a session's
-/// tool failed for want of one (lib/permneed.ts), and `ask` first says why, with Allow / Not now.
 final class PermissionGuide: NSObject, NSWindowDelegate {
     static let shared = PermissionGuide()
 
@@ -27,9 +20,8 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
     private let closeButton = NSButton(title: "Close", target: nil, action: nil)
     private var asking: Perm?
 
-    /// A session needs `p`: say why and wait for Allow (then the guide) or Not now.
     func ask(_ p: Perm, appPath: String?, session: String) {
-        if current != nil { return }   // the guide is already open
+        if current != nil { return }
         if let path = appPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) { app = URL(fileURLWithPath: path) }
         else { app = Bundle.main.bundleURL }
         asking = p
@@ -57,7 +49,6 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         start(perms: [p], appPath: app.path)
     }
 
-    /// Start (or switch to) the guide. `perms`: the missing permissions, the clicked one first.
     func start(perms: [Perm], appPath: String?) {
         guard let first = perms.first else { return }
         if let p = appPath, !p.isEmpty, FileManager.default.fileExists(atPath: p) { app = URL(fileURLWithPath: p) }
@@ -91,15 +82,11 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         cfg.activates = true
         NSWorkspace.shared.open(url, configuration: cfg) { [weak self] _, _ in
             DispatchQueue.main.async {
-                // bring System Settings to the front (it may sit behind the setup window), then
-                // put the guide next to its window once that window exists
                 NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first?.activate()
                 self?.place(tries: 10)
             }
         }
     }
-
-    // MARK: panel
 
     private func buildPanel() {
         if let panel { panel.orderFrontRegardless(); return }
@@ -114,11 +101,11 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         p.delegate = self
         p.setAccessibilityIdentifier("permguide.panel")
 
-        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.font = Theme.font(.headline, .semibold)
         titleLabel.setAccessibilityIdentifier("permguide.title")
-        stepsLabel.font = .systemFont(ofSize: 12)
+        stepsLabel.font = Theme.font(.body)
         stepsLabel.preferredMaxLayoutWidth = 268
-        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.font = Theme.font(.body, .medium)
         statusLabel.setAccessibilityIdentifier("permguide.status")
         tile.setAccessibilityIdentifier("permguide.app")
         closeButton.target = self; closeButton.action = #selector(closePanel)
@@ -129,12 +116,12 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         laterButton.target = self; laterButton.action = #selector(closePanel)
         laterButton.setAccessibilityIdentifier("permguide.later")
         let buttons = NSStackView(views: [laterButton, allowButton, closeButton])
-        buttons.spacing = 8
+        buttons.spacing = Theme.Space.s
 
         let stack = NSStackView(views: [titleLabel, tile, stepsLabel, statusLabel, buttons])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 12
+        stack.spacing = Theme.Space.m
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         stack.translatesAutoresizingMaskIntoConstraints = false
         let root = NSView()
@@ -151,7 +138,6 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         p.orderFrontRegardless()
     }
 
-    /// Next to the System Settings window (its bounds are readable without Screen Recording).
     private func place(tries: Int) {
         guard let panel else { return }
         if asking != nil { placeFallback(); return }
@@ -181,7 +167,6 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         let mainH = NSScreen.screens.first?.frame.height ?? 0
         for w in list where (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0 {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat], let bw = b["Width"], let bh = b["Height"], bw > 200, bh > 200 else { continue }
-            // CG coordinates start at the top left of the main screen; AppKit at the bottom left
             return NSRect(x: b["X"] ?? 0, y: mainH - (b["Y"] ?? 0) - bh, width: bw, height: bh)
         }
         return nil
@@ -193,8 +178,6 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
         timer?.invalidate(); timer = nil
         panel = nil; current = nil; asking = nil; queue = []
     }
-
-    // MARK: state
 
     private func startPolling() {
         timer?.invalidate()
@@ -226,7 +209,6 @@ final class PermissionGuide: NSObject, NSWindowDelegate {
     }
 }
 
-/// The app's icon and name; dragging it gives the app's file URL, as a drag from Finder does.
 final class AppDragTile: NSView, NSDraggingSource {
     var app: URL? { didSet { needsDisplay = true; setAccessibilityLabel(app.map { "Drag \($0.deletingPathExtension().lastPathComponent) into the list" }) } }
 
@@ -243,7 +225,7 @@ final class AppDragTile: NSView, NSDraggingSource {
         box.lineWidth = 1.5; box.setLineDash([5, 4], count: 2, phase: 0); box.stroke()
         icon?.draw(in: NSRect(x: bounds.midX - 32, y: bounds.maxY - 74, width: 64, height: 64))
         let name = (app?.deletingPathExtension().lastPathComponent ?? "") as NSString
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor.labelColor]
+        let attrs: [NSAttributedString.Key: Any] = [.font: Theme.font(.body, .medium), .foregroundColor: NSColor.labelColor]
         let s = name.size(withAttributes: attrs)
         name.draw(at: NSPoint(x: bounds.midX - s.width / 2, y: 8), withAttributes: attrs)
     }

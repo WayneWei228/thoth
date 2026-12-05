@@ -1,6 +1,5 @@
 import AppKit
 
-/// All Sessions, grouped by project folder (like Projects in the Claude app).
 final class SessionsViewController: NSViewController {
     private let stack = NSStackView()
     private let search = NSSearchField()
@@ -8,8 +7,8 @@ final class SessionsViewController: NSViewController {
 
     override func loadView() {
         let root = NSView()
-        let title = label("All Sessions", size: 24, weight: .semibold)
-        let sub = label("Grouped by project folder. Click a card to open it.", size: 13, color: .secondaryLabelColor)
+        let title = label("All Sessions", .title, weight: .semibold)
+        let sub = label("Grouped by project folder. Click a card to open it.", .body, color: .secondaryLabelColor)
         search.placeholderString = "Filter"
         search.setAccessibilityIdentifier("sessions.filter")
         search.translatesAutoresizingMaskIntoConstraints = false
@@ -29,7 +28,7 @@ final class SessionsViewController: NSViewController {
         scroll.documentView = doc
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 26
+        stack.spacing = Theme.Space.xl
         stack.translatesAutoresizingMaskIntoConstraints = false
         doc.addSubview(stack)
 
@@ -73,21 +72,21 @@ final class SessionsViewController: NSViewController {
 
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         if sessions.isEmpty {
-            let empty = label(f.isEmpty ? "No sessions yet. Click New Session to start one." : "No session matches.", size: 14, color: .secondaryLabelColor)
+            let empty = label(f.isEmpty ? "No sessions yet. Click New Session to start one." : "No session matches.", .headline, color: .secondaryLabelColor)
             stack.addArrangedSubview(empty)
             return
         }
-        // group by folder (a helper computer's folder is its own group: same path, other computer);
-        // groups with sessions that need the user come first
         var groups: [String: [Session]] = [:]
         for s in sessions { groups[(s.device.map { $0 + "\u{0}" } ?? "") + s.folder, default: []].append(s) }
         let ordered = groups.sorted { a, b in
             let ra = a.value.map { $0.sessionState.rank }.min() ?? 9, rb = b.value.map { $0.sessionState.rank }.min() ?? 9
             if ra != rb { return ra < rb }
-            return (a.value.map(\.activity).max() ?? 0) > (b.value.map(\.activity).max() ?? 0)
+            let na = a.value.map(\.activity).max() ?? 0, nb = b.value.map(\.activity).max() ?? 0
+            if na != nb { return na > nb }
+            return a.key < b.key
         }
         for (_, items) in ordered {
-            stack.addArrangedSubview(section(folder: items[0].folder, device: items[0].device, items: items.sorted { $0.sessionState.rank < $1.sessionState.rank }))
+            stack.addArrangedSubview(section(folder: items[0].folder, device: items[0].device, items: States.folderOrder(items)))
         }
         for v in stack.arrangedSubviews { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
     }
@@ -98,15 +97,14 @@ final class SessionsViewController: NSViewController {
         let icon = NSImageView(image: Theme.icon("folder.fill", nil)!)
         icon.contentTintColor = Theme.accent
         icon.translatesAutoresizingMaskIntoConstraints = false
-        let name = label((folder as NSString).lastPathComponent, size: 15, weight: .semibold)
+        let name = label((folder as NSString).lastPathComponent, .headline, weight: .semibold)
         let branch = items.first?.branch ?? ""
         let off = items.allSatisfy(\.isOffline)
-        // a helper computer's folder: "on <device>" (and "offline" when it does not answer); its path is on that computer
         let place = device.map { "on \($0)\(off ? " · offline" : "")  ·  \(folder)" } ?? shortPath(folder)
-        let path = label(place + (branch.isEmpty ? "" : "  ·  ⎇ \(branch)"), size: 12, color: .secondaryLabelColor)
+        let path = label(place + (branch.isEmpty ? "" : "  ·  ⎇ \(branch)"), .body, color: .secondaryLabelColor)
         if let device { path.setAccessibilityIdentifier("sessions.device.\(device)") }
         let add = ActionButton("New Session Here", symbol: "plus") { AppDelegate.shared.window.showNewSession(folder: folder) }
-        add.isHidden = device != nil   // a new session on a helper computer is a later step
+        add.isHidden = device != nil
         add.controlSize = .small
         let grid = CardGrid()
         for s in items { grid.add(card(s)) }
@@ -138,11 +136,11 @@ final class SessionsViewController: NSViewController {
         c.setAccessibilityIdentifier("card.\(s.name)")
         c.onMenu = { _ in SessionMenu.make(for: s, open: { AppDelegate.shared.window.show(.session(s.id)) }, rename: { SessionMenu.askRename(s) }) }
         let dot = StatusDot(); dot.state = s.sessionState
-        let name = label(s.name, size: 14, weight: .semibold)
+        let name = label(s.name, .headline, weight: .semibold)
         let pill = Pill(); pill.set(s.sessionState)
-        let title = label(s.title ?? "", size: 12, color: .secondaryLabelColor)
-        let you = label(s.prompt.map { "You: \($0)" } ?? "", size: 12, color: .tertiaryLabelColor)
-        let reply = label(s.sessionState == .needs ? (s.question.isEmpty ? "Waiting for your choice" : s.question) : (s.last.isEmpty ? "—" : s.last), size: 12, lines: 3)
+        let title = label(s.title ?? "", .body, color: .secondaryLabelColor)
+        let you = label(s.prompt.map { "You: \($0)" } ?? "", .body, color: .tertiaryLabelColor)
+        let reply = label(s.sessionState == .needs ? (s.question.isEmpty ? "Waiting for your choice" : s.question) : (s.last.isEmpty ? "—" : s.last), .body, lines: 3)
         [dot, name, pill, title, you, reply].forEach { c.addSubview($0) }
         if let badge = Pill.agent(s.agentId) {
             c.addSubview(badge)
@@ -176,7 +174,6 @@ final class SessionsViewController: NSViewController {
     }
 }
 
-/// Grid of equal-width cards that reflows with the window width.
 final class CardGrid: FlippedView {
     private var cards: [NSView] = []
     private var heightC: NSLayoutConstraint!
@@ -192,7 +189,6 @@ final class CardGrid: FlippedView {
 
     func add(_ v: NSView) {
         v.translatesAutoresizingMaskIntoConstraints = true
-        // the card's own height constraint is replaced by frame layout
         v.constraints.filter { $0.firstAttribute == .height && $0.secondItem == nil }.forEach { $0.isActive = false }
         cards.append(v)
         addSubview(v)

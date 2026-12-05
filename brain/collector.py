@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Central Brain collector: reads Claude Code, Codex and oh-my-pi session files on THIS device
-and prints one JSON document with a summary of each changed session.
-
-Runs on macOS, Linux and Windows with the Python standard library only (3.8+).
-The brain runs it locally or over SSH and ingests stdout.
-
-Read-only: it never writes to the agents' folders. Its own state file lives in
-~/.cc-brain/collector-state.json (which sessions were already sent).
-
-Usage:
-  python3 collector.py            # changed sessions since the last run
-  python3 collector.py --all      # every session
-  python3 collector.py --file X   # parse one file (tests)
-"""
 import json
 import os
 import platform
@@ -29,7 +15,6 @@ CODEX_INDEX = os.path.join(HOME, ".codex", "session_index.jsonl")
 CLAUDE_USER_MD = os.path.join(HOME, ".claude", "CLAUDE.md")
 CODEX_AGENTS_MD = os.path.join(HOME, ".codex", "AGENTS.md")
 CODEX_MEMORIES = os.path.join(HOME, ".codex", "memories")
-# oh-my-pi (omp): sessions/<folder>/<time>_<id>.jsonl in its agent folder (PI_CODING_AGENT_DIR moves it)
 OMP_DIR = os.path.join(os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".omp", "agent"), "sessions")
 OMP_FILE = re.compile(r"^.+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
 MEMORY_MAX = 6000
@@ -38,15 +23,14 @@ STATE_FILE = os.path.join(STATE_DIR, "collector-state.json")
 HEAD_BYTES = 256 * 1024
 TAIL_BYTES = 1024 * 1024
 TEXT_MAX = 300
-DIALOGUE_MSG_MAX = 4000       # characters kept of one message of a session's dialogue
-DIALOGUE_MAX = 400 * 1000     # characters kept of one session's dialogue (the newest part)
+DIALOGUE_MSG_MAX = 4000
+DIALOGUE_MAX = 400 * 1000
 
-# --- redaction -------------------------------------------------------------
 SECRET_PATTERNS = [
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),            # OpenAI / Anthropic style keys
-    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),        # GitHub tokens
-    re.compile(r"AKIA[0-9A-Z]{16}"),                  # AWS access key id
-    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),      # Slack tokens
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"),
 ]
 
@@ -62,9 +46,7 @@ def clip(text, n=TEXT_MAX):
     return redact(text[:n])
 
 
-# --- file reading ----------------------------------------------------------
 def read_lines(path):
-    """Head and tail lines of a JSONL file, without loading a large file whole."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         if size <= HEAD_BYTES + TAIL_BYTES:
@@ -101,7 +83,6 @@ def content_text(content):
     return ""
 
 
-# --- Claude Code -----------------------------------------------------------
 CLAUDE_SKIP = re.compile(r"^\s*(<|\[Request interrupted|Caveat:)")
 
 
@@ -142,18 +123,16 @@ def parse_claude(path):
                 s["cwd"] = j["cwd"]
                 break
     if not s["title"]:
-        for j in hj:  # custom titles set early live in the head
+        for j in hj:
             if j.get("type") in ("custom-title", "ai-title"):
                 s["title"] = clip(j.get("customTitle") or j.get("aiTitle") or "", 120)
     return s
 
 
-# --- Codex -----------------------------------------------------------------
 CODEX_REQUEST = re.compile(r"##\s*My request for Codex:\s*", re.I)
 
 
 def codex_user_text(t):
-    """The user's own words, without the context blocks Codex adds."""
     m = CODEX_REQUEST.search(t)
     if m:
         return t[m.end():]
@@ -209,19 +188,14 @@ def parse_codex(path, names=None):
     return s
 
 
-# --- project identity --------------------------------------------------------
 _git_cache = {}
 
 
-# --- oh-my-pi (omp) --------------------------------------------------------
 def is_omp_file(path):
     return bool(OMP_FILE.match(os.path.basename(path)))
 
 
 def omp_message(j):
-    """(role, text) of an omp session entry that is a message: the person's own words ("user" with
-    attribution user) or an assistant text; (None, "") for anything else (tool results, notes omp
-    or an extension added)."""
     if j.get("type") != "message":
         return None, ""
     m = j.get("message") or {}
@@ -257,7 +231,6 @@ def parse_omp(path):
             s["last_reply"] = clip(t)
         if not s["last_prompt"] and role == "user" and t.strip():
             s["last_prompt"] = clip(t)
-    # the newest title wins (a later rename or auto title)
     for j in reversed(tj):
         if j.get("type") == "title_change" and j.get("title"):
             s["title"] = clip(j["title"], 120)
@@ -268,17 +241,16 @@ def parse_omp(path):
 def normalize_remote(url):
     url = url.strip()
     url = re.sub(r"\.git$", "", url)
-    m = re.match(r"^[\w.-]+@([\w.-]+):(.+)$", url)          # git@github.com:owner/repo
+    m = re.match(r"^[\w.-]+@([\w.-]+):(.+)$", url)
     if m:
         return (m.group(1) + "/" + m.group(2)).lower()
-    m = re.match(r"^\w+://(?:[^@/]+@)?([^/]+)/(.+)$", url)   # https://github.com/owner/repo
+    m = re.match(r"^\w+://(?:[^@/]+@)?([^/]+)/(.+)$", url)
     if m:
         return (m.group(1) + "/" + m.group(2)).lower()
     return url.lower()
 
 
 def project_key(cwd):
-    """Same project on every device: the git remote. Fallback: folder name."""
     if not cwd:
         return ""
     if cwd in _git_cache:
@@ -299,14 +271,12 @@ def project_key(cwd):
     return key
 
 
-# --- memories ----------------------------------------------------------------
 def read_text(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
 
 
 def parse_frontmatter(text):
-    """Claude memory files: '---' block with name, description, metadata.type."""
     meta, body = {}, text
     if text.startswith("---"):
         end = text.find("\n---", 3)
@@ -330,7 +300,6 @@ def memory(source, scope, path, name, body, description="", kind="", project="",
 
 
 def claude_folder_of(slug_dir):
-    """The real folder of a Claude project directory, read from one of its sessions."""
     for f in sorted(os.listdir(slug_dir)):
         if f.endswith(".jsonl"):
             try:
@@ -344,7 +313,6 @@ def claude_folder_of(slug_dir):
 
 
 def split_codex_task_groups(text):
-    """Codex MEMORY.md: one memory per '# Task Group:' section; applies_to cwd = its folder."""
     parts = re.split(r"(?m)^# Task Group:\s*", text)
     out = []
     for part in parts[1:]:
@@ -370,7 +338,7 @@ def collect_memories():
             proj = project_key(folder) if folder else "folder:" + d.rstrip("-").split("-")[-1].lower()
             for f in sorted(os.listdir(mdir)):
                 if not f.endswith(".md") or f == "MEMORY.md":
-                    continue  # MEMORY.md is only an index of the other files
+                    continue
                 path = os.path.join(mdir, f)
                 meta, body = parse_frontmatter(read_text(path))
                 mems.append(memory("claude", "project", path, meta.get("name") or f[:-3], body,
@@ -385,7 +353,6 @@ def collect_memories():
     index = os.path.join(CODEX_MEMORIES, "MEMORY.md")
     if os.path.isfile(index):
         groups = split_codex_task_groups(read_text(index))
-        # a MEMORY.md without '# Task Group:' sections (other Codex versions) is kept whole
         if not groups and read_text(index).strip():
             groups = [{"title": "Codex MEMORY.md", "folder": "", "scope": "", "body": read_text(index)}]
         for g in groups:
@@ -394,13 +361,9 @@ def collect_memories():
     return mems
 
 
-# --- handoff: code snapshot, apply, transcript digest --------------------------
 HANDOFF_DIR = os.path.join(STATE_DIR, "handoffs")
 
 
-# Variables git sets for hooks and that redirect commands to ANOTHER repository
-# (GIT_DIR, GIT_INDEX_FILE, GIT_WORK_TREE, ...). Inherited by accident, they make
-# `git -C <dir>` act on the wrong repo. Every git call here drops them first.
 GIT_LOCAL_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                   "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_IMPLICIT_WORK_TREE",
                   "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
@@ -422,7 +385,6 @@ def _git(cwd, *args, env=None, check=True, binary=False):
 
 
 def git_info(cwd):
-    """Read-only git state of a folder."""
     if not os.path.isdir(cwd):
         return {"git": False, "error": "folder not found"}
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
@@ -446,7 +408,6 @@ TASK_FILE_NAMES = ("TASK.md", "TODO.md", "NOTES.md", "README.md", "PLAN.md", "AG
 
 
 def task_files(root, limit=3000):
-    """Short text of the files that usually state the task, for the packet writer."""
     out = {}
     for name in TASK_FILE_NAMES:
         p = os.path.join(root, name)
@@ -457,9 +418,6 @@ def task_files(root, limit=3000):
 
 
 def snapshot(cwd, hid):
-    """Bundle the current work (committed + staged + unstaged + new files) WITHOUT touching
-    the user's branch, index or working tree: a temporary index builds a commit on the
-    private ref refs/handoff/<hid>; the ref is deleted after the bundle is written."""
     if not re.match(r"^[A-Za-z0-9_-]{4,40}$", hid):
         raise ValueError("bad handoff id")
     info = git_info(cwd)
@@ -477,7 +435,7 @@ def snapshot(cwd, hid):
     try:
         if info["head"]:
             _git(root, "read-tree", "HEAD", env=env)
-        _git(root, "add", "-A", env=env)                  # respects .gitignore
+        _git(root, "add", "-A", env=env)
         tree = _git(root, "write-tree", env=env)
         parents = ["-p", info["head"]] if info["head"] else []
         commit = _git(root, "commit-tree", tree, *parents, "-m", "handoff %s: work in progress from %s"
@@ -493,17 +451,14 @@ def snapshot(cwd, hid):
                 os.remove(p)
 
 
-# Folders without git: these are never copied (rebuildable or machine-specific).
 PLAIN_EXCLUDES = ["node_modules/", ".venv/", "venv/", "env/", "__pycache__/", "*.pyc", ".DS_Store", "Thumbs.db",
                   "dist/", "build/", ".next/", ".cache/", "target/", "bin/Debug/", "bin/Release/", "obj/",
                   ".idea/", ".vs/", "*.log", ".git/"]
-PLAIN_MAX_FILE = 20 * 1024 * 1024     # bigger files are skipped and listed
-PLAIN_MAX_TOTAL = 300 * 1024 * 1024   # refuse beyond this
+PLAIN_MAX_FILE = 20 * 1024 * 1024
+PLAIN_MAX_TOTAL = 300 * 1024 * 1024
 
 
 def _rmtree(path):
-    """Delete a folder completely. On Windows git makes its object files read-only, and
-    shutil.rmtree(ignore_errors=True) then leaves them behind without a word."""
     import shutil
     import stat
 
@@ -520,10 +475,6 @@ def _rmtree(path):
 
 
 def snapshot_plain(folder, hid):
-    """Snapshot a folder that is not a git repository, WITHOUT writing into it: a separate,
-    temporary git directory under ~/.cc-brain is pointed at the folder (GIT_WORK_TREE).
-    Skips PLAIN_EXCLUDES and files over PLAIN_MAX_FILE (recorded in .handoff-skipped.txt
-    inside the snapshot). The temporary git directory is deleted afterwards."""
     folder = os.path.abspath(folder)
     gitdir = os.path.join(STATE_DIR, "plain-" + hid + ".git")
     bundle_path = os.path.join(STATE_DIR, "bundle-" + hid)
@@ -553,7 +504,7 @@ def snapshot_plain(folder, hid):
         with open(os.path.join(gitdir, "info", "exclude"), "w") as f:
             f.write("\n".join(PLAIN_EXCLUDES + [s.split(" (")[0] for s in skipped]) + "\n")
         _git(STATE_DIR, "add", "-A", env=env)
-        if skipped:  # a note inside the snapshot only (blob written to the temp git dir, not the folder)
+        if skipped:
             note = "Files not copied by the handoff (too large):\n" + "\n".join(skipped) + "\n"
             blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=note.encode(), capture_output=True,
                                   env=env, cwd=STATE_DIR, check=True).stdout.decode().strip()
@@ -572,7 +523,6 @@ def snapshot_plain(folder, hid):
 
 
 def plain_info(folder, limit=60):
-    """Read-only facts about a non-git folder for the packet writer."""
     names = []
     for root, dirs, files in os.walk(folder):
         dirs[:] = [d for d in dirs if (d + "/") not in PLAIN_EXCLUDES and d != ".git"]
@@ -584,8 +534,6 @@ def plain_info(folder, limit=60):
 
 
 def apply_bundle(data, hid, name):
-    """Open handed-off code in a NEW repository under ~/.cc-brain/handoffs/<hid>/<name>,
-    on branch handoff/<hid>. Never touches an existing checkout."""
     if not re.match(r"^[A-Za-z0-9_-]{4,40}$", hid):
         raise ValueError("bad handoff id")
     name = re.sub(r"[^A-Za-z0-9._-]", "_", name or "project")[:60] or "project"
@@ -604,8 +552,6 @@ def apply_bundle(data, hid, name):
 
 
 def dialogue_items(path):
-    """What happened in a session, oldest first: (role, text, timestamp) with role user, assistant
-    or tool. The user's requests, the agent's replies, and one short line for each tool it used."""
     is_codex = "rollout-" in os.path.basename(path)
     is_omp = is_omp_file(path)
     items = []
@@ -656,8 +602,6 @@ def dialogue_items(path):
 
 
 def transcript_digest(path, max_chars=40000):
-    """What happened in a session, as plain text for the packet writer: the user's
-    requests, the agent's replies, and the tools it used. Newest part kept when long."""
     lines = ["%s: %s" % (r, redact(t)) for r, t, _ in dialogue_items(path)]
     first = lines[:3]
     text = "\n".join(lines)
@@ -668,9 +612,6 @@ def transcript_digest(path, max_chars=40000):
 
 
 def dialogue(path, msg_max=None, total_max=None):
-    """The whole dialogue of a session for the brain's full-text search: a list of
-    {"r": role, "t": text, "ts": timestamp}, oldest first, secrets redacted. A long message is cut;
-    of a very long session the first messages and the newest part are kept (the cut is marked)."""
     msg_max = msg_max or DIALOGUE_MSG_MAX
     total_max = total_max or DIALOGUE_MAX
     out = []
@@ -690,7 +631,6 @@ def dialogue(path, msg_max=None, total_max=None):
     return out
 
 
-# --- main --------------------------------------------------------------------
 def session_files():
     if os.path.isdir(CLAUDE_DIR):
         for d in os.listdir(CLAUDE_DIR):
@@ -706,7 +646,6 @@ def session_files():
                 if f.endswith(".jsonl"):
                     yield "codex", os.path.join(root, f)
     if os.path.isdir(OMP_DIR):
-        # one folder level: subagent sessions live deeper and are not the person's conversations
         for d in os.listdir(OMP_DIR):
             full = os.path.join(OMP_DIR, d)
             if not os.path.isdir(full):
@@ -733,10 +672,6 @@ def save_state(state):
 
 
 def machine_id():
-    """A stable id of this computer's hardware or OS install, hashed (the raw id never leaves the
-    computer). A copied config (Migration Assistant, a restored backup) keeps its device token, but
-    this id changes, so the brain can tell two computers apart. "" when it cannot be read.
-    CC_MACHINE_ID replaces it in tests."""
     raw = os.environ.get("CC_MACHINE_ID", "")
     try:
         if raw:
@@ -765,10 +700,6 @@ def machine_id():
 
 
 def collect(all_sessions=False, dialogue_too=True):
-    """New and changed sessions (all of them with all_sessions) and the memory files.
-    dialogue_too=False: for a brain that does not keep dialogues (an older version): the sessions
-    carry no dialogue and the state stamps have the old form, so nothing is sent twice now and
-    everything is sent once, with its dialogue, when the brain is updated."""
     state = {} if all_sessions else load_state()
     new_state = {}
     names = load_codex_index()
@@ -778,7 +709,6 @@ def collect(all_sessions=False, dialogue_too=True):
             st = os.stat(path)
         except OSError:
             continue
-        # the collector version is part of the stamp: a new version sends every session again once
         stamp = "%d:%d" % (int(st.st_mtime), st.st_size) + (":v%d" % VERSION if dialogue_too else "")
         new_state[path] = stamp
         if state.get(path) == stamp:
@@ -791,14 +721,14 @@ def collect(all_sessions=False, dialogue_too=True):
             else:
                 s = parse_codex(path, names)
             if not (s["first_prompt"] or s["last_prompt"] or s["title"]):
-                continue  # empty or tool-only file
+                continue
             s["project"] = project_key(s["cwd"])
             s["size"] = st.st_size
             s["mtime"] = int(st.st_mtime)
             if dialogue_too:
                 s["messages"] = dialogue(path)
             sessions.append(s)
-        except Exception as e:  # one bad file must not stop the rest
+        except Exception as e:
             errors.append({"path": path, "error": str(e)[:200]})
     known = set(new_state)
     removed = [p for p in state if p not in known]
@@ -809,7 +739,7 @@ def collect(all_sessions=False, dialogue_too=True):
         "home": HOME,
         "machine": machine_id(),
         "sessions": sessions,
-        "memories": collect_memories(),  # always the full set: small, and handles deletions
+        "memories": collect_memories(),
         "removed": removed,
         "errors": errors,
     }, new_state

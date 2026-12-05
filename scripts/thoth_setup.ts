@@ -1,10 +1,3 @@
-#!/usr/bin/env node
-// The command line of `thoth setup` and `thoth doctor --json` (bin/thoth calls this file):
-//   node scripts/thoth_setup.ts setup --role main|helper [--join <code>] [--hub <url>] [--name <n>] [--wait <s>]
-//   node scripts/thoth_setup.ts doctor-json
-// The logic and its tests: lib/thoth_setup.ts, a test
-// Exit codes: setup 0 done, 1 failed, 2 bad arguments, 6 waiting for the owner's Approve;
-// doctor-json 0 all checks ok, 1 otherwise (the JSON is printed in both cases).
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +13,14 @@ const home = instance().home;
 const agentFile = process.env['CC_DEVICE_AGENT_FILE'] ?? path.join(os.homedir(), '.cc-brain', 'device.json');
 
 function which(cmd: string): string | null {
+  if (process.platform === 'win32') {
+    const sys = process.env['SystemRoot'] ?? 'C:\\Windows';
+    const r = spawnSync(path.join(sys, 'System32', 'where.exe'), [`$PATH:${cmd}`], { encoding: 'utf8', timeout: 5000 });
+    const first = r.status === 0 ? (r.stdout.split(/\r?\n/)[0] ?? '').trim() : '';
+    if (first !== '') return first;
+    const local = path.join(os.homedir(), '.local', 'bin', `${cmd}.exe`);
+    return fs.existsSync(local) ? local : null;
+  }
   try {
     return execFileSync('sh', ['-c', 'command -v "$1"', 'sh', cmd], { encoding: 'utf8', timeout: 5000 }).trim() || null;
   } catch {
@@ -28,7 +29,6 @@ function which(cmd: string): string | null {
   }
 }
 
-/** A command's output, or null when it fails or runs longer than TIMEOUT_MS (the WSL checks). */
 function run(cmd: string, args: string[]): string | null {
   try {
     return execFileSync(cmd, args, { encoding: 'utf8', timeout: TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -37,22 +37,16 @@ function run(cmd: string, args: string[]): string | null {
   }
 }
 
-/** The same places scripts/services.sh claude_logged_in looks (that file is bash and cannot import
- * this; change both together). */
 function claudeLoggedIn(): boolean {
   const e = process.env;
   if ((e['ANTHROPIC_API_KEY'] ?? '') !== '' || (e['CLAUDE_CODE_OAUTH_TOKEN'] ?? '') !== '') return true;
   const h = os.homedir();
   try {
     if (fs.statSync(path.join(h, '.claude', '.credentials.json')).size > 0) return true;
-  } catch {
-    /* none */
-  }
+  } catch {}
   try {
     if (fs.readFileSync(path.join(h, '.claude.json'), 'utf8').includes('"oauthAccount"')) return true;
-  } catch {
-    /* none */
-  }
+  } catch {}
   if (process.platform !== 'darwin') return false;
   return (
     spawnSync('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeout: 5000 }).status === 0
@@ -69,7 +63,13 @@ async function main(argv: string[]): Promise<number> {
       console.error((e as Error).message);
       return 2;
     }
-    const r = await T.setup(o, { home, agentFile, health: T.health, agent: T.agentRunner(ROOT, home) });
+    const r = await T.setup(o, {
+      home,
+      agentFile,
+      health: T.health,
+      agent: T.agentRunner(ROOT, home),
+      refused: T.refused,
+    });
     console.log(T.formatSetup(r));
     return r.code;
   }
@@ -84,6 +84,7 @@ async function main(argv: string[]): Promise<number> {
       claudeLoggedIn,
       wsl: isWsl(),
       run,
+      platform: process.platform,
     });
     console.log(JSON.stringify(r, null, 2));
     return r.ok ? 0 : 1;

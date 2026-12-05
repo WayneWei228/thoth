@@ -1,13 +1,68 @@
 import AppKit
 import WebKit
 
-/// First-run setup. The web page /setup.html does every step;
-/// this window only hosts it, shows a "Starting…" state while the server comes up, and shows
-/// an error with "Copy diagnostics" when the server never answers.
-final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
-    enum Mode { case firstRun, menu }
+final class SetupWebHost: NSObject, WKNavigationDelegate, WKUIDelegate {
+    let web: WKWebView = {
+        let cfg = WKWebViewConfiguration()
+        cfg.userContentController.add(LocalAuth.Bridge(), name: "thothConfirm")
+        return WKWebView(frame: .zero, configuration: cfg)
+    }()
+    var onDone: (() -> Void)?
+    var onFail: ((Error) -> Void)?
 
-    private let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+    override init() {
+        super.init()
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.setAccessibilityIdentifier("setup.web")
+    }
+
+    func load() { web.load(URLRequest(url: Backend.shared.base.appendingPathComponent("setup.html"))) }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let url = action.request.url, url.host == "127.0.0.1", url.port == Backend.shared.port, url.path == "/" || url.path.isEmpty {
+            decisionHandler(.cancel)
+            onDone?()
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { onFail?(error) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { onFail?(error) }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let parts = Self.confirmParts(message)
+        let a = NSAlert()
+        a.messageText = parts.title
+        a.informativeText = parts.text
+        a.addButton(withTitle: "Cancel")
+        a.addButton(withTitle: parts.button).hasDestructiveAction = true
+        completionHandler(a.runModal() == .alertSecondButtonReturn)
+    }
+
+    static func confirmParts(_ message: String) -> (title: String, text: String, button: String) {
+        guard let q = message.firstIndex(of: "?"), message.distance(from: message.startIndex, to: q) <= 60 else {
+            return (message, "", "Continue")
+        }
+        let question = String(message[...q])
+        let rest = message[message.index(after: q)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return (question, rest, String(message[..<q]))
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        let a = NSAlert()
+        a.messageText = message
+        a.runModal()
+        completionHandler()
+    }
+}
+
+final class SetupWindowController: NSWindowController, NSWindowDelegate {
+    private let host = SetupWebHost()
+    private var web: WKWebView { host.web }
     private let startingBox = NSStackView()
     private let errorBox = NSStackView()
     private let errorText = NSTextField(wrappingLabelWithString: "")
@@ -15,8 +70,6 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
     private var poll: Timer?
     private var loaded = false
     private var finishing = false
-    private(set) var mode: Mode = .firstRun
-    /// Called once when setup is finished (or the window is closed in first-run mode with setup done).
     var onFinished: (() -> Void)?
 
     init() {
@@ -25,21 +78,20 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
                          backing: .buffered, defer: false)
         w.title = "Set Up Thoth"
         w.minSize = NSSize(width: 560, height: 520)
-        w.setFrameAutosaveName("ClaudePanelSetup")
         super.init(window: w)
         w.delegate = self
         w.isReleasedWhenClosed = false
         build(w)
-        w.center()
+        w.setFrameAutosaveName("ClaudePanelSetup")
+        if !w.setFrameUsingName("ClaudePanelSetup") { w.center() }
     }
     required init?(coder: NSCoder) { fatalError() }
 
     private func build(_ w: NSWindow) {
         let root = NSView()
         w.contentView = root
-        web.navigationDelegate = self
-        web.uiDelegate = self
-        web.setAccessibilityIdentifier("setup.web")
+        host.onDone = { [weak self] in self?.finish() }
+        host.onFail = { [weak self] error in self?.loadFailed(error) }
         web.isHidden = true
         for v in [web, startingBox, errorBox] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
@@ -54,23 +106,23 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
         ])
 
         startingBox.orientation = .vertical
-        startingBox.spacing = 12
+        startingBox.spacing = Theme.Space.m
         let spin = NSProgressIndicator()
         spin.style = .spinning
         spin.startAnimation(nil)
         let title = NSTextField(labelWithString: "Starting Thoth…")
-        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        title.font = Theme.font(.title, .semibold)
         title.setAccessibilityIdentifier("setup.starting")
         let sub = NSTextField(labelWithString: "This takes a few seconds.")
         sub.textColor = .secondaryLabelColor
         for v in [spin, title, sub] as [NSView] { startingBox.addArrangedSubview(v) }
 
         errorBox.orientation = .vertical
-        errorBox.spacing = 12
+        errorBox.spacing = Theme.Space.m
         errorBox.alignment = .leading
         errorBox.isHidden = true
         let et = NSTextField(labelWithString: "Thoth could not start its server")
-        et.font = .systemFont(ofSize: 17, weight: .semibold)
+        et.font = Theme.font(.title, .semibold)
         et.setAccessibilityIdentifier("setup.error")
         errorText.textColor = .secondaryLabelColor
         errorText.setAccessibilityIdentifier("setup.error.detail")
@@ -78,24 +130,20 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
         copy.setAccessibilityIdentifier("setup.copyDiagnostics")
         let retry = NSButton(title: "Try again", target: self, action: #selector(retry))
         retry.setAccessibilityIdentifier("setup.retry")
-        retry.bezelColor = Theme.accent   // the main action, as the prominent buttons of the panel (ActionButton)
+        retry.bezelColor = Theme.accent
         diagNote.textColor = .secondaryLabelColor
         let row = NSStackView(views: [copy, retry, diagNote])
-        row.spacing = 8
+        row.spacing = Theme.Space.s
         for v in [et, errorText, row] as [NSView] { errorBox.addArrangedSubview(v) }
     }
 
-    // MARK: states
-
-    func present(_ mode: Mode) {
-        self.mode = mode
+    func present() {
         finishing = false
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         Instance.activate()
         poll?.invalidate()
         if loaded { web.reload() } else { showStarting() }
-        // Wait for the server (the app starts it), then load the page.
         waitForServer(deadline: Date().addingTimeInterval(30))
     }
 
@@ -112,8 +160,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
     private func waitForServer(deadline: Date) {
         Backend.shared.fetchSetupDone { [weak self] done in
             guard let self, self.window?.isVisible == true else { return }
-            // first-run window that only waited for a slow server: setup is already done, open the panel
-            if done == true, self.mode == .firstRun, !self.loaded { self.finish(); return }
+            if done == true, !self.loaded { self.finish(); return }
             if done != nil { self.loadPage(); return }
             if Date() > deadline {
                 self.showError(Backend.shared.serverNote.map { "The server on port \(Backend.shared.port) does not answer. \($0)" }
@@ -127,10 +174,8 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
     private func loadPage() {
         loaded = true
         startingBox.isHidden = true; errorBox.isHidden = true; web.isHidden = false
-        web.load(URLRequest(url: Backend.shared.base.appendingPathComponent("setup.html")))
+        host.load()
         poll?.invalidate()
-        // The page may finish in another browser: close when the server says setup is done.
-        guard mode == .firstRun else { return }
         poll = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Backend.shared.fetchSetupDone { done in if done == true { self?.finish() } }
         }
@@ -153,52 +198,17 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate, WKNavig
         diagNote.stringValue = "Copied."
     }
 
-    /// Closing the window in first-run mode before the end opens the normal panel window.
-    /// Setup stays reachable (File > Set Up Devices…) and the page resumes at its saved step.
     func windowWillClose(_ notification: Notification) {
         poll?.invalidate(); poll = nil
-        if mode == .firstRun, !finishing {
+        if !finishing {
             finishing = true
             let cb = onFinished
             DispatchQueue.main.async { cb?() }
         }
     }
 
-    // MARK: web view
-
-    /// The page ends setup with location.href = "/" (or the "Open the panel" link).
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let url = action.request.url, url.host == "127.0.0.1", url.port == Backend.shared.port, url.path == "/" || url.path.isEmpty {
-            decisionHandler(.cancel)
-            finish()
-            return
-        }
-        decisionHandler(.allow)
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { loadFailed(error) }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { loadFailed(error) }
     private func loadFailed(_ error: Error) {
         loaded = false
         showError("The setup page did not load: \(error.localizedDescription)")
     }
-
-    /// The page uses confirm() before disconnecting a device; WKWebView needs this to show it.
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping (Bool) -> Void) {
-        let a = NSAlert()
-        a.messageText = message
-        a.addButton(withTitle: "OK")
-        a.addButton(withTitle: "Cancel")
-        completionHandler(a.runModal() == .alertFirstButtonReturn)
-    }
-
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
-                 completionHandler: @escaping () -> Void) {
-        let a = NSAlert()
-        a.messageText = message
-        a.runModal()
-        completionHandler()
-    }
 }
-

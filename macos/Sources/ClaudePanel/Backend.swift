@@ -1,8 +1,6 @@
 import AppKit
 import Foundation
 
-/// Talks to the Node backend (server.ts): starts it when needed, streams state
-/// over WebSocket, and sends actions over HTTP. All callbacks run on the main thread.
 final class Backend {
     static let shared = Backend()
 
@@ -11,42 +9,37 @@ final class Backend {
     var origin: String { "http://127.0.0.1:\(port)" }
 
     private(set) var sessions: [Session] = []
+    private var allSessions: [Session] = []
     private(set) var routes: [Route] = []
-    /// The helper computers (state message `peers`): each one's sidebar header and its update state.
     private(set) var peers: [PeerInfo] = []
-    /// Where new work goes when no session or folder fits (server setting).
+    private(set) var tidy: [TidyJob] = []
     private(set) var defaultFolder = ""
     private(set) var connected = false
-    /// The server is building the saved windows again; a saved page waits for its session.
     private(set) var restoring = false
-    /// Computers waiting for the owner's Approve (the sidebar's "Wants to Join").
     private(set) var joins: [JoinRequest] = []
+    private(set) var confirms: [PendingConfirm] = []
 
-    /// Called on the main thread after every state update.
     var onChange: [() -> Void] = []
+    var onDevicesChanged: [() -> Void] = []
+    private var devicesRev: Int?
 
     private var socket: URLSessionWebSocketTask?
     private var serverProcess: Process?
     private var lastKey = ""
 
-    /// Folder that holds server.ts (the repository root).
     var repoDir: String {
         if let env = ProcessInfo.processInfo.environment["CC_PANEL_DIR"] { return env }
         if let plist = Bundle.main.object(forInfoDictionaryKey: "CCPanelRepo") as? String, !plist.isEmpty { return plist }
+        let installed = NSHomeDirectory() + "/.local/share/claude-panel/app"
+        if FileManager.default.fileExists(atPath: installed + "/server.ts") { return installed }
         return NSHomeDirectory() + "/code/cc-panel"
     }
 
-    /// The folder this app was built from (macos/build-app.sh writes CCPanelRepo); repoDir when unset.
     var builtFrom: String {
         if let plist = Bundle.main.object(forInfoDictionaryKey: "CCPanelRepo") as? String, !plist.isEmpty { return plist }
         return repoDir
     }
 
-    // MARK: server lifecycle
-
-    /// Why the app does not start the server itself (scripts/app-server.ts): the launchd service owns
-    /// it, or this Mac is a helper, or Thoth is installed in another folder. Shown in the window while
-    /// there is no connection; nil = nothing to say.
     private(set) var serverNote: String?
     private var askingOwner = false
     private var lastAsk = Date.distantPast
@@ -58,13 +51,7 @@ final class Backend {
         }
     }
 
-    /// The server does not answer: ask scripts/app-server.ts who starts it (lib/server_owner.ts). One
-    /// owner per server: with the launchd service installed (or on a helper) the app never starts its
-    /// own, so it cannot take the port from the service. The script returns at once; the answer comes
-    /// in the termination handler (or after 5 s, when it hangs). At most one question every 10 s.
     private func askOwner() {
-        // the script comes from the folder this app was built from (it always has it), not from
-        // repoDir: an older folder (CC_PANEL_DIR) has no script, and must not get a server by default
         let script = builtFrom + "/scripts/app-server.ts"
         guard FileManager.default.fileExists(atPath: script) else {
             setNote("Thoth cannot check who starts its server: \(script) is missing. Install Thoth again.")
@@ -92,8 +79,6 @@ final class Backend {
             scheduleReconnect()
             return
         }
-        // the script returns in well under a second; a hung node or launchctl must not stop every
-        // later question: end it after 5 s (the termination handler then clears askingOwner)
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { if p.isRunning { p.terminate() } }
     }
 
@@ -121,8 +106,11 @@ final class Backend {
 
     private func nodeEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = [NSHomeDirectory() + "/.local/bin", "/opt/homebrew/bin", "/opt/homebrew/opt/node@22/bin",
-                       "/usr/local/bin", "/usr/bin", "/bin", env["PATH"] ?? ""].joined(separator: ":")
+        let share = NSHomeDirectory() + "/.local/share/claude-panel"
+        let bundleNode = repoDir == share + "/app" ? [share + "/node/bin"] : []
+        env["PATH"] = (bundleNode + [NSHomeDirectory() + "/.local/bin",
+                       "/opt/homebrew/bin", "/opt/homebrew/opt/node@22/bin",
+                       "/usr/local/bin", "/usr/bin", "/bin", env["PATH"] ?? ""]).joined(separator: ":")
         return env
     }
 
@@ -157,14 +145,11 @@ final class Backend {
             p.standardError = log
         }
         do { try p.run(); serverProcess = p } catch { NSLog("Thoth: cannot start server: \(error)") }
-        // The server keeps running after the app quits; sessions live in tmux anyway.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.connect() }
     }
 
-    // MARK: state stream
-
     private func connect() {
-        var req = URLRequest(url: URL(string: "ws://127.0.0.1:\(port)/ws/state")!)
+        var req = URLRequest(url: URL(string: "ws://127.0.0.1:\(port)/ws/state?app=1")!)
         req.setValue(origin, forHTTPHeaderField: "Origin")
         let task = URLSession.shared.webSocketTask(with: req)
         socket = task
@@ -190,7 +175,6 @@ final class Backend {
                 @unknown default: break
                 }
                 if let data, let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any], o["type"] as? String == "permAsk" {
-                    // a session needs a macOS permission (server.ts onPermNeed): ask the user first
                     if let p = o["perm"] as? [String: Any], let id = p["id"] as? String, let name = p["name"] as? String,
                        let pane = p["pane"] as? String, pane.hasPrefix("x-apple.systempreferences:") {
                         let perm = PermissionGuide.Perm(id: id, name: name, pane: pane)
@@ -198,7 +182,6 @@ final class Backend {
                     }
                 } else if let data, let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any], o["type"] as? String == "joinNotice",
                           let jd = try? JSONSerialization.data(withJSONObject: o["join"] ?? [:]), let j = try? JSONDecoder().decode(JoinRequest.self, from: jd) {
-                    // a computer asks to join: once per request id (server.ts announceJoins)
                     DispatchQueue.main.async { AppDelegate.shared.notifyJoin(j) }
                 } else if let data, let state = try? JSONDecoder().decode(StateMessage.self, from: data) {
                     DispatchQueue.main.async { self.apply(state) }
@@ -208,8 +191,6 @@ final class Backend {
         }
     }
 
-    /// GET /api/setup: true = setup done, false = first run, nil = the server does not answer.
-    /// A server without this endpoint (404) counts as done.
     func fetchSetupDone(_ done: @escaping (Bool?) -> Void) {
         var req = URLRequest(url: base.appendingPathComponent("api/setup"))
         req.timeoutInterval = 4
@@ -222,7 +203,6 @@ final class Backend {
         }.resume()
     }
 
-    /// Plain-text report for support: where the app looks, whether the server file exists, the log tail.
     func diagnostics() -> String {
         let fm = FileManager.default
         var l = ["Thoth diagnostics",
@@ -246,9 +226,6 @@ final class Backend {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.start() }
     }
 
-    /// What the views show from a state message, as one string: a new message with the same key
-    /// changes nothing on screen (only the activity clock moved). Built from short typed parts: one
-    /// long interpolation made the Swift type checker slow (76 ms here; a timeout on a slower Mac).
     static func changeKey(_ state: StateMessage) -> String {
         let parts: [String] = [
             state.sessions.map(sessionKey).joined(separator: "\n"),
@@ -256,6 +233,8 @@ final class Backend {
             String(state.restoring == true),
             (state.peers ?? []).map(peerKey).joined(separator: ","),
             (state.joins ?? []).map(joinKey).joined(separator: ","),
+            (state.confirms ?? []).map(\.id).joined(separator: ","),
+            (state.tidy ?? []).map { "\($0.id)/\($0.status)" }.joined(separator: ","),
         ]
         return parts.joined(separator: "#")
     }
@@ -265,6 +244,7 @@ final class Backend {
         let fields: [String] = [
             s.id, s.name, s.state, s.last, s.question, String(s.options.count),
             s.title ?? "", s.prompt ?? "", s.branch, s.device ?? "", String(s.isOffline), fetch,
+            s.ask?.tool ?? "", s.ask?.detail ?? "", s.options.map(\.label).joined(separator: "\u{1}"), s.waits?.kind ?? "",
         ]
         return fields.joined(separator: "|")
     }
@@ -274,23 +254,35 @@ final class Backend {
     }
 
     private static func peerKey(_ p: PeerInfo) -> String {
-        [p.device, String(p.online), p.update ?? "", p.error ?? ""].joined(separator: "|")
+        [p.device, String(p.online), p.update ?? "", p.error ?? "", p.progress ?? "", p.transport ?? "", String(p.tidy ?? true)].joined(separator: "|")
     }
 
     private static func joinKey(_ j: JoinRequest) -> String {
-        [j.id, j.name, j.os].joined(separator: "|")
+        [j.id, j.name, j.os, j.digits ?? ""].joined(separator: "|")
     }
 
     private func apply(_ state: StateMessage) {
         if !connected || serverNote != nil { serverNote = nil; lastKey = "" }
+        if !connected { LocalAuth.shared.hello() }
         connected = true
-        // ignore updates that only move the activity clock
         let key = Self.changeKey(state)
-        let first = sessions.isEmpty && !state.sessions.isEmpty
-        sessions = state.sessions
+        let first = allSessions.isEmpty && !state.sessions.isEmpty
+        allSessions = state.sessions
+        Closing.seen(allSessions.map(\.id))
+        let shown = allSessions.filter { !Closing.hides($0.id) }
+        sessions = shown
         restoring = state.restoring ?? false
         peers = state.peers ?? []
+        tidy = state.tidy ?? []
         joins = state.joins ?? []
+        confirms = (state.confirms ?? []).filter { $0.from == "api" }
+        LocalAuth.shared.onState(state.confirms ?? [])
+        LocalAuth.shared.checkKey(state.authKeyId)
+        if let rev = state.devicesRev, rev != devicesRev {
+            let first = devicesRev == nil
+            devicesRev = rev
+            if !first { onDevicesChanged.forEach { $0() } }
+        }
         routes = state.routes ?? routes
         if let f = state.defaultFolder { defaultFolder = f }
         if key != lastKey || first {
@@ -301,30 +293,40 @@ final class Backend {
 
     private func notify() { onChange.forEach { $0() } }
 
-    func session(_ id: String?) -> Session? { sessions.first { $0.id == id } }
+    func refilter() {
+        sessions = allSessions.filter { !Closing.hides($0.id) }
+        notify()
+    }
 
-    // MARK: HTTP
+    func session(_ id: String?) -> Session? { sessions.first { $0.id == id } }
 
     @discardableResult
     func post(_ action: String, _ body: [String: Any] = [:], done: (([String: Any]) -> Void)? = nil) -> Void {
         send(action, body, fail: nil, done: done)
     }
 
-    /// Like post, but the caller shows the error itself (a sheet, an alert) instead of a toast.
     func send(_ action: String, _ body: [String: Any] = [:], fail: ((String) -> Void)?, done: (([String: Any]) -> Void)?) {
         var req = URLRequest(url: base.appendingPathComponent("api/\(action)"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue("app", forHTTPHeaderField: "X-Thoth-Client")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         req.timeoutInterval = 120
         URLSession.shared.dataTask(with: req) { data, resp, _ in
-            let json = (data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+            let raw = data ?? Data()
+            let json = (try? JSONSerialization.jsonObject(with: raw) as? [String: Any]) ?? [:]
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
+                if code == 202, let p = Self.pending(raw) {
+                    LocalAuth.shared.confirm(p, done: { done?($0) }, fail: { message in
+                        if let fail { fail(message) } else { Toast.error(message) }
+                    })
+                    return
+                }
                 if code != 200 {
                     let message = json["error"] as? String ?? (code == 0 ? "The panel server does not answer" : "Request failed")
-                    if let fail { fail(message) } else { Toast.show(message) }
+                    if let fail { fail(message) } else { Toast.error(message) }
                     return
                 }
                 done?(json)
@@ -332,14 +334,20 @@ final class Backend {
         }.resume()
     }
 
-    func get<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type, done: @escaping (T?) -> Void) {
+    private static func pending(_ data: Data) -> PendingConfirm? {
+        struct Reply: Decodable { let pending: PendingConfirm }
+        return (try? JSONDecoder().decode(Reply.self, from: data))?.pending
+    }
+
+    func get<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type, timeout: TimeInterval? = nil, done: @escaping (T?) -> Void) {
         var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty {
             comps.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
-            // URLComponents leaves "+" as is; the server (URLSearchParams) reads it as a space ("C++ notes.pdf")
             comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
-        URLSession.shared.dataTask(with: comps.url!) { data, _, _ in
+        var req = URLRequest(url: comps.url!)
+        if let timeout { req.timeoutInterval = timeout }
+        URLSession.shared.dataTask(with: req) { data, _, _ in
             let v = data.flatMap { try? JSONDecoder().decode(T.self, from: $0) }
             DispatchQueue.main.async { done(v) }
         }.resume()

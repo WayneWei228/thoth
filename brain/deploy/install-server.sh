@@ -1,12 +1,16 @@
 #!/bin/bash
+usage() {
+  cat <<'USAGE'
 # Self-host install of the Thoth brain on a fresh Ubuntu 24.04 server with a public IP
 # (guide: docs/self-host.md).
 #
 #   sudo bash brain/deploy/install-server.sh [--domain your.domain] [--email you@example.com]
-#                                            [--ip 203.0.113.7] [--staging]
+#                                            [--ip 203.0.113.7] [--staging] [--first-device-hash <sha256>]
 #
-# Run it from an unpacked bundle (the folder that holds brain/brain.py). Safe to run again:
-# data, the owner token and the settings are kept. `brain-server update <bundle>` runs it with --update.
+# Usually started by the one command Thoth's "Create cloud brain" shows (scripts/brain-web-install.sh
+# downloads the bundle and runs this with the same options). Or run it from an unpacked bundle (the
+# folder that holds brain/brain.py). Safe to run again:
+# data and the settings are kept. `brain-server update <bundle>` runs it with --update.
 #
 # What it sets up:
 #   - system user ccbrain; code in /opt/claude-brain (root-owned, read-only for the service);
@@ -16,8 +20,15 @@
 #     HTTP redirects to HTTPS; security headers; logs without Authorization headers or query strings
 #   - ufw: only 22, 80, 443 in (plus the SSH port if sshd listens elsewhere)
 #   - nightly backup of brain.db (sqlite backup API) to /var/lib/claude-brain/backups, keep 7
-#   - the `brain-server` command; the owner token /var/lib/claude-brain/owner-token (0600)
+#   - the `brain-server` command
+#   - --first-device-hash: the SHA-256 of the first-device code Thoth made and keeps (the code itself
+#     never reaches this server). Registered at the end: single use, 24 hours, only while the brain
+#     has no device; Thoth joins with the code as soon as the brain answers. Without it (or later):
+#     `brain-server first-device` prints a one-time link for the first computer.
 # It checks that SSH is key-only and prints the exact fix if not. It never changes sshd itself.
+set -euo pipefail
+USAGE
+}
 set -euo pipefail
 
 CODE=/opt/claude-brain
@@ -34,7 +45,7 @@ ok()   { printf '    ok    %s\n' "$*"; }
 warn() { printf '    WARN  %s\n' "$*"; }
 die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
-DOMAIN=""; EMAIL=""; IP=""; STAGING=0; UPDATE=0
+DOMAIN=""; EMAIL=""; IP=""; STAGING=0; UPDATE=0; FIRST_HASH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain)  DOMAIN=${2:-}; shift 2 ;;
@@ -42,7 +53,9 @@ while [ $# -gt 0 ]; do
     --ip)      IP=${2:-}; shift 2 ;;
     --staging) STAGING=1; shift ;;
     --update)  UPDATE=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    --first-device-hash) FIRST_HASH=${2:-}; shift 2
+      [[ $FIRST_HASH =~ ^[0-9a-f]{64}$ ]] || die "--first-device-hash must be a SHA-256 (64 lower-case hex characters). Copy the whole command from Thoth again." ;;
+    -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
 done
@@ -52,9 +65,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SRC=$(cd "$HERE/../.." && pwd)
 [ -f "$SRC/brain/brain.py" ] || die "brain/brain.py not found next to this script ($SRC). Run it from an unpacked bundle."
 
-# ---------------------------------------------------------------- settings --
 if [ -f "$CONF" ]; then
-  # earlier settings win unless given again on the command line
   # shellcheck disable=SC1090
   OLD_DOMAIN=$(. "$CONF"; echo "${DOMAIN:-}"); OLD_EMAIL=$(. "$CONF"; echo "${EMAIL:-}")
   OLD_IP=$(. "$CONF"; echo "${IP:-}"); OLD_STAGING=$(. "$CONF"; echo "${STAGING:-0}")
@@ -100,7 +111,6 @@ done
 holder=$(ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -o 'users:(("[^"]*",pid=[0-9]*' | head -1 || true)
 if [ -n "$holder" ] && ! systemctl is-active -q claude-brain 2>/dev/null; then die "port $PORT is used by another program ($holder). Stop it first."; fi
 
-# ---------------------------------------------------------------- packages --
 say "Installing packages (python3, ufw, Caddy from its official repository)"
 installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"; }
 need=()
@@ -127,14 +137,12 @@ if ! installed caddy; then
 fi
 ok "$(caddy version | cut -d' ' -f1 | sed 's/^/Caddy /')"
 
-# ---------------------------------------------------------- user and data --
 say "Creating the service user and folders"
 if ! id "$SVC_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin --user-group "$SVC_USER"
 fi
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 0700 "$DATA" "$DATA/backups"
 install -d -o root -g root -m 0755 "$CONF_DIR"
-# the server keeps no sessions of its own: devices push to it (no "local" device named after the server)
 if [ ! -e "$DATA/devices.json" ]; then
   echo '[]' > "$DATA/devices.json"; chown "$SVC_USER:$SVC_USER" "$DATA/devices.json"; chmod 0600 "$DATA/devices.json"
 fi
@@ -149,18 +157,11 @@ STAGING=$STAGING
 EOF
 chmod 0644 "$CONF"
 
-# ------------------------------------------------------------------- code --
 say "Installing the brain code to $CODE"
 rm -rf "$CODE.new"
 install -d -m 0755 "$CODE.new"
 cp -R "$SRC/brain" "$CODE.new/brain"
 rm -rf "$CODE.new/brain/tests"
-# public files for the join command (no secrets in them): served by Caddy at fixed paths
-install -d -m 0755 "$CODE.new/public" "$CODE.new/public/device"
-for pair in device/join.sh:join.sh device/join.ps1:join.ps1 brain/collector.py:device/collector.py device/device_agent.py:device/device_agent.py; do
-  from=${pair%%:*}; to=${pair#*:}
-  if [ -f "$SRC/$from" ]; then cp "$SRC/$from" "$CODE.new/public/$to"; else warn "$from is not in the bundle; https://<host>/$to will be missing"; fi
-done
 find "$CODE.new" -name __pycache__ -prune -exec rm -rf {} +
 ver="$(date -u +%Y-%m-%dT%H:%M:%SZ) brain.py sha256 $(sha256sum "$CODE.new/brain/brain.py" | cut -c1-12)"
 echo "$ver" > "$CODE.new/VERSION"
@@ -174,26 +175,8 @@ for root, _, files in os.walk(sys.argv[1]):
             ast.parse(open(p, encoding="utf-8").read(), p)
 EOF
 
-# owner token: brain.py owner-token creates it (32 random bytes, base64url, 0600) and keeps an existing one;
-# the installer's own generator (same format) is the fallback for code without that command
-if [ ! -s "$DATA/owner-token" ]; then
-  if runuser -u "$SVC_USER" -- env CC_BRAIN_DIR="$DATA" HOME="$DATA" PYTHONDONTWRITEBYTECODE=1 \
-       python3 -I "$CODE.new/brain/brain.py" owner-token >/dev/null 2>&1 && [ -s "$DATA/owner-token" ]; then
-    ok "new owner token in $DATA/owner-token (brain.py owner-token)"
-  else
-    ( umask 077; python3 -c 'import secrets;print(secrets.token_urlsafe(32))' > "$DATA/owner-token.tmp" )
-    chown "$SVC_USER:$SVC_USER" "$DATA/owner-token.tmp"; chmod 0600 "$DATA/owner-token.tmp"
-    mv "$DATA/owner-token.tmp" "$DATA/owner-token"
-    ok "new owner token in $DATA/owner-token"
-  fi
-else
-  chown "$SVC_USER:$SVC_USER" "$DATA/owner-token"; chmod 0600 "$DATA/owner-token"
-  ok "owner token kept"
-fi
-
 install -m 0755 "$SRC/brain/deploy/brain-server.sh" /usr/local/bin/brain-server
 
-# ---------------------------------------------------------------- systemd --
 HARDEN='NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -281,13 +264,21 @@ systemctl daemon-reload
 health() { curl -fsS -m 3 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; }
 wait_health() { for _ in $(seq 1 ${1:-30}); do health && return 0; sleep 1; done; return 1; }
 
-# back up before code changes (update), then swap the code in one step; roll back if it does not start
 if [ -f "$DATA/brain.db" ]; then
   systemctl start claude-brain-backup.service && ok "backup before the change: $(ls -1t "$DATA"/backups/brain-*.db 2>/dev/null | head -1)" \
     || warn "backup before the change failed (see: journalctl -u claude-brain-backup)"
 fi
 if [ -d "$CODE" ]; then rm -rf "$CODE.prev"; mv "$CODE" "$CODE.prev"; fi
 mv "$CODE.new" "$CODE"
+FD_STATE=""; FD_OUT=""
+if [ -n "$FIRST_HASH" ]; then
+  fderr=$(mktemp)
+  if FD_OUT=$(runuser -u "$SVC_USER" -- env CC_BRAIN_DIR="$DATA" HOME="$DATA" PYTHONDONTWRITEBYTECODE=1 \
+                python3 -I "$CODE/brain/brain.py" first-device-hash "$FIRST_HASH" 2>"$fderr"); then FD_STATE=ok
+  elif grep -q "already has a device" "$fderr"; then FD_STATE=has
+  else FD_STATE=fail; FD_OUT=$(grep -v '^$' "$fderr" | tail -1); fi
+  rm -f "$fderr"
+fi
 systemctl enable -q claude-brain.service claude-brain-backup.timer
 systemctl restart claude-brain.service
 systemctl start claude-brain-backup.timer
@@ -305,10 +296,8 @@ else
   die "the brain does not start (log above)."
 fi
 
-# ------------------------------------------------------------------ Caddy --
 say "Configuring Caddy (HTTPS for $HOST)"
 [ -f /etc/caddy/Caddyfile.orig ] || cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.orig 2>/dev/null || true
-# log filters: drop credentials from every request that Caddy logs (access log and error log)
 FILTER='request>headers>Authorization delete
 			request>headers>Cookie delete
 			request>headers>Proxy-Authorization delete
@@ -347,18 +336,7 @@ $HOST {
 		Cache-Control "no-store"
 		-Server
 	}
-	# the join command's files: public, read-only, exactly these four paths
-	@public path /join.sh /join.ps1 /device/collector.py /device/device_agent.py
-	handle @public {
-		root * $CODE/public
-		header Content-Type "text/plain; charset=utf-8"
-		file_server
-	}
-	# the Thoth relay's route, when the relay's installer wrote it (a glob: no file, no route)
 	import /etc/caddy/thoth-relay*.caddy
-	handle /device/* {
-		respond 404
-	}
 	handle {
 		reverse_proxy 127.0.0.1:$PORT {
 			header_down -Server
@@ -378,16 +356,12 @@ $HOST {
 	}
 }
 
-# the sites of other Thoth services on this server (the relay's installer writes one for a public
-# relay; a glob: no file, no site)
 import /etc/caddy/thoth-site-*.caddy
 EOF
 } > /etc/caddy/Caddyfile.new
 install -d -o caddy -g caddy -m 0750 /var/log/caddy
-chown -R caddy:caddy /var/log/caddy   # also repairs a log file an earlier root run created
+chown -R caddy:caddy /var/log/caddy
 chmod 0644 /etc/caddy/Caddyfile.new
-# validate as the caddy user: validation opens the log files, and as root it would create them
-# owned by root, so the real Caddy (user caddy) could not write them and the reload fails
 cvalidate() { runuser -u caddy -- env HOME=/var/lib/caddy caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile; }
 cvalidate >/dev/null 2>&1 || { cvalidate 2>&1 | tail -5; die "the Caddy configuration is not valid (bug in the installer)."; }
 mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
@@ -396,7 +370,6 @@ if systemctl is-active -q caddy; then act=reload; else act=restart; fi
 systemctl "$act" caddy 2>/dev/null || { journalctl -u caddy -n 5 --no-pager -o cat | cut -c1-300 | sed 's/^/      /'; die "Caddy did not $act (log above)."; }
 ok "Caddy proxies https://$HOST to 127.0.0.1:$PORT"
 
-# -------------------------------------------------------------------- ufw --
 say "Firewall (ufw): only SSH, 80 and 443 in"
 SSH_PORTS=$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | sort -u)
 [ -n "$SSH_PORTS" ] || SSH_PORTS=22
@@ -409,11 +382,9 @@ extra=$(ufw status | awk 'NR>4 && $0!="" {print $1}' | grep -vxE "($(echo $SSH_P
 if [ -n "$extra" ]; then warn "ufw has other rules that open more ports: $(echo $extra). Remove each with: sudo ufw delete allow <rule>"
 else ok "ufw allows only $(echo $SSH_PORTS | tr ' ' ',')/tcp, 80/tcp, 443/tcp"; fi
 
-# -------------------------------------------------------------------- SSH --
 say "SSH"
 brain-server check-ssh || true
 
-# ------------------------------------------------------------ certificate --
 say "Getting the HTTPS certificate (Let's Encrypt)"
 got=1
 for _ in $(seq 1 60); do
@@ -434,8 +405,25 @@ echo " The Thoth brain is running."
 echo "   Address:  https://$HOST"
 echo "   Health:   https://$HOST/api/health"
 echo "=================================================================="
-brain-server connect-link
+if [ -n "$FIRST_HASH" ]; then
+  case "$FD_STATE" in
+    ok)  echo; echo "$FD_OUT" | sed 's/^/ /' ;;
+    has) echo " The brain already has computers: add another one from Thoth on any of them." ;;
+    *)   warn "the first-device code was not registered: $FD_OUT"
+         warn "make a one-time link instead with: sudo brain-server first-device" ;;
+  esac
+elif [ "$UPDATE" != 1 ]; then
+  if runuser -u "$SVC_USER" -- python3 -I -c 'import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+sys.exit(0 if db.execute("SELECT 1 FROM cloud_devices WHERE status=? LIMIT 1", ("approved",)).fetchone() else 1)' \
+       "$DATA/brain.db" 2>/dev/null; then
+    echo " The brain already has computers: add another one from Thoth on any of them."
+  else
+    echo " A new brain: Thoth's Setup > Create cloud brain shows the command with your first-device code."
+    echo " Or, while the brain has no computer, make a one-time link here with: sudo brain-server first-device"
+  fi
+fi
 echo
-echo " Commands:  brain-server status | logs | backup | update <bundle> | connect-link | uninstall"
+echo " Commands:  brain-server status | logs | backup | update <bundle> | first-device | recovery-key | uninstall"
 [ "$UPDATE" = 1 ] && echo " Update done: $ver"
 exit 0

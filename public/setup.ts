@@ -1,9 +1,6 @@
-// The setup page (setup.html): five steps (devices, connect, brain, keep it on, move sessions in),
-// then the manage view. Talks to /api/setup* (server.ts, lib/setup.ts).
-
 import { presence, presenceText } from './device_status.js';
+import { confirmedFetch, waitText } from './local_auth.js';
 
-// ---------- the answers of /api/setup* ----------
 interface Commands {
   posix: string;
   windows: string;
@@ -45,9 +42,9 @@ interface CloudDevice {
   sessions: number;
   lastSeen?: number;
   error?: string;
-  /** brain heartbeat: true/false, null = no heartbeat data (an old agent) */
   online?: boolean | null;
   lastHeartbeat?: number;
+  digits?: string;
 }
 interface Push {
   ok: boolean;
@@ -64,17 +61,31 @@ interface Cloud {
   ignored?: CloudDevice[];
   commands: Commands;
   self?: { error?: string; push?: Push | null; pushing?: boolean };
+  recovery?: 'show' | 'ssh' | 'set' | 'none' | 'unknown';
+  recoveryCommand?: string;
+  recoveryId?: string;
+}
+interface CreateView {
+  state: 'none' | 'waiting' | 'joined' | 'refused';
+  host?: string;
+  command?: string;
+  error?: string;
+  note?: string;
 }
 interface Setup {
+  left?: { hub: string; at: number; why: 'left' | 'removed' };
   done: boolean;
   step: number;
   devices: Device[];
   brain?: string | null;
   cloud?: Cloud | null;
+  asking?: { hub: string; device: string; digits: string } | null;
   checks: Check[];
   keepOn: { ack: boolean; check: Check };
   local: string;
   migrated?: boolean;
+  create?: CreateView;
+  confirmBlock?: string;
 }
 interface Code {
   device: string;
@@ -137,7 +148,6 @@ interface Hub {
   sub: string;
 }
 
-/** An error of the server with an optional problem to show in the fix pop-up. */
 class ApiError extends Error {
   problem: Problem | undefined;
   constructor(message: string, problem: Problem | undefined) {
@@ -148,16 +158,13 @@ class ApiError extends Error {
 const errMsg = (x: unknown): string => (x instanceof Error ? x.message : String(x));
 
 const NAMES = ['Your devices', 'Connect them', 'Your brain', 'Keep it on', 'Move sessions in'];
-const CLOUD = ':cloud'; // S.brain for a cloud brain (lib/setup.ts)
-// windows-wsl: Linux inside WSL on a Windows PC (lib/wsl_host.ts; same label as lib/join_requests.ts)
+const CLOUD = ':cloud';
 const OS: Record<string, string> = {
   macos: 'macOS',
   linux: 'Linux',
   windows: 'Windows',
   'windows-wsl': 'Windows (WSL)',
 };
-/** The systems a person can choose in step 1 (lib/setup.ts OSES). windows-wsl is only a label: a
- * WSL computer reports it itself (heartbeat, join request). */
 const OS_CHOICES = ['macos', 'linux', 'windows'];
 const SLEEP_ADVICE: Record<string, string> = {
   macos:
@@ -168,18 +175,17 @@ const SLEEP_ADVICE: Record<string, string> = {
   'windows-wsl':
     'On the Windows PC: Settings, System, Power. Set "When plugged in, put my device to sleep after" to Never.',
 };
-let state: Setup | null = null; // GET /api/setup
-let O: Outside | null = null; // GET /api/setupOutside (step 5)
-let welcome = false; // show the welcome screen before step 1
+let state: Setup | null = null;
+let O: Outside | null = null;
+let welcome = false;
 let ADDING = false,
-  CHANGING = false; // manage view (after setup): add form, brain chooser open
-let PICK: string | null = null; // step 3 / manage: the brain choice on screen ('cloud' or a device name)
+  CHANGING = false;
+let PICK: string | null = null;
 let CODE: Code | null = null,
-  CODE_ERR = ''; // cloud: the last pre-approved code
+  CODE_ERR = '';
 const PAIRS: Record<string, Pair | undefined> = {},
   PAIR_ERR: Record<string, string | undefined> = {},
   MOVE: Record<string, Move | undefined> = {};
-/** The setup state; the page draws only after the first answer. */
 function S(): Setup {
   if (!state) throw new Error('the setup state is not loaded');
   return state;
@@ -221,13 +227,10 @@ const store = {
   set(k: string, v: string): void {
     try {
       localStorage.setItem(k, v);
-    } catch {
-      /* private mode */
-    }
+    } catch {}
   },
 };
 
-/* ---------- icons ---------- */
 const I = {
   check:
     '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -243,7 +246,6 @@ const I = {
   dotBad:
     '<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true" style="color:var(--red);flex:none"><circle cx="9" cy="9" r="7" fill="currentColor" opacity=".16"/><path d="M9 5v5M9 12.6v.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
 };
-// device glyphs in a 24x24 box
 const GLYPH: Record<string, string> = {
   macos: '<rect x="4" y="5" width="16" height="11" rx="1.6"/><path d="M2 19h20"/>',
   windows: '<rect x="3" y="4" width="18" height="12" rx="1.6"/><path d="M9 20h6M12 16v4"/>',
@@ -256,23 +258,50 @@ const svgGlyph = (kind: string, size: number): string =>
   `<svg width="${n(size)}" height="${n(size)}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${GLYPH[kind] ?? GLYPH['linux'] ?? ''}</svg>`;
 const glyph = (kind: string): string => svgGlyph(kind, 22);
 
-/* ---------- helpers ---------- */
+function waitNote(on: boolean, prompt?: string): void {
+  let el = document.querySelector<HTMLElement>('#confirmwait');
+  if (!on) {
+    el?.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'confirmwait';
+    el.setAttribute('role', 'status');
+    el.className = 'confirmwait';
+    document.body.append(el);
+  }
+  el.textContent = waitText(prompt);
+}
+function blockGuarded(): void {
+  const why = S().confirmBlock ?? '';
+  if (!why) return;
+  for (const b of document.querySelectorAll<HTMLButtonElement>('[data-decide="approve"], #codego, .pair')) {
+    b.disabled = true;
+    b.title = why;
+  }
+}
 async function api<T = Setup>(path: string, body?: Record<string, unknown>): Promise<T> {
-  let r: Response;
+  let r: { status: number; json: unknown };
   try {
-    r = await fetch(
+    r = await confirmedFetch(
       path,
       body === undefined
         ? { cache: 'no-store' }
         : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+      (p) => {
+        waitNote(true, p.prompt);
+      },
     );
   } catch {
     throw new Error(
       'The panel server on this computer did not answer. Check that it is still running (thoth web), then try again.',
     );
+  } finally {
+    waitNote(false);
   }
-  const j = (await r.json().catch(() => ({}))) as { error?: string; problem?: Problem };
-  if (!r.ok) throw new ApiError(j.error ?? `The server refused the request (${n(r.status)}).`, j.problem);
+  const j = (r.json ?? {}) as { error?: string; problem?: Problem };
+  if (r.status !== 200) throw new ApiError(j.error ?? `The server refused the request (${n(r.status)}).`, j.problem);
   return j as T;
 }
 async function copy(text: string, btn: HTMLElement | null): Promise<void> {
@@ -319,7 +348,6 @@ function errBox(msg: string, title = 'That did not work'): string {
   return `<div class="note bad" role="alert">${I.bad}<div><p class="t">${esc(title)}</p><p>${esc(msg)}</p>
     <div class="acts"><button class="linkbtn" data-diag>Copy diagnostics</button><span class="small muted">Paste them when you ask for help.</span></div></div></div>`;
 }
-// a fix from lib/setup.ts is prose, a command, or "prose: command   (note)"; show commands as copyable blocks
 const CMD = /^(?:brew|sudo|curl|python3|thoth|npm|node|scripts\/|winget)\b/;
 function fixBlock(fix: string | undefined): string {
   let text = (fix ?? '').trim(),
@@ -345,7 +373,6 @@ function fixBlock(fix: string | undefined): string {
 const cmdBlock = (cmd: string): string =>
   `<div class="cmd"><span>${esc(cmd)}</span><button class="btn small" data-copy="${esc(cmd)}">Copy</button></div>`;
 
-/* ---------- device map: the hub (brain or this computer) and the others below it ---------- */
 function deviceMap(hub: Hub, around: MapNode[]): string {
   const W = 440,
     cx = W / 2,
@@ -380,7 +407,6 @@ function deviceMap(hub: Hub, around: MapNode[]): string {
     <text class="msub" x="${n(cx + 42)}" y="${n(cy + 14)}" style="text-anchor:start">${esc(hub.sub)}</text>${nodes}</svg>`;
 }
 
-/* ---------- rail ---------- */
 function stepSub(k: number): string {
   const s = S();
   if (k === 1) return plural(s.devices.length, 'computer');
@@ -431,7 +457,6 @@ function renderRail(): void {
   $('mprog').hidden = !prog;
   renderChecks();
 }
-// ---- guided fixes: buttons that open System Settings / a password prompt / Terminal (lib/setup_fix.ts)
 function fixActions(c: Check | undefined): string {
   const first = c?.actions?.[0];
   if (!c || c.ok || !first) return '';
@@ -464,7 +489,6 @@ function openFix(id: string): void {
     'Let your other computers reach this one',
   );
   $('fixcause').textContent = (c.cause ?? '') || (c.detail ?? '');
-  // one button does it; the manual way stays folded away (user: nobody can find one entry in a long list)
   $('fixbtns').innerHTML =
     `<button class="btn primary" data-fix="${esc(main.id)}">${esc(main.label)}</button>` +
     (has(main.note) ? `<span class="note2">${esc(main.note)}</span>` : '');
@@ -472,7 +496,6 @@ function openFix(id: string): void {
   $('fixbtns2').innerHTML = rest
     .map((a) => `<button class="btn small" data-fix="${esc(a.id)}">${esc(a.label)}</button>`)
     .join('');
-  // a macOS permission (lib/permissions.ts): the steps ARE the guide, so they stay open
   $details('fixmanual').open = c.perm === true;
   $('fixsum').textContent = c.perm === true ? 'Steps' : "I'd rather do it myself in System Settings";
   $('fixclose').textContent = 'Later';
@@ -483,17 +506,14 @@ function openFix(id: string): void {
   clearInterval(FIX.timer);
   FIX.timer = setInterval(() => {
     void (async () => {
-      // the user is fixing it right now: check every 2 s
       try {
         const s = await api('/api/setup');
         S().checks = s.checks;
         S().keepOn = s.keepOn;
-        // a permission counts as done only when the state says granted (a failed read hides the row)
         const done = c.perm === true ? S().checks.some((x) => x.id === FIX.open && x.ok) : !findCheck(FIX.open);
         if (done) {
           $('fixstatus').textContent = c.perm === true ? `${c.title}: granted. Thank you.` : 'Fixed. Thank you.';
           $('fixstatus').className = 'fixstatus ok';
-          // like agent-desktop's guide: go on to the next missing permission by itself
           const next = c.perm === true ? allFixable().find((x) => x.perm === true) : undefined;
           clearInterval(FIX.timer);
           setTimeout(() => {
@@ -507,9 +527,7 @@ function openFix(id: string): void {
             }
           }, 1500);
         }
-      } catch {
-        /* keep */
-      }
+      } catch {}
     })();
   }, 2000);
 }
@@ -520,11 +538,8 @@ function closeFix(): void {
   if ($dialog('fixbox').open) $dialog('fixbox').close();
 }
 function autoFix(): void {
-  // pop up once per problem; "Later" keeps it closed until the page is reloaded
   if (FIX.open !== null || $dialog('copybox').open) return;
-  // the firewall matters only when other computers connect to this one (not for a cloud brain)
   const cloudScreen = !S().done && S().step === 3 && brainPick() === 'cloud';
-  // permissions are optional and open only on a click (no window pops up on its own about the screen)
   const c = allFixable().find(
     (x) => !FIX.dismissed.has(x.id ?? '') && x.perm !== true && !(cloudScreen && x.id === 'firewall'),
   );
@@ -551,7 +566,7 @@ function checkDot(c: Check): string {
 }
 function renderChecks(): void {
   const s = S();
-  const bad = s.checks.filter((c) => !c.ok && c.optional !== true); // an optional tool (Codex) is never a problem
+  const bad = s.checks.filter((c) => !c.ok && c.optional !== true);
   const sum =
     bad.length > 0
       ? `${I.dotBad}<span><b>${plural(bad.length, 'problem')}</b> on ${esc(s.local)}</span>`
@@ -569,7 +584,6 @@ function renderChecks(): void {
     <div class="foot"><button class="linkbtn" data-diag>Copy diagnostics</button><span>Checked again every 10 seconds</span></div>`;
 }
 
-/* ---------- screens ---------- */
 function screenWelcome(): string {
   const me = thisComputer();
   return `<div class="welcome">
@@ -653,7 +667,6 @@ function screen3(): string {
       <div class="err" id="err"></div>
       <div class="nav"><button class="btn ghost" id="back">Back</button><div class="right">${next}</div></div>`;
 }
-// step 2 with a cloud brain: computers ask to join it; the owner decides here
 function screenCloud2(): string {
   const approved = S().cloud?.approved ?? [];
   return `<p class="kicker stepk">Step 2 of 5</p>
@@ -661,6 +674,7 @@ function screenCloud2(): string {
       <p class="lead">Run one command on each computer. It asks to join, and you choose Approve here. Approved computers send their sessions every 5 minutes. This page updates by itself.</p>
       ${cloudMap()}
       ${selfNote()}
+      ${recoveryHtml()}
       ${cloudDevicesHtml()}
       <div class="err" id="err"></div>
       <div class="nav"><button class="btn ghost" id="back">Back</button><div class="right">
@@ -702,7 +716,6 @@ const sends = (count: number): string =>
   count
     ? `${plural(count, 'other computer')} ${count === 1 ? 'sends its' : 'send their'} sessions to it.`
     : 'No other computer is connected yet.';
-// after setup (the Mac app's "Set Up Devices…" opens this page at any time): manage devices and the brain
 function screenDone(): string {
   if (isCloud()) return screenDoneCloud();
   const s = S(),
@@ -759,6 +772,7 @@ function screenDoneCloud(): string {
       <p class="lead">Your brain is in the cloud at <b>${esc(c?.host)}</b>. ${sends(count)} Add a computer, or change the brain, at any time.</p>
       ${cloudMap()}
       ${selfNote()}
+      ${recoveryHtml()}
       ${cloudDevicesHtml()}
       <div class="err" id="err"></div>
       <h3>The brain</h3>
@@ -778,7 +792,6 @@ const STEP_SCREEN: Record<number, (() => string) | undefined> = {
   5: screen5,
 };
 
-/* ---------- the brain: cloud or a computer (step 3 and the manage view) ---------- */
 function brainPick(): string {
   const s = S();
   if (PICK !== null && (PICK === 'cloud' || s.devices.some((d) => d.name === PICK))) return PICK;
@@ -793,13 +806,105 @@ function cloudMap(): string {
   ];
   return deviceMap(cloudHub(), nodes.slice(0, 6));
 }
+function askingNote(): string {
+  const a = S().asking;
+  if (!a) return '';
+  const digits = /^\d{3} \d{3}$/.test(a.digits)
+    ? `<div class="digits" data-testid="asking.digits">${a.digits}</div><p>Approve it on one of your other computers only if it shows the same digits.</p>`
+    : '<p>Approve it on one of your other computers.</p>';
+  let host = a.hub;
+  try {
+    host = new URL(a.hub).host;
+  } catch {}
+  return `<div class="note asking-self" style="margin-bottom:12px">${I.warn}<div><p class="t">This computer asked ${esc(host)} to let ${esc(a.device)} join</p>${digits}</div></div>`;
+}
+const linkBox = (): string => {
+  const left = S().left;
+  if (left)
+    return `<div class="linkbox"><label for="link">Join ${esc(left.hub)} again</label>
+      <div class="row"><input type="text" id="link" placeholder="ABCD-EFGH-JK" autocomplete="off" spellcheck="false" aria-describedby="linkhelp"><button class="btn primary" id="connect">Join</button></div>
+      <p class="small muted" id="linkhelp" style="margin:8px 0 0">On one of your other computers choose Add Computer in All Devices, then paste its code or the whole command here. It works once, for 15 minutes.</p></div>`;
+  return `<div class="linkbox"><label for="link">Paste the first-device link from your server</label>
+      <div class="row"><input type="text" id="link" placeholder="ccbrain://…/#code=…" autocomplete="off" spellcheck="false" aria-describedby="linkhelp"><button class="btn primary" id="connect">Connect</button></div>
+      <p class="small muted" id="linkhelp" style="margin:8px 0 0">On the server run  sudo brain-server first-device  and copy the link it prints. It works once, for 15 minutes, and only for the first computer. More computers join from this one.</p></div>`;
+};
+function createBox(): string {
+  const c = S().create;
+  if (c && (c.state === 'waiting' || c.state === 'refused')) {
+    const status =
+      c.state === 'refused'
+        ? `<div class="note warn" role="alert">${I.warn}<div><p class="t">The brain did not accept this computer</p><p>${esc(c.error)}</p></div></div>`
+        : `<p class="small" id="createstatus" role="status"><span class="spin"></span>Waiting for the server at <b>${esc(c.host)}</b>. This computer joins by itself as soon as the brain answers.${c.note === undefined ? '' : ` ${esc(c.note)}`}</p>`;
+    return `<div class="linkbox" id="createbox"><p class="t" style="margin:0 0 6px">Paste this on your server (Ubuntu 24.04) over SSH:</p>
+      ${cmdBlock(c.command ?? '')}
+      <p class="small muted" style="margin:8px 0">It installs the brain with HTTPS. It holds only a fingerprint of this computer's one-time code, so nobody can join with it. The code works once, for 24 hours after the install, and only for the first computer.</p>
+      ${status}
+      <div class="row" style="gap:8px;margin-top:8px"><button class="btn small" id="createcheck">Check now</button><button class="btn small ghost" id="createcancel">Start over</button></div></div>`;
+  }
+  return `<div class="linkbox"><label for="brainaddr">Your server's public IP address or domain</label>
+      <div class="row"><input type="text" id="brainaddr" placeholder="203.0.113.7 or brain.example.com" autocomplete="off" spellcheck="false" aria-describedby="addrhelp"><button class="btn primary" id="createbrain">Create cloud brain</button></div>
+      <p class="small muted" id="addrhelp" style="margin:8px 0 0">A fresh Ubuntu 24.04 server with ports 22, 80 and 443 open. Thoth shows one command to paste on it; this computer then joins by itself.</p>
+      <details style="margin-top:10px"><summary class="small">The brain is already installed? Paste a first-device link</summary>${linkBox()}</details></div>`;
+}
+let RKEY: { key: string; id: string } | null = null;
+function recoveryHtml(): string {
+  const c = S().cloud;
+  const r = c?.recovery;
+  if (r !== 'show' && r !== 'ssh') RKEY = null;
+  if (r === 'show' || r === 'ssh') {
+    const want = c?.recoveryId ?? '';
+    if (RKEY?.id !== want) {
+      RKEY = null;
+      void api<{ key: string; id: string }>('/api/setupRecoveryKey', {})
+        .then((k) => {
+          if (k.key !== '' && k.id === (S().cloud?.recoveryId ?? '')) {
+            RKEY = k;
+            render();
+          }
+        })
+        .catch(() => undefined);
+    }
+    const ssh =
+      r === 'ssh'
+        ? `<p>Only the brain's first computer saves the key from Thoth, in the hour after it joined. Run this on the server over SSH (it holds only the key's fingerprint), then choose I ran it:</p>
+      ${cmdBlock(S().cloud?.recoveryCommand ?? '')}`
+        : '';
+    return `<div class="note warn" id="recoverybox">${I.warn}<div class="grow"><p class="t">Save your recovery key</p>
+      <p>If every computer of yours is lost, it lets a new computer join your brain. Write it down or put it in your password manager, not on this computer. It is shown only until you save it.</p>
+      <div class="cmd"><span id="rkey">${esc(RKEY?.key ?? '…')}</span><button class="btn small" id="rkeycopy">Copy</button></div>
+      ${ssh}
+      <div class="acts"><button class="btn small primary" id="rkeysaved">${r === 'ssh' ? 'I ran it' : 'I saved it'}</button></div></div></div>`;
+  }
+  if (r === 'none')
+    return `<div class="note" id="recoverybox">${I.warn}<div class="grow"><p class="t">Your brain has no recovery key</p>
+      <p>If every computer of yours is lost, a recovery key lets a new computer join; every other computer is then disconnected, so keep it offline. It is made on this computer; the brain keeps only a fingerprint.</p>
+      <div class="acts"><button class="btn small" id="rkeymake">Make a recovery key</button></div></div></div>`;
+  return '';
+}
+function wireRecovery(): void {
+  click(maybe('rkeycopy'), () => copy(RKEY?.key ?? '', maybe('rkeycopy')));
+  const saved = maybe('rkeysaved');
+  click(saved, () =>
+    act(async () => {
+      try {
+        return await api('/api/setupRecoverySaved', {});
+      } catch (error) {
+        state = await api('/api/setup').catch(() => state);
+        render();
+        throw error;
+      }
+    }, saved),
+  );
+  const make = maybe('rkeymake');
+  click(make, () => act(() => api('/api/setupRecoveryMake', {}), make));
+}
 function brainChooser(pick: string, manage: boolean): string {
-  const linkbox = `<div class="linkbox"><label for="link">Paste the connect link from your server</label>
-      <div class="row"><input type="text" id="link" placeholder="ccbrain://…/#…" autocomplete="off" spellcheck="false" aria-describedby="linkhelp"><button class="btn primary" id="connect">Connect</button></div>
-      <p class="small muted" id="linkhelp" style="margin:8px 0 0">The install on your server printed it. It starts with ccbrain://. Keep it private: it is the key to your brain.</p></div>`;
-  const connected = `<div class="note ok">${I.ok}<div><p class="t">Connected to your cloud brain</p><p>${esc(S().cloud?.host)}. <button class="linkbtn" id="relinkbtn">Use another link</button></p></div></div>`;
+  const connected = `<div class="note ok">${I.ok}<div><p class="t">Connected to your cloud brain</p><p>${esc(S().cloud?.host)}. <button class="linkbtn" id="relinkbtn">Use another link</button></p></div></div>${recoveryHtml()}`;
   let box = '';
-  if (pick === 'cloud') box = isCloud() && !manage && !PICK_RELINK ? connected : linkbox;
+  if (pick === 'cloud') {
+    if (!isCloud()) box = createBox();
+    else box = !manage && !PICK_RELINK ? connected : linkBox();
+  }
   const opts = S()
     .devices.map((d) => {
       const ok = d.self === true || d.connected === true;
@@ -817,7 +922,6 @@ function brainChooser(pick: string, manage: boolean): string {
     ${box}${opts}</div>`;
 }
 let PICK_RELINK = false;
-// manage view: change the brain (a cloud link, or a computer with the keep-on confirmation)
 function brainChange(): string {
   const pick = brainPick();
   const local = pick !== 'cloud';
@@ -847,12 +951,17 @@ function selfNote(): string {
   const failed = p ? !p.ok : false;
   return `<div class="note ${failed ? 'warn' : 'ok'}" style="margin-bottom:16px">${failed ? I.warn : I.ok}<div><p class="t">This computer (${esc(S().local)}) is connected to the cloud brain</p><p>${esc(line)}</p></div></div>`;
 }
+function digitsHtml(d: CloudDevice): string {
+  const g = d.digits ?? '';
+  return /^\d{6}$/.test(g)
+    ? `<div class="digits" data-testid="join.digits.${esc(d.name)}">${g.slice(0, 3)} ${g.slice(3)}</div><div class="dmeta">Approve only if this computer shows the same digits.</div>`
+    : '';
+}
 function askCard(d: CloudDevice, later: boolean): string {
   return `<div class="box asking"><div class="row"><div class="ico">${glyph(d.os)}</div>
-    <div class="grow"><div class="dname">${esc(d.name)} <b>wants to join</b></div><div class="dmeta">${esc(OS[d.os] ?? 'Unknown system')}${has(d.host) ? `, computer name ${esc(d.host)}` : ''}</div></div>
-    <div class="decide"><button class="btn small primary" data-decide="approve" data-id="${esc(d.id)}">Approve</button><button class="btn small" data-decide="ignore" data-id="${esc(d.id)}">Ignore</button>${later ? '' : `<button class="btn small ghost" data-decide="later" data-id="${esc(d.id)}">Later</button>`}</div></div></div>`;
+    <div class="grow"><div class="dname">${esc(d.name)} <b>wants to join</b></div><div class="dmeta">${esc(OS[d.os] ?? 'Unknown system')}${has(d.host) ? `, computer name ${esc(d.host)}` : ''}</div>${digitsHtml(d)}</div>
+    <div class="decide"><button class="btn small primary" data-decide="approve" data-id="${esc(d.id)}" data-digits="${esc(d.digits ?? '')}">Approve</button><button class="btn small" data-decide="ignore" data-id="${esc(d.id)}">Ignore</button>${later ? '' : `<button class="btn small ghost" data-decide="later" data-id="${esc(d.id)}">Later</button>`}</div></div></div>`;
 }
-// an approved cloud computer: online only by its heartbeat (this computer runs this page: online)
 const cloudOnline = (d: CloudDevice): boolean => d.self === true || presence(d) === 'online';
 function cloudStatus(d: CloudDevice): string {
   const t = d.self === true ? 'Online' : presenceText(d, ago);
@@ -898,7 +1007,7 @@ function cloudDevicesHtml(): string {
               d,
             ) => `<div class="box"><div class="row"><div class="ico ${cloudOnline(d) ? 'on' : ''}">${glyph(d.os)}</div>
       <div class="grow"><div class="dname">${esc(d.name)}</div><div class="dmeta">${esc((OS[d.os] ?? d.os) || 'Unknown system')}${d.self === true ? ', this computer' : ''}${cloudStatus(d)}</div></div>
-      <div class="dact"><span class="pill ${cloudOnline(d) ? 'ok' : ''}"><span class="d"></span>${plural(d.sessions, 'session')}</span>${d.self === true || d.joined !== true ? '' : `<button class="btn small ghost" data-decide="revoke" data-id="${esc(d.id)}" data-name="${esc(d.name)}">Disconnect</button>`}</div></div>
+      <div class="dact"><span class="pill ${cloudOnline(d) ? 'ok' : ''}"><span class="d"></span>${plural(d.sessions, 'session')}</span></div></div>
       ${has(d.error) ? `<p class="small" style="color:var(--red);margin:8px 0 0">${esc(d.error)}</p>` : ''}</div>`,
           )
           .join('')}</div>`
@@ -913,7 +1022,6 @@ function cloudDevicesHtml(): string {
       .join('')}</div></details>`;
   return h;
 }
-// a failed connect: the fix pop-up (one sentence, one button; what to check is folded away)
 function showProblem(p: Problem): void {
   clearInterval(FIX.timer);
   FIX.open = null;
@@ -937,8 +1045,10 @@ async function connectCloud(after: (() => void) | null): Promise<void> {
   if (!link) {
     input.focus();
     showProblem({
-      title: 'Paste the connect link first',
-      error: 'Copy the line that starts with ccbrain:// from your server, then paste it here.',
+      title: S().left ? 'Paste the code first' : 'Paste the first-device link first',
+      error: S().left
+        ? 'On one of your other computers choose Add Computer in All Devices, then paste its code here.'
+        : 'Copy the line that starts with ccbrain:// from your server, then paste it here.',
     });
     return;
   }
@@ -979,6 +1089,18 @@ function wireBrainChooser(manage: boolean): void {
       if (e.key === 'Enter') c.click();
     });
   }
+  const addr = maybe('brainaddr');
+  const create = maybe('createbrain');
+  if (addr instanceof HTMLInputElement && create) {
+    click(create, () => act(() => api('/api/setupCreateBrain', { address: addr.value }), create));
+    addr.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') create.click();
+    });
+  }
+  const check = maybe('createcheck');
+  click(check, () => act(() => api('/api/setupCreateBrainCheck', {}), check));
+  const cancel = maybe('createcancel');
+  click(cancel, () => act(() => api('/api/setupCreateBrainCancel', {}), cancel));
   const rl = maybe('relinkbtn');
   if (rl)
     rl.addEventListener('click', () => {
@@ -1041,7 +1163,7 @@ function devCard(d: Device): string {
   let pill: string, btn: string;
   if (d.connected === true) {
     pill = `<span class="pill ok"><span class="d"></span>Connected, ${plural(d.sessions ?? 0, 'session')}</span>`;
-    btn = `<button class="btn small ghost revoke" data-dev="${esc(d.name)}">Disconnect</button>`;
+    btn = '';
   } else if (live(d.pairing)) {
     pill = '<span class="pill wait"><span class="d"></span>Waiting for the computer</span>';
     btn = `<button class="btn small pair" data-dev="${esc(d.name)}">New code</button>`;
@@ -1149,7 +1271,6 @@ function outList(): string {
     <div class="list">${rows.map((r) => outRow(r)).join('')}</div>`;
 }
 
-/* ---------- actions ---------- */
 function showErr(msg: string): void {
   const e = maybe('err');
   if (e) {
@@ -1219,7 +1340,6 @@ function wire(): void {
       ),
     );
   } else if (step === 2) {
-    // a cloud brain is chosen and always on: from here straight to step 5
     click($('next'), () => act(() => api('/api/setupStep', { step: isCloud() ? 5 : 3 }), $('next')));
     wirePairing();
     wireCloudCode();
@@ -1273,13 +1393,6 @@ function wirePairing(): void {
         PAIR_ERR[dev] = errMsg(error);
       }
       render();
-    });
-  for (const b of document.querySelectorAll<HTMLButtonElement>('.revoke'))
-    click(b, () => {
-      const dev = b.dataset['dev'] ?? '';
-      if (confirm(`Disconnect ${dev}? It stops sending sessions until you connect it again.`))
-        return act(() => api('/api/setupRevoke', { device: dev }), b);
-      return undefined;
     });
 }
 function wireManage(): void {
@@ -1369,7 +1482,6 @@ function wireMoves(): void {
 async function loadOutside(): Promise<void> {
   try {
     const o = await api<Outside>('/api/setupOutside');
-    // a moved session is no longer "outside": keep showing it, marked as moved
     for (const [sid, m] of Object.entries(MOVE)) {
       if (m?.state !== 'done' || !O || o.outside.some((r) => r.sid === sid)) continue;
       const r = O.outside.find((x) => x.sid === sid);
@@ -1391,7 +1503,7 @@ function renderStep5(): void {
 function render(): void {
   renderRail();
   const s = S();
-  const bad = s.checks.filter((c) => !c.ok && c.optional !== true); // an optional tool (Codex) is never a problem
+  const bad = s.checks.filter((c) => !c.ok && c.optional !== true);
   const probs =
     bad.length > 0
       ? `<div class="note bad probs" role="alert">${I.bad}<div><p class="t">${esc(s.local)} has ${plural(bad.length, 'problem')}: ${bad.map((c) => esc(c.title)).join(', ')}</p>
@@ -1404,9 +1516,15 @@ function render(): void {
     if (!f) throw new Error(`no screen for step ${n(s.step)}`);
     screen = f;
   }
-  $('view').innerHTML = probs + screen();
+  const block =
+    s.done && (s.confirmBlock ?? '') !== ''
+      ? `<div class="note" role="note"><p>${esc(s.confirmBlock ?? '')}: Approve and codes are off on this computer.</p></div>`
+      : '';
+  $('view').innerHTML = probs + askingNote() + block + screen();
   if (s.done) wireManage();
   else wire();
+  wireRecovery();
+  blockGuarded();
   setTimeout(autoFix, 400);
 }
 
@@ -1446,12 +1564,10 @@ document.addEventListener('click', (e) => {
   const dc = t.closest<HTMLElement>('[data-decide]');
   if (dc) {
     const decision = dc.dataset['decide'];
-    if (
-      decision === 'revoke' &&
-      !confirm(`Disconnect ${dc.dataset['name'] ?? ''}? It can no longer send sessions to your cloud brain.`)
-    )
-      return;
-    void act(() => api('/api/setupCloudDevice', { id: dc.dataset['id'], decision }), dc);
+    void act(
+      () => api('/api/setupCloudDevice', { id: dc.dataset['id'], decision, digits: dc.dataset['digits'] ?? '' }),
+      dc,
+    );
     return;
   }
   const d = t.closest<HTMLElement>('[data-diag]');
@@ -1498,7 +1614,6 @@ void (async function load() {
   }
 })();
 
-// every 10 s: the checks (the user may be fixing something in a terminal)
 setInterval(() => {
   if (!state) return;
   api('/api/setup')
@@ -1507,18 +1622,15 @@ setInterval(() => {
       S().keepOn = s.keepOn;
       renderChecks();
     })
-    .catch(() => {
-      /* keep */
-    });
+    .catch(() => {});
 }, 10_000);
-// step 2: watch for devices to connect
 const cloudKey = (x: Setup): string => {
   const c = x.cloud;
   if (!c) return '';
   const lists = [c.pending, c.later, c.approved, c.ignored]
     .map((l) => (l ?? []).map((d) => `${d.id}:${n(d.sessions)}:${String(d.online)}`).join(','))
     .join('|');
-  return `${lists}${String(c.up)}:${JSON.stringify(c.self?.push ?? {})}:${String(c.self?.pushing)}`;
+  return `${lists}${String(c.up)}:${JSON.stringify(c.self?.push ?? {})}:${String(c.self?.pushing)}:${c.recovery ?? ''}:${c.recoveryId ?? ''}`;
 };
 const devicesKey = (x: Setup): string =>
   x.devices
@@ -1528,23 +1640,30 @@ setInterval(() => {
   if (!state || welcome || (!state.done && state.step !== 2) || ADDING || CHANGING) return;
   api('/api/setup')
     .then((s) => {
-      // do not redraw under the user's typing (pre-approved code name, connect link)
       if (document.activeElement?.matches('#view input[type=text]') === true) return;
       if (devicesKey(s) !== devicesKey(S())) {
         state = s;
         render();
       }
     })
-    .catch(() => {
-      /* keep */
-    });
+    .catch(() => {});
 }, 3000);
-// step 5: refresh the session lists
+const createKey = (x: Setup): string =>
+  `${x.create?.state ?? ''}:${x.create?.note ?? ''}:${x.create?.error ?? ''}:${String(x.brain)}:${x.cloud?.recovery ?? ''}`;
+setInterval(() => {
+  if (state?.create?.state !== 'waiting' || document.hidden) return;
+  api('/api/setupCreateBrainCheck', { auto: true })
+    .then((s) => {
+      if (createKey(s) === createKey(S())) return;
+      state = s;
+      render();
+    })
+    .catch(() => {});
+}, 4000);
 setInterval(() => {
   if (state && !state.done && !welcome && state.step === 5 && !Object.values(MOVE).some((m) => m?.state === 'moving'))
     void loadOutside();
 }, 6000);
-// join code countdown
 setInterval(() => {
   let expired = false;
   for (const el of document.querySelectorAll<HTMLElement>('[data-exp]')) {
@@ -1555,14 +1674,9 @@ setInterval(() => {
   if (expired) render();
 }, 1000);
 
-// ---- test only: the screenshot scripts close the fix pop-up and draw made-up
-// step-5 data. The names of a module are not globals, so this one object gives them exactly that.
 interface SetupTestHooks {
-  /** This computer's name (the setup state's `local`). */
   local: () => string;
-  /** Dismiss every fix pop-up of the page and close the open one. */
   dismissFixes: () => void;
-  /** Draw step 5 with these lists and move states instead of the server's. */
   showStep5: (outside: Outside, move: Record<string, Move>) => void;
 }
 declare global {

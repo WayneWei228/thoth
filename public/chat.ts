@@ -1,7 +1,3 @@
-// Chat view: renders a session's transcript like the Claude app does —
-// markdown, highlighted code with Copy, tables, KaTeX math, images, and
-// collapsed tool calls. Polls /api/chat; keeps the scroll at the bottom
-// unless the user scrolled up.
 import {
   DONE_SHOW_MS,
   MIN_ACTIVE_MS,
@@ -12,8 +8,20 @@ import {
   thoughtFor,
 } from './thinking.js';
 import { sentFileToast } from './helpers.js';
+import { pendingLive, pendingNote, queuedNote } from './pending.js';
+import { ChatStatus } from './chat_status.js';
+import type { PollResult } from './chat_status.js';
+import { joinPages, withEarlierPage } from './chat_pages.js';
+import { countLabel, findMatches, nextIndex } from './chat_find.js';
+import { preview } from './tool_output.js';
+import { toolName, toolStatus } from './tool_status.js';
+import { spokenWorking } from './working_text.js';
+import { focusBackTo, trapNext } from './modal_focus.js';
+import { stepGroups } from './step_groups.js';
+import type { Groups } from './step_groups.js';
+import { perfEvent, startPerf, timed, timedFetch } from './perf.js';
+import { limiter } from './limit.js';
 
-// ---------- the items of /api/chat (lib/chat.ts) ----------
 interface ImageRef {
   src?: string;
   path?: string;
@@ -34,10 +42,12 @@ interface ThinkingBlock {
 }
 interface ToolBlock {
   type: 'tool';
+  id?: string;
   name: string;
   summary: string;
   status: string;
   result?: string;
+  resultLines?: number;
   images?: ImageRef[];
   sent?: { caption?: string; images: { path: string }[]; files?: FileRef[] };
 }
@@ -49,6 +59,7 @@ interface UserItem {
   text: string;
   images?: ImageRef[];
   files?: FileRef[];
+  summary?: true;
 }
 interface AssistantItem {
   id: string;
@@ -63,12 +74,26 @@ interface Pending {
   at: number;
   text: string;
   phase?: string;
+  id?: string;
 }
 interface ChatAnswer {
   unchanged?: boolean;
   mtime: number;
   items?: Item[];
   pending?: Pending[];
+  queued?: Queued[];
+  more?: boolean;
+}
+interface Queued {
+  id: string;
+  text: string;
+  files: string[];
+  at: number;
+  typing: boolean;
+}
+interface EarlierAnswer {
+  items: Item[];
+  more: boolean;
 }
 interface StateAnswer {
   sessions?: { id: string; state: string; live?: string }[];
@@ -82,36 +107,59 @@ function byId(id: string): HTMLElement {
 
 const params = new URLSearchParams(location.search);
 const win = params.get('win') ?? '';
-// the app's Website look (Theme.swift, Thoth > Appearance): chat.css styles html.website
+startPerf('chat');
+let firstShown = false;
+let queuedKey = '';
 if (params.get('look') === 'website') document.documentElement.classList.add('website');
 const log = byId('log');
 const jump = byId('jump');
 const working = byId('working');
 const lightbox = byId('lightbox');
+const conn = byId('conn');
+const earlierBar = byId('earlier-bar');
+const earlierBtn = byId('earlier') as HTMLButtonElement;
+const status = new ChatStatus(win);
 
-// ---------- markdown ----------
 marked.use(markedKatex({ throwOnError: false, nonStandard: true }));
 marked.use({ gfm: true, breaks: false });
 
-// mermaid diagrams (```mermaid blocks), themed like the page
 const dark =
   !document.documentElement.classList.contains('website') && matchMedia('(prefers-color-scheme: dark)').matches;
-mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default' });
+let mermaidReady: Promise<typeof mermaid> | null = null;
+function loadMermaid(): Promise<typeof mermaid> {
+  mermaidReady ??= new Promise<typeof mermaid>((resolve, reject) => {
+    const t0 = performance.now();
+    const s = document.createElement('script');
+    s.src = '/vendor/mermaid.js';
+    s.addEventListener('load', () => {
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default' });
+      perfEvent({ kind: 'open', ms: performance.now() - t0, name: 'mermaid loaded' });
+      resolve(mermaid);
+    });
+    s.addEventListener('error', () => {
+      mermaidReady = null;
+      reject(new Error('mermaid did not load'));
+    });
+    document.head.append(s);
+  });
+  return mermaidReady;
+}
 let diagramSeq = 0;
 async function renderDiagram(holder: HTMLElement, source: string): Promise<void> {
   try {
-    const { svg } = await mermaid.render(`mmd-${String(++diagramSeq)}`, source);
+    const t0 = performance.now();
+    const m = await loadMermaid();
+    const { svg } = await m.render(`mmd-${String(++diagramSeq)}`, source);
     holder.innerHTML = svg;
     holder.classList.add('diagram-ok');
+    perfEvent({ kind: 'render', ms: performance.now() - t0, name: 'diagram' });
   } catch {
     holder.classList.add('diagram-failed');
-    holder.textContent = 'Could not draw this diagram.'; // the source stays below
+    holder.textContent = 'Could not draw this diagram.';
     holder.parentElement?.querySelector('details')?.setAttribute('open', '');
   }
 }
 
-// Native bridge (WKScriptMessageHandler "panel"): clipboard and downloads go
-// through the app, because page clipboard/download APIs are limited in WKWebView.
 function toNative(msg: Record<string, string>): boolean {
   const h = window.webkit?.messageHandlers?.panel;
   if (h) {
@@ -120,8 +168,14 @@ function toNative(msg: Record<string, string>): boolean {
   }
   return false;
 }
+function announce(text: string): void {
+  const box = byId('announce');
+  box.textContent = '';
+  setTimeout(() => {
+    box.textContent = text;
+  }, 50);
+}
 function copyText(text: string): void {
-  // WKWebView may have no clipboard API at all
   const clip = navigator.clipboard as Clipboard | undefined;
   if (!toNative({ type: 'copy', text }) && clip) void clip.writeText(text);
 }
@@ -132,11 +186,9 @@ function esc(s: unknown): string {
 }
 
 function renderMarkdown(text: string): HTMLDivElement {
-  // \( \) and \[ \] delimiters, as the Claude app supports them
   const src = text
     .replaceAll(/\\\[([\s\S]+?)\\\]/g, (_, m: string) => `$$${m}$$`)
     .replaceAll(/\\\(([\s\S]+?)\\\)/g, (_, m: string) => `$${m}$`);
-  // keep KaTeX's MathML source (<semantics>/<annotation encoding>) so formulas can be named by their TeX
   const html = DOMPurify.sanitize(marked.parse(src, { async: false }), {
     ADD_ATTR: ['target', 'encoding'],
     ADD_TAGS: ['semantics', 'annotation'],
@@ -174,6 +226,7 @@ function renderMarkdown(text: string): HTMLDivElement {
       button.addEventListener('click', () => {
         copyText(code ? code.textContent : pre.textContent);
         button.textContent = 'Copied';
+        announce('Copied');
         setTimeout(() => {
           button.textContent = 'Copy';
         }, 1200);
@@ -185,8 +238,7 @@ function renderMarkdown(text: string): HTMLDivElement {
     t.replaceWith(w);
     w.append(t);
   }
-  for (const a of box.querySelectorAll('a')) a.target = '_blank';
-  // formulas: one accessible element named after their TeX source
+  for (const a of box.querySelectorAll('a')) if (a.getAttribute('href')?.startsWith('#') !== true) a.target = '_blank';
   for (const k of box.querySelectorAll('.katex')) {
     const tex = k.querySelector('annotation');
     k.setAttribute('role', 'img');
@@ -195,15 +247,20 @@ function renderMarkdown(text: string): HTMLDivElement {
   return box;
 }
 
-// shiki runs on the server (same highlighter as the Claude app); plain text until it answers
+const highlightSlot = limiter(2, { newestFirst: true });
 async function shiki(pre: HTMLPreElement, text: string, lang: string): Promise<void> {
   try {
-    const r = await fetch('/api/highlight', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: text, lang }),
-    });
-    if (!r.ok) return;
+    const r = await highlightSlot(async () =>
+      pre.isConnected
+        ? fetch('/api/highlight', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: text, lang }),
+            signal: AbortSignal.timeout(10_000),
+          })
+        : null,
+    );
+    if (r === null || !r.ok) return;
     const { html } = (await r.json()) as { html: string };
     const tmp = document.createElement('div');
     tmp.innerHTML = DOMPurify.sanitize(html);
@@ -212,13 +269,9 @@ async function shiki(pre: HTMLPreElement, text: string, lang: string): Promise<v
       out.setAttribute('aria-label', `Code (${lang || 'text'}), highlighted`);
       pre.replaceWith(out);
     }
-  } catch {
-    /* keep plain text */
-  }
+  } catch {}
 }
 
-// Images: shown at their own aspect ratio (bigger when alone), open in a
-// preview with Download, like the Claude app.
 function imgEl(im: ImageRef): HTMLButtonElement {
   const src = im.src ?? `/api/attachment?path=${encodeURIComponent(im.path ?? '')}`;
   const name = im.path === undefined ? 'image' : (im.path.split('/').pop() ?? '');
@@ -230,7 +283,7 @@ function imgEl(im: ImageRef): HTMLButtonElement {
   el.src = src;
   el.alt = name;
   el.addEventListener('error', () => {
-    btn.remove(); // a path outside the attachments folder is not served
+    btn.remove();
   });
   btn.append(el);
   btn.addEventListener('click', () => {
@@ -240,17 +293,60 @@ function imgEl(im: ImageRef): HTMLButtonElement {
 }
 
 let previewSrc = '',
-  previewName = '';
+  previewName = '',
+  previewOpener: HTMLElement | null = null,
+  previewKey: { msg: string; index: number } | null = null;
 function openPreview(src: string, name: string): void {
   previewSrc = src;
   previewName = name;
+  previewOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const msg = previewOpener?.closest<HTMLElement>('.msg');
+  previewKey =
+    msg && previewOpener
+      ? { msg: msg.dataset['id'] ?? '', index: [...msg.querySelectorAll('.thumb')].indexOf(previewOpener) }
+      : null;
   const img = lightbox.querySelector('img');
-  if (img) img.src = src;
+  if (img) {
+    img.src = src;
+    img.alt = name;
+  }
   lightbox.classList.remove('hidden');
+  behindPreview(true);
   byId('lb-close').focus();
 }
 function closePreview(): void {
+  if (lightbox.classList.contains('hidden')) return;
   lightbox.classList.add('hidden');
+  behindPreview(false);
+  const key = previewKey;
+  focusBackTo(previewOpener, () =>
+    key
+      ? (log.querySelector(`.msg[data-id="${CSS.escape(key.msg)}"]`)?.querySelectorAll<HTMLElement>('.thumb')[
+          key.index
+        ] ?? null)
+      : null,
+  )?.focus();
+  previewOpener = null;
+  previewKey = null;
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || lightbox.classList.contains('hidden')) return;
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement.id : '';
+  const to = trapNext(['lb-download', 'lb-close'], active, e.shiftKey);
+  if (to !== null) {
+    e.preventDefault();
+    byId(to).focus();
+  }
+});
+const madeInert: HTMLElement[] = [];
+function behindPreview(inert: boolean): void {
+  if (inert) {
+    for (const el of document.body.children)
+      if (el !== lightbox && el instanceof HTMLElement && !el.inert) {
+        el.inert = true;
+        madeInert.push(el);
+      }
+  } else for (const el of madeInert.splice(0)) el.inert = false;
 }
 lightbox.addEventListener('click', (e) => {
   if (e.target === lightbox) closePreview();
@@ -279,8 +375,6 @@ const FILE_ICON: Record<string, string> = {
   log: '📄',
   ipynb: '📓',
 };
-// sent: files Claude sent with SendUserFile. /api/file checks them against this session's
-// transcript; the attachments-only routes (/api/thumb, /api/attachment, openFile) do not serve them.
 function fileGroup(files: FileRef[], { sent = false }: { sent?: boolean } = {}): HTMLDivElement {
   const box = document.createElement('div');
   box.className = 'files';
@@ -288,11 +382,10 @@ function fileGroup(files: FileRef[], { sent = false }: { sent?: boolean } = {}):
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'file';
-    const shown = f.name.replace(/^\d{10,}-/, ''); // copies are named "<millis>-<original>"
+    const shown = f.name.replace(/^\d{10,}-/, '');
     b.setAttribute('aria-label', `Open file ${shown}`);
     b.innerHTML = `<span class="ficon">${FILE_ICON[f.ext] ?? '📄'}</span><span class="fname">${esc(shown)}</span><span class="fext">${esc(f.ext.toUpperCase())}</span>`;
     if (f.ext === 'pdf') {
-      // a sharp first-page preview (rendered at 2x by Quick Look on the server)
       b.classList.add('with-preview');
       const img = document.createElement('img');
       img.className = 'fpreview';
@@ -305,7 +398,6 @@ function fileGroup(files: FileRef[], { sent = false }: { sent?: boolean } = {}):
         img.remove();
         b.classList.remove('with-preview');
       });
-      // inside a button the image is merged into the button for accessibility; say it loaded
       img.addEventListener('load', () => {
         b.setAttribute('aria-label', `Open file ${shown}, with preview`);
       });
@@ -313,12 +405,10 @@ function fileGroup(files: FileRef[], { sent = false }: { sent?: boolean } = {}):
     }
     b.addEventListener('click', () => {
       if (!sent) {
-        // the app opens it with the default app; a browser shows it in a new tab
         if (!toNative({ type: 'openFile', path: f.path }))
           window.open(`/api/attachment?path=${encodeURIComponent(f.path)}`, '_blank', 'noopener');
         return;
       }
-      // a helper computer's session (lib/peer.ts): the file is on that computer; never opened here
       const onHelper = sentFileToast(win);
       if (onHelper !== null) {
         if (!toNative({ type: 'openSent', win, path: f.path }))
@@ -340,9 +430,6 @@ function imageGroup(images: ImageRef[]): HTMLDivElement {
   return box;
 }
 
-// ---------- thinking (like the Claude app's "Thought process" step) ----------
-// Open by default; the user's choice is remembered per block. Hover shows
-// "Copy as quote". Without a summary only "Thought for Ns" is shown.
 function stepOpen(key: string): boolean {
   try {
     const v = localStorage.getItem(`think:${key}`);
@@ -354,9 +441,7 @@ function stepOpen(key: string): boolean {
 function rememberStep(key: string, open: boolean): void {
   try {
     localStorage.setItem(`think:${key}`, open ? '1' : '0');
-  } catch {
-    /* private */
-  }
+  } catch {}
 }
 const SPARK =
   '<svg class="step-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.4 3.6 3.6 1.4-3.6 1.4L8 11.5 6.6 7.9 3 6.5l3.6-1.4z" fill="currentColor"/></svg>';
@@ -385,6 +470,7 @@ function thinkingStep(b: ThinkingBlock): HTMLDivElement {
   copy.addEventListener('click', () => {
     copyText(asQuote(b.text));
     copy.textContent = 'Copied';
+    announce('Copied');
     setTimeout(() => {
       copy.textContent = 'Copy as quote';
     }, 1200);
@@ -417,7 +503,6 @@ function fmtTime(ts: string | number | undefined): string {
   );
 }
 
-// hover bar under each message: time + Copy (like the Claude app)
 function actions(it: Item): HTMLDivElement {
   const bar = document.createElement('div');
   bar.className = 'actions';
@@ -445,6 +530,7 @@ function actions(it: Item): HTMLDivElement {
     b.addEventListener('click', () => {
       copyText(text);
       b.textContent = 'Copied';
+      announce('Copied');
       setTimeout(() => {
         b.textContent = 'Copy';
       }, 1200);
@@ -454,10 +540,99 @@ function actions(it: Item): HTMLDivElement {
   return bar;
 }
 
+function summaryNote(text: string): HTMLDetailsElement {
+  const d = document.createElement('details');
+  d.className = 'summary-note';
+  const head = document.createElement('summary');
+  head.textContent = 'Conversation summarized';
+  const body = document.createElement('div');
+  body.className = 'summary-body';
+  body.textContent = text;
+  d.append(head, body);
+  return d;
+}
+
+const fullOutput = new Map<string, string>();
+function toolOutput(b: ToolBlock, result: string): HTMLElement[] {
+  const pre = document.createElement('pre');
+  const opened = b.id === undefined ? undefined : fullOutput.get(b.id);
+  const p = preview(result, b.resultLines);
+  if (opened !== undefined || p.more === '') {
+    pre.textContent = opened ?? result;
+    return [pre];
+  }
+  pre.textContent = p.text;
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'show-all';
+  more.textContent = p.more;
+  more.addEventListener('click', () => {
+    void (async () => {
+      let whole = result;
+      if (b.resultLines !== undefined && b.id !== undefined) {
+        more.disabled = true;
+        more.textContent = 'Loading…';
+        try {
+          const r = await fetch(`/api/toolResult?win=${encodeURIComponent(win)}&id=${encodeURIComponent(b.id)}`);
+          if (!r.ok) throw new Error(String(r.status));
+          whole = ((await r.json()) as { result: string }).result;
+        } catch {
+          more.disabled = false;
+          more.textContent = `Could not load — ${p.more}`;
+          return;
+        }
+      }
+      if (b.id !== undefined) fullOutput.set(b.id, whole);
+      pre.textContent = whole;
+      more.remove();
+    })();
+  });
+  return [pre, more];
+}
+
+let groups: Groups = { blocks: new Map(), groups: new Map() };
+const openGroups = new Set<string>();
+function stepsLine(key: string): HTMLButtonElement {
+  const g = groups.groups.get(key);
+  const st = toolStatus(g?.status ?? 'done');
+  const open = openGroups.has(key);
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'steps';
+  b.dataset['group'] = key;
+  b.setAttribute('aria-expanded', String(open));
+  b.innerHTML = `${CHEVRON}<span class="steps-label">${esc(g?.label ?? '')}</span><span class="st ${st.cls}" role="img" aria-label="${esc(st.label)}">${st.icon}</span>`;
+  b.addEventListener('click', () => {
+    setGroupOpen(key, !openGroups.has(key));
+  });
+  return b;
+}
+function setGroupOpen(key: string, open: boolean): void {
+  if (open) openGroups.add(key);
+  else openGroups.delete(key);
+  for (const e of log.querySelectorAll<HTMLElement>(`[data-group="${CSS.escape(key)}"]`))
+    if (e.classList.contains('steps')) e.setAttribute('aria-expanded', String(open));
+    else e.classList.toggle('hidden', !open);
+}
+function groupKeyOf(it: Item): string {
+  if (it.role !== 'assistant') return '';
+  return it.blocks
+    .map((_, i) => {
+      const m = groups.blocks.get(`${it.id}:${String(i)}`);
+      return m ? `${m.group}${m.first ? `!${JSON.stringify(groups.groups.get(m.group))}` : ''}` : '';
+    })
+    .join('|');
+}
+
 function renderItem(it: Item): HTMLElement {
   const el = document.createElement('section');
   el.className = `msg ${it.role}`;
   el.dataset['id'] = it.id;
+  if (it.role === 'user' && it.summary === true) {
+    el.classList.add('summary');
+    el.append(summaryNote(it.text));
+    return el;
+  }
   if (it.role === 'user') {
     const images = it.images ?? [],
       files = it.files ?? [];
@@ -489,18 +664,21 @@ function renderItem(it: Item): HTMLElement {
     }
     const d = document.createElement('details');
     d.className = 'tool';
-    d.innerHTML = `<summary><span class="st ${esc(b.status)}"></span><span class="name">${esc(b.name)}</span><span class="sum">${esc(b.summary)}</span></summary>`;
-    if (b.result !== undefined && b.result !== '') {
-      const pre = document.createElement('pre');
-      pre.textContent = b.result;
-      d.append(pre);
+    const member = groups.blocks.get(`${it.id}:${String(it.blocks.indexOf(b))}`);
+    if (member) {
+      if (member.first) el.append(stepsLine(member.group));
+      d.dataset['group'] = member.group;
+      d.classList.add('in-steps');
+      d.classList.toggle('hidden', !openGroups.has(member.group));
     }
+    const st = toolStatus(b.status);
+    d.innerHTML = `<summary><span class="st ${st.cls}" role="img" aria-label="${esc(st.label)}">${st.icon}</span><span class="name">${esc(toolName(b.name))}</span><span class="sum">${esc(b.summary)}</span></summary>`;
+    if (b.result !== undefined && b.result !== '') d.append(...toolOutput(b, b.result));
     if (b.images && b.images.length > 0) {
       d.append(imageGroup(b.images));
       d.open = true;
     }
     el.append(d);
-    // what Claude sent with SendUserFile is part of the message, not hidden in the tool row
     if (b.sent && b.status === 'done') {
       if (b.sent.caption !== undefined && b.sent.caption !== '') {
         const c = document.createElement('p');
@@ -518,22 +696,37 @@ function renderItem(it: Item): HTMLElement {
         g.classList.add('sent');
         el.append(g);
       }
-      // other files (a PDF, a document) as file cards
       if (b.sent.files && b.sent.files.length > 0) el.append(fileGroup(b.sent.files, { sent: true }));
     }
   }
-  if (it.endsTurn === true) el.append(actions(it)); // one bar per turn, not under every step
+  if (it.endsTurn === true) el.append(actions(it));
   return el;
 }
 
-// ---------- updates ----------
 let mtime = 0;
 let thinkingSince: number | null = null,
   thinkingEnded: number | null = null,
   lastThinkingSecs = 0;
-const rendered = new Map<string, string>(); // id -> json of last render
+const rendered = new Map<string, string>();
 function atBottom(): boolean {
   return window.innerHeight + window.scrollY >= document.body.scrollHeight - 40;
+}
+
+function showPlaceholder(text: string): void {
+  log.innerHTML = '';
+  const p = document.createElement('p');
+  p.className = 'empty';
+  p.textContent = text;
+  log.append(p);
+  rendered.clear();
+  pendingKey = '';
+  queuedKey = '';
+}
+
+function showStatus(): void {
+  conn.textContent = status.banner;
+  conn.classList.toggle('hidden', status.banner === '');
+  if (status.placeholder !== '') showPlaceholder(status.placeholder);
 }
 
 function apply(items: Item[]): void {
@@ -542,12 +735,15 @@ function apply(items: Item[]): void {
     log.innerHTML = '<p class="empty">No messages yet.</p>';
     rendered.clear();
     pendingKey = '';
+    queuedKey = '';
     return;
   }
   if (rendered.size === 0) {
     log.innerHTML = '';
     pendingKey = '';
+    queuedKey = '';
   }
+  groups = stepGroups(items, toolName);
   const ids = new Set(items.map((i) => i.id));
   for (const [id] of rendered)
     if (!ids.has(id)) {
@@ -556,11 +752,10 @@ function apply(items: Item[]): void {
     }
   let prev: Element | null = null;
   for (const it of items) {
-    const key = JSON.stringify(it);
+    const key = JSON.stringify(it) + groupKeyOf(it);
     let el = log.querySelector(`[data-id="${CSS.escape(it.id)}"]`);
     if (rendered.get(it.id) !== key) {
       const fresh = renderItem(it);
-      // keep open tool details open across re-renders
       if (el) {
         const open = [...el.querySelectorAll('details')].map((d) => d.open);
         for (const [i, d] of [...fresh.querySelectorAll('details')].entries()) if (open[i] === true) d.open = true;
@@ -573,21 +768,121 @@ function apply(items: Item[]): void {
     prev = el;
   }
   if (stick) window.scrollTo(0, document.body.scrollHeight);
+  if (!findBar.classList.contains('hidden')) runFind(false);
 }
 
-// Messages sent from the composer that the transcript does not have yet (server.ts echoes):
-// Claude Code writes a prompt only after its prompt hooks, and the brain's takes seconds.
-// They show at the end of the log, marked "Sending…", until the real message arrives.
+const findBar = byId('find');
+const findInput = byId('find-q') as HTMLInputElement;
+const findCount = byId('find-n');
+let findRanges: Range[] = [],
+  findAt = -1;
+const highlights = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+function runFind(fromStart: boolean): void {
+  const q = findInput.value;
+  const ranges: Range[] = [];
+  const walk = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const t = n as Text;
+    for (const at of findMatches(t.data, q)) {
+      const r = document.createRange();
+      r.setStart(t, at);
+      r.setEnd(t, Math.min(at + q.length, t.length));
+      ranges.push(r);
+    }
+  }
+  findRanges = ranges;
+  findAt = ranges.length === 0 ? -1 : fromStart ? 0 : Math.min(Math.max(findAt, 0), ranges.length - 1);
+  showFind(fromStart);
+}
+function showFind(scroll: boolean): void {
+  findCount.textContent = findInput.value.trim() === '' ? '' : countLabel(findAt, findRanges.length);
+  const cur = findRanges[findAt];
+  if (highlights && typeof Highlight !== 'undefined') {
+    highlights.set('find', new Highlight(...findRanges.filter((r) => r !== cur)));
+    highlights.set('find-current', cur ? new Highlight(cur) : new Highlight());
+  }
+  if (!cur || !scroll) return;
+  for (let e = cur.startContainer.parentElement; e && e !== log; e = e.parentElement) {
+    if (e instanceof HTMLDetailsElement) e.open = true;
+    const g = e.dataset['group'];
+    if (g !== undefined && e.classList.contains('hidden')) setGroupOpen(g, true);
+    if (e.classList.contains('step') && !e.classList.contains('open')) {
+      e.classList.add('open');
+      e.querySelector('.step-head')?.setAttribute('aria-expanded', 'true');
+    }
+  }
+  const box = cur.getBoundingClientRect();
+  window.scrollTo(0, window.scrollY + box.top - window.innerHeight / 3);
+}
+function moveFind(dir: 1 | -1): void {
+  findAt = nextIndex(findAt, findRanges.length, dir);
+  showFind(true);
+}
+function closeFind(): void {
+  findBar.classList.add('hidden');
+  findRanges = [];
+  findAt = -1;
+  highlights?.delete('find');
+  highlights?.delete('find-current');
+}
+window.openFind = () => {
+  findBar.classList.remove('hidden');
+  findInput.focus();
+  findInput.select();
+  if (findInput.value) runFind(false);
+};
+findInput.addEventListener('input', () => {
+  runFind(true);
+});
+findInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    moveFind(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    e.stopPropagation();
+    closeFind();
+  }
+});
+byId('find-next').addEventListener('click', () => {
+  moveFind(1);
+});
+byId('find-prev').addEventListener('click', () => {
+  moveFind(-1);
+});
+byId('find-close').addEventListener('click', closeFind);
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    window.openFind?.();
+  }
+});
+
 let pendingKey = '';
 let pending: Pending[] = [];
-const PHASE: Record<string, string> = {
-  sending: 'Sending…',
-  brain: 'Searching the brain for related context…',
-  working: 'Claude is working…',
-};
+const pendingErrors = new Map<string, string>();
+async function pendingAction(action: 'resend' | 'discardEcho', p: Pending): Promise<void> {
+  const id = p.id ?? '';
+  pendingErrors.delete(id);
+  try {
+    const r = await fetch(`/api/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: win, echo: p.id ?? '' }),
+    });
+    if (!r.ok) {
+      const j = (await r.json().catch(() => ({}))) as { error?: string };
+      pendingErrors.set(id, `Not delivered: ${j.error ?? 'Request failed'}`);
+    }
+  } catch {
+    pendingErrors.set(id, 'Not delivered: the panel server does not answer');
+  }
+  pendingKey = '';
+  void poll();
+}
 function applyPending(list: Pending[]): void {
   pending = list;
-  const key = JSON.stringify(list.map((p) => [p.at, p.text]));
+  for (const id of pendingErrors.keys()) if (!list.some((p) => p.id === id)) pendingErrors.delete(id);
+  const key = JSON.stringify(list.map((p) => [p.at, p.text, p.phase, pendingErrors.get(p.id ?? '')]));
   if (key === pendingKey) return;
   pendingKey = key;
   const stick = atBottom();
@@ -601,12 +896,133 @@ function applyPending(list: Pending[]): void {
     b.textContent = p.text;
     const note = document.createElement('div');
     note.className = 'actions';
-    note.innerHTML = '<span class="time">Sending…</span>';
+    const view = pendingNote(p.phase);
+    const label = document.createElement('span');
+    label.className = 'time';
+    label.textContent = (view.retry ? pendingErrors.get(p.id ?? '') : undefined) ?? view.note;
+    note.append(label);
+    if (view.retry) {
+      el.classList.add('failed');
+      for (const [name, action] of [
+        ['Retry', 'resend'],
+        ['Discard', 'discardEcho'],
+      ] as const) {
+        const btn = document.createElement('button');
+        btn.className = 'act';
+        btn.type = 'button';
+        btn.textContent = name;
+        btn.addEventListener('click', () => {
+          btn.disabled = true;
+          void pendingAction(action, p);
+        });
+        note.append(btn);
+      }
+    }
+    el.append(b, note);
+    log.insertBefore(el, log.querySelector('.msg.queued'));
+  }
+  if (stick) window.scrollTo(0, document.body.scrollHeight);
+}
+
+const queuedErrors = new Map<string, string>();
+async function unqueue(q: Queued, edit: boolean): Promise<void> {
+  queuedErrors.delete(q.id);
+  try {
+    const r = await fetch('/api/unqueue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: win, qid: q.id }),
+    });
+    const j = (await r.json().catch(() => ({}))) as { error?: string; text?: string; attachments?: string[] };
+    if (!r.ok) queuedErrors.set(q.id, j.error ?? 'Request failed');
+    else if (edit)
+      toNative({ type: 'editQueued', win, text: j.text ?? '', files: JSON.stringify(j.attachments ?? []) });
+  } catch {
+    queuedErrors.set(q.id, 'The panel server does not answer');
+  }
+  queuedKey = '';
+  void poll();
+}
+function applyQueued(list: Queued[]): void {
+  for (const id of queuedErrors.keys()) if (!list.some((q) => q.id === id)) queuedErrors.delete(id);
+  const key = JSON.stringify(list.map((q) => [q.id, q.typing, queuedErrors.get(q.id)]));
+  if (key === queuedKey) return;
+  queuedKey = key;
+  const stick = atBottom();
+  for (const e of log.querySelectorAll('.msg.queued')) e.remove();
+  if (list.length > 0) log.querySelector('.empty')?.remove();
+  const canEdit = window.webkit?.messageHandlers?.panel !== undefined;
+  for (const q of list) {
+    const el = document.createElement('section');
+    el.className = 'msg user queued';
+    const b = document.createElement('div');
+    b.className = 'bubble';
+    b.textContent = [q.text, ...q.files.map((f) => f.split('/').pop() ?? f)].filter((x) => x !== '').join('\n');
+    const note = document.createElement('div');
+    note.className = 'actions';
+    const label = document.createElement('span');
+    label.className = 'time';
+    label.textContent = queuedErrors.get(q.id) ?? queuedNote(q.typing);
+    note.append(label);
+    if (!q.typing) {
+      for (const [name, edit] of canEdit
+        ? ([
+            ['Edit', true],
+            ['Cancel', false],
+          ] as const)
+        : ([['Cancel', false]] as const)) {
+        const btn = document.createElement('button');
+        btn.className = 'act';
+        btn.type = 'button';
+        btn.textContent = name;
+        btn.setAttribute('aria-label', `${name} the queued message`);
+        btn.addEventListener('click', () => {
+          btn.disabled = true;
+          void unqueue(q, edit);
+        });
+        note.append(btn);
+      }
+    }
     el.append(b, note);
     log.append(el);
   }
   if (stick) window.scrollTo(0, document.body.scrollHeight);
 }
+
+let older: Item[] = [],
+  windowItems: Item[] = [],
+  windowMore = false,
+  olderMore = false;
+function showEarlierButton(): void {
+  const more = older.length > 0 ? olderMore : windowMore;
+  earlierBar.classList.toggle('hidden', !more || windowItems.length === 0);
+}
+async function showEarlier(): Promise<void> {
+  const first = older[0] ?? windowItems[0];
+  if (!first) return;
+  const asked = windowItems;
+  earlierBtn.disabled = true;
+  earlierBtn.textContent = 'Loading earlier messages…';
+  try {
+    const r = await timedFetch(`/api/chat?win=${encodeURIComponent(win)}&before=${encodeURIComponent(first.id)}`);
+    if (!r.ok) throw new Error(String(r.status));
+    const page = (await r.json()) as EarlierAnswer;
+    older = withEarlierPage(page.items, older, asked, windowItems);
+    olderMore = page.more;
+    if (page.items.length === 0) windowMore = false;
+    const fromBottom = document.documentElement.scrollHeight - window.scrollY;
+    apply([...older, ...windowItems]);
+    window.scrollTo(0, document.documentElement.scrollHeight - fromBottom);
+    earlierBtn.textContent = 'Show earlier messages';
+  } catch {
+    earlierBtn.textContent = 'Could not load earlier messages — try again';
+  }
+  earlierBtn.disabled = false;
+  showEarlierButton();
+}
+earlierBtn.addEventListener('click', () => {
+  void showEarlier();
+});
 
 let polling = false,
   pollAgain = false,
@@ -618,31 +1034,64 @@ async function poll(): Promise<void> {
   }
   polling = true;
   clearTimeout(pollTimer);
+  let recorded = false;
   try {
-    const r = await fetch(`/api/chat?win=${encodeURIComponent(win)}&since=${String(mtime)}`);
+    const r = await timedFetch(`/api/chat?win=${encodeURIComponent(win)}&since=${String(mtime)}`);
+    const result: PollResult = r.ok ? 'ok' : r.status === 404 ? 'missing' : r.status === 503 ? 'loading' : 'failed';
+    status.record(result);
+    recorded = true;
     if (r.ok) {
       const j = (await r.json()) as ChatAnswer;
       if (j.unchanged !== true) {
         mtime = j.mtime;
-        apply(j.items ?? []);
+        const items = j.items ?? [];
+        older = joinPages(older, windowItems, items);
+        windowItems = items;
+        windowMore = j.more === true;
+        const all = [...older, ...items];
+        timed(
+          'render',
+          firstShown ? 'chat update' : 'chat first render',
+          () => {
+            apply(all);
+          },
+          { n: all.length },
+        );
+        showEarlierButton();
+      }
+      if (!firstShown) {
+        firstShown = true;
+        const items = j.items?.length ?? 0;
+        perfEvent({
+          kind: 'open',
+          ms: performance.now(),
+          name: 'chat shown',
+          n: items,
+          note: win.startsWith('r:') ? 'peer' : 'local',
+        });
       }
       applyPending(j.pending ?? []);
+      applyQueued(j.queued ?? []);
+    } else if (result !== 'loading') {
+      mtime = 0;
+      older = [];
+      windowItems = [];
+      showEarlierButton();
     }
-    const st = (await (await fetch('/api/state')).json()) as StateAnswer;
+    showStatus();
+    const st = (await (await timedFetch('/api/state')).json()) as StateAnswer;
     const s = (st.sessions ?? []).find((x) => x.id === win);
     const live = s !== undefined && s.state === 'working' ? (s.live ?? '') : null;
     const busy = live !== null;
-    log.classList.toggle('busy', busy); // the running turn has no final time yet
-    // the live spinner line from Claude's terminal (transcripts are written per block, so there is no token stream)
+    log.classList.toggle('busy', busy);
     let text = busy ? live || 'Claude is working…' : '';
     const secs = busy ? liveThinkingSeconds(live) : null;
     const now = Date.now();
     if (secs !== null && live !== null) {
       thinkingSince ??= now - secs * 1000;
       lastThinkingSecs = secs;
-      text = `${thinkingLabel(secs)} ${live.replace(/^.*?…\s*/, '')}`; // e.g. "Still thinking… (18s · thinking with high effort)"
+      text = `${thinkingLabel(secs)} ${live.replace(/^.*?…\s*/, '')}`;
     } else if (thinkingSince !== null) {
-      // the Claude app keeps the active label ≥ 2 s, then shows "Thought for Ns" for 2 s
       thinkingEnded ??= now;
       const activeFor = now - thinkingSince;
       if (now < thinkingEnded + Math.max(0, MIN_ACTIVE_MS - activeFor)) text = thinkingLabel(lastThinkingSecs);
@@ -652,17 +1101,21 @@ async function poll(): Promise<void> {
         thinkingSince = thinkingEnded = null;
       }
     }
-    // a sent message not in the transcript yet: say which step it is in
     const last = pending.at(-1);
-    if (last) text = PHASE[last.phase ?? ''] ?? PHASE['sending'] ?? '';
+    if (last && pendingLive(last.phase)) text = pendingLive(last.phase);
     working.classList.toggle('hidden', !text);
     if (text) {
       const liveEl = working.querySelector('.live');
       if (liveEl) liveEl.textContent = text;
-      working.setAttribute('aria-label', `Claude is working: ${text}`);
+      const spoken = spokenWorking(last ? pendingLive(last.phase) : '');
+      const sr = byId('working-sr');
+      if (sr.textContent !== spoken) sr.textContent = spoken;
     }
   } catch {
-    /* server restarting */
+    if (!recorded) {
+      status.record('failed');
+      showStatus();
+    }
   }
   polling = false;
   pollTimer = setTimeout(
@@ -673,7 +1126,6 @@ async function poll(): Promise<void> {
   );
   pollAgain = false;
 }
-// the app calls this right after a send, so the message shows without waiting for the next poll
 window.pollNow = () => {
   void poll();
 };

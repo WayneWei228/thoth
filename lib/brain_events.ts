@@ -1,9 +1,3 @@
-// The main panel's event connection to the cloud brain (brain/events.py, GET /api/events).
-// The main Mac is behind a router, so the brain cannot connect to it: the panel keeps ONE outbound
-// WebSocket with the owner token, and the brain pushes the device list when a computer asks to join
-// or a request is decided (and once on every connect). No polling. A dropped connection is opened
-// again after 1, 2, 4 … 30 s; a brain that refuses or has no /api/events (an older brain) is asked
-// again after 10 minutes (a 5xx while it restarts: like a drop). The brain pings every 25 s; no frame for 75 s means the connection is dead.
 import { WebSocket } from 'ws';
 
 export interface EventsTarget {
@@ -20,7 +14,6 @@ export function eventsUrl(base: URL): string {
   return u.toString();
 }
 
-/** The device list of a `devices` message, else null. */
 export function parseDevices(text: string): unknown[] | null {
   try {
     const m = JSON.parse(text) as { type?: unknown; devices?: unknown };
@@ -30,10 +23,7 @@ export function parseDevices(text: string): unknown[] | null {
   }
 }
 
-/** Wait before the next try: `fails` connection drops in a row, `status` of a refused upgrade. */
 export function retryAfter(fails: number, status?: number): number {
-  // refused (no or wrong token) or no such endpoint (an older brain): asking again soon will not help;
-  // a 5xx (Caddy while the brain restarts, a full brain) is like a dropped connection
   if (status !== undefined && [400, 401, 403, 404].includes(status)) return REFUSED_MS;
   return Math.min(30_000, 1000 * 2 ** fails);
 }
@@ -47,16 +37,15 @@ export class BrainEvents {
   private readonly o: {
     target: () => EventsTarget | null;
     onDevices: (list: unknown[]) => void;
+    onRefused?: () => void;
     log: (msg: string) => void;
     retry?: (fails: number, status?: number) => number;
-    /** no frame for this long = a dead connection (tests make it short) */
     deadMs?: number;
   };
   constructor(o: BrainEvents['o']) {
     this.o = o;
   }
 
-  /** Open the connection (again): call it at start and when the brain location changes. */
   start(): void {
     this.stop();
     this.on = true;
@@ -91,7 +80,7 @@ export class BrainEvents {
       }, this.o.deadMs ?? DEAD_MS);
       this.dead.unref();
     };
-    alive(); // also a connect that never opens
+    alive();
     ws.on('open', () => {
       this.fails = 0;
       alive();
@@ -106,9 +95,10 @@ export class BrainEvents {
     ws.on('unexpected-response', (_req, res) => {
       status = res.statusCode;
       this.o.log(`the brain at ${t.url.host} refused the event connection (${String(status)})`);
+      if (status === 401) this.o.onRefused?.();
       ws.terminate();
     });
-    ws.on('error', () => undefined); // 'close' follows
+    ws.on('error', () => undefined);
     ws.on('close', () => {
       if (this.ws !== ws || !this.on) return;
       if (this.dead) clearTimeout(this.dead);

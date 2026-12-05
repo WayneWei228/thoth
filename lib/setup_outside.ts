@@ -1,8 +1,6 @@
-// Setup step 5, "Index and move in".
-// Pure helpers: the server passes in the `elsewhere` Map (sessionId -> process record from
-// ~/.claude/sessions/<pid>.json, see lib/elsewhere.ts) and the brain's device rows; these
-// functions turn them into plain-English rows for the setup page. No I/O here.
 import path from 'node:path';
+
+import * as Agents from './agents/index.ts';
 
 const SID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 
@@ -31,7 +29,7 @@ export interface OutsideRow {
   place: string;
   shown: string;
   name: string;
-  agent: 'codex' | 'omp' | 'claude';
+  agent: string;
   title: string;
   kind: 'background' | 'interactive';
   status: string;
@@ -47,10 +45,6 @@ export interface OutsideOptions {
   home?: string;
 }
 
-/**
- * Claude Code, Codex and omp sessions that run outside the panel, as rows for the page.
- * exists(folder) -> bool; titleOf(folder, sid) -> conversation title or ''; home shortens folders to ~/…
- */
 export function outsideList(
   map: Iterable<[string, OutsideRecord | null | undefined]> | null | undefined,
   { exists = () => true, titleOf = () => '', home = '' }: OutsideOptions = {},
@@ -62,10 +56,7 @@ export function outsideList(
     const bg = r.kind === 'bg';
     const attach = bg && Boolean(r.jobId);
     const ok = folder !== '' && exists(folder);
-    let fallbackName = 'Claude session';
-    if (folder) fallbackName = path.basename(folder);
-    else if (r.agent === 'codex') fallbackName = 'Codex session';
-    else if (r.agent === 'omp') fallbackName = 'oh-my-pi session';
+    const fallbackName = folder ? path.basename(folder) : `${Agents.provider(r.agent).short} session`;
     out.push({
       sid,
       pid: r.pid,
@@ -73,7 +64,7 @@ export function outsideList(
       place: folder ? path.basename(folder) : '',
       shown: home && folder.startsWith(home + path.sep) ? '~' + folder.slice(home.length) : folder,
       name: ((r.name ?? '') || fallbackName).slice(0, 60),
-      agent: r.agent === 'codex' || r.agent === 'omp' ? r.agent : 'claude',
+      agent: Agents.agentId(r.agent),
       title: (titleOf(folder, sid) ?? '').slice(0, 120),
       kind: bg ? 'background' : 'interactive',
       status: statusText(r.status),
@@ -92,10 +83,9 @@ export interface MoveInArgs {
   folder: string;
   sid: string | undefined;
   name: string;
-  agent?: 'codex' | 'omp';
+  agent?: string;
 }
 
-/** Arguments for actions.new() that move one outside session into the panel. Throws in plain words. */
 export function moveInArgs(
   rec: OutsideRecord | null | undefined,
   exists: (folder: string) => boolean = () => true,
@@ -107,7 +97,7 @@ export function moveInArgs(
     folder,
     sid: rec.sessionId,
     name: ((rec.name ?? '') || path.basename(folder)).slice(0, 30),
-    ...(rec.agent === 'codex' || rec.agent === 'omp' ? { agent: rec.agent } : {}),
+    ...(Agents.isAgent(rec.agent) && rec.agent !== Agents.defaultProvider().id ? { agent: rec.agent } : {}),
   };
 }
 
@@ -142,10 +132,6 @@ export interface DeviceSummary {
 
 const errorText = (e: unknown): string => (typeof e === 'string' && e ? e : 'The last collection failed.');
 
-/**
- * What the brain has per device. setupDevices: the wizard's devices; brainRows: brain
- * GET /api/devices (null = brain not reachable). The brain's "local" row is this computer.
- */
 export function brainDevices(
   setupDevices: SetupDevice[] | null | undefined,
   brainRows: BrainDeviceRow[] | null | undefined,

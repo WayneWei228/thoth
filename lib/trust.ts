@@ -1,17 +1,9 @@
-// Folder trust for Claude Code. A session the main Mac (or the router) starts on a helper runs in a
-// folder the helper made itself (<Thoth home>/remote-work/<id>/<name>, lib/remote_new.ts). Claude Code
-// asks "Quick safety check: Is this a project you created or one you trust?" in every new folder, and
-// nobody sits at the helper (owner's real test, 2026-11-19). So the helper writes Claude Code's own
-// answer, `projects[<folder>].hasTrustDialogAccepted = true` in ~/.claude.json, before it starts the
-// session: only for a folder inside the work root (after links are followed), never a caller's path.
-// Codex 0.170 asks no such question in a new folder (checked 2026-11-19), so it needs nothing.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { isInside } from './remote_new.ts';
 
-/** Claude Code's config file: $CLAUDE_CONFIG_DIR/.claude.json when set, else ~/.claude.json. */
 export function claudeConfigFile(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string {
   const dir = env['CLAUDE_CONFIG_DIR'] ?? '';
   return path.join(dir || home, '.claude.json');
@@ -19,7 +11,6 @@ export function claudeConfigFile(env: NodeJS.ProcessEnv = process.env, home = os
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** The real path of `folder` when it is a folder strictly inside `workRoot` (links followed); throws otherwise. */
 function allowedFolder(folder: string, workRoot: string): string {
   try {
     if (!path.isAbsolute(folder)) throw new Error('relative');
@@ -32,19 +23,12 @@ function allowedFolder(folder: string, workRoot: string): string {
   }
 }
 
-/** Marks `folder` trusted for Claude Code in `configFile`. `folder` must be a folder strictly inside
- * `workRoot` (links followed). Every other field stays; the file is replaced atomically (a temporary
- * file in the same folder, then rename) with its mode kept. Throws when the folder is not allowed or
- * the config is not a JSON object (then it is not touched). A config that is a link stays a link. */
 export function trustFolder(o: { folder: string; workRoot: string; configFile?: string }): 'trusted' | 'already' {
   const given = o.configFile ?? claudeConfigFile();
-  // a link (a dotfiles repo) stays a link: the file it points to is the one replaced
   let configFile = given;
   try {
     configFile = fs.realpathSync(given);
-  } catch {
-    /* not there yet */
-  }
+  } catch {}
   const real = allowedFolder(o.folder, o.workRoot);
   let text: string;
   let mode = 0o600;
@@ -77,4 +61,28 @@ export function trustFolder(o: { folder: string; workRoot: string; configFile?: 
     fs.rmSync(tmp, { force: true });
   }
   return 'trusted';
+}
+
+export function isTrusted(folder: string, configFile: string = claudeConfigFile()): boolean {
+  let projects: unknown;
+  try {
+    const config: unknown = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    projects = isObject(config) ? config['projects'] : null;
+  } catch {
+    return false;
+  }
+  if (!isObject(projects) || folder === '') return false;
+  let dir: string;
+  try {
+    dir = fs.realpathSync(folder);
+  } catch {
+    return false;
+  }
+  for (;;) {
+    const entry = projects[dir];
+    if (isObject(entry) && entry['hasTrustDialogAccepted'] === true) return true;
+    const up = path.dirname(dir);
+    if (up === dir) return false;
+    dir = up;
+  }
 }

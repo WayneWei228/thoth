@@ -1,48 +1,48 @@
 import Foundation
 
-/// What an idle session waits for from the owner (server.ts Waits).
 struct Waits: Codable, Hashable {
-    let kind: String   // "question" | "draft"
+    let kind: String
     let text: String
 }
 
-/// One option of a choice menu Claude shows (permission prompt, trust prompt, selection).
+struct Ask: Codable, Hashable {
+    let tool: String
+    let detail: String
+    var question: Bool? = nil
+    var labels: [String]? = nil
+    var isPermission: Bool { question != true }
+}
+
 struct Choice: Codable, Hashable {
     let n: Int
     let label: String
 }
 
-/// One Claude Code session = one window of the tmux session "cc".
 struct Session: Codable, Hashable {
-    let id: String          // tmux window id, e.g. "@3"
+    let id: String
     let index: Int
     let name: String
     let folder: String
-    let sid: String         // Claude transcript id (for --resume), may be empty
+    let sid: String
     let running: Bool
-    var state: String       // needs | working | idle | stopped | elsewhere | preparing | failed
-    let last: String        // Claude's last reply
+    var state: String
+    let last: String
     var options: [Choice]
     var question: String
     let branch: String
-    let prompt: String?     // user's last request
-    let title: String?      // AI title of the conversation
-    let activity: Double    // ms since epoch
-    let agent: String?      // "claude" | "codex" | "omp"; missing = "claude"
-    /// A session on one of the owner's helper computers (lib/peer.ts): the device's name. nil = this Mac.
+    let prompt: String?
+    let title: String?
+    let activity: Double
+    let agent: String?
     let device: String?
-    /// The helper computer does not answer now: the last known state, shown grey.
     let offline: Bool?
-    /// A session started from this Mac on a helper: the id of the preparing row it was (r:<device>:p-<request id>).
     let preparedAs: String?
-    /// The newest "Fetch result" of a helper session (lib/fetch_result.ts).
     let fetch: FetchInfo?
-    /// An idle session that waits for the owner (server.ts Session.waits): its last reply asks a
-    /// question ("question"), or its input box holds text that was never sent ("draft").
+    var fetchable: Bool? = nil
     let waits: Waits?
+    var folderBlocked: String? = nil
+    let ask: Ask?
 
-    /// The app shows a session that waits for the owner like "needs": first, in Needs You, notified,
-    /// with the text and no option buttons. The server keeps it "idle" (it may receive messages).
     var shown: Session {
         guard state == "idle", let w = waits else { return self }
         var s = self
@@ -54,18 +54,12 @@ struct Session: Codable, Hashable {
 
     var agentId: String { agent ?? "claude" }
     var isCodex: Bool { agentId == "codex" }
-    /// Codex or oh-my-pi: a known CLI agent that is not Claude Code (no Claude Code commands); an
-    /// unknown value counts as Claude, as on the web page (CLI_AGENTS) and the iPhone
     var isOtherAgent: Bool { Agents.ids.contains(agentId) && agentId != "claude" }
-    /// The agent's short name for people: "Claude", "Codex" or "oh-my-pi".
     var agentName: String { Agents.name(agentId) }
     var isRemote: Bool { device != nil }
     var isOffline: Bool { offline == true }
-    /// A new session on a helper that has not started yet (preparing) or did not start (failed): it can
-    /// only be closed, which cancels it there.
     var isPending: Bool { sessionState == .preparing || sessionState == .failed }
-    /// A helper session whose work can be fetched to this Mac (it answers and has started).
-    var canFetch: Bool { isRemote && !isPending && !isOffline }
+    var canFetch: Bool { isRemote && fetchable == true && !isPending && !isOffline }
     var isFetching: Bool { fetch?.state == "fetching" }
     var sessionState: SessionState { SessionState(rawValue: state) ?? .idle }
     var folderName: String { (folder as NSString).lastPathComponent }
@@ -73,11 +67,8 @@ struct Session: Codable, Hashable {
 
 enum SessionState: String {
     case needs, working, idle, stopped, elsewhere
-    /// Claude runs but has not drawn its input box yet: nothing can be typed into it (lib/screen.ts).
     case starting
-    /// A new session on a helper computer: the code is being copied there (lib/remote_new.ts).
     case preparing
-    /// A new session on a helper computer did not start; `last` has the error.
     case failed
 
     var label: String {
@@ -93,7 +84,6 @@ enum SessionState: String {
         }
     }
 
-    /// Sort order: what needs a person comes first.
     var rank: Int {
         switch self {
         case .needs, .failed: return 0
@@ -110,24 +100,23 @@ struct RouteChoice: Codable, Hashable {
     let name: String
 }
 
-/// A request typed in the Ask box and where the router sent it.
 struct Route: Codable, Hashable {
     let id: String
     let ts: Double
     let text: String
-    let status: String      // routing | sending | queued | sent | ask | error | dry | split
+    let status: String
     let reason: String?
     let error: String?
     let target: String?
     let targetName: String?
-    let decided: String?    // auto | auto-new | manual
+    let decided: String?
     let confidence: Double?
     let choices: [RouteChoice]?
     let folder: String?
     let newName: String?
-    let parent: String?     // one task of a request the router split into several (server.ts route)
-    let part: String?       // "1/3"
-    let tasks: [String]?    // a split request: the route ids of its tasks
+    let parent: String?
+    let part: String?
+    let tasks: [String]?
 
     var statusLabel: String {
         switch status {
@@ -150,16 +139,14 @@ struct StateMessage: Codable {
     let sessions: [Session]
     let routes: [Route]?
     let defaultFolder: String?
-    /// The server is building the saved windows again (after a Mac restart or a tmux crash).
     let restoring: Bool?
-    /// The helper computers and whether each needs an update (lib/self_update.ts peerStatus).
     let peers: [PeerInfo]?
-    /// Computers waiting for the owner's Approve on the cloud brain (lib/join_requests.ts).
     let joins: [JoinRequest]?
+    let confirms: [PendingConfirm]?
+    let authKeyId: String?
+    let devicesRev: Int?
+    let tidy: [TidyJob]?
 
-    /// One session or request the app cannot read is skipped; it must not drop the whole message.
-    /// (2026-11-10: sessions without a name made every state message fail, so the app kept old
-    /// data and never saw that two requests had failed.)
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         type = try c.decodeIfPresent(String.self, forKey: .type)
@@ -169,24 +156,25 @@ struct StateMessage: Codable {
         restoring = try c.decodeIfPresent(Bool.self, forKey: .restoring)
         peers = (try? c.decodeIfPresent([Lossy<PeerInfo>].self, forKey: .peers))??.compactMap(\.value)
         joins = (try? c.decodeIfPresent([Lossy<JoinRequest>].self, forKey: .joins))??.compactMap(\.value)
+        confirms = (try? c.decodeIfPresent([Lossy<PendingConfirm>].self, forKey: .confirms))??.compactMap(\.value)
+        authKeyId = try? c.decodeIfPresent(String.self, forKey: .authKeyId)
+        devicesRev = try? c.decodeIfPresent(Int.self, forKey: .devicesRev)
+        tidy = (try? c.decodeIfPresent([Lossy<TidyJob>].self, forKey: .tidy))??.compactMap(\.value)
     }
 }
 
-/// A computer that ran `thoth setup --role helper` and waits for Approve (server.ts setJoins).
 struct JoinRequest: Codable, Hashable {
     let id: String
     let name: String
     let os: String
     let host: String?
-    /// "<name> wants to join" (lib/join_requests.ts title)
     let title: String
-    /// macOS, Windows, Linux (lib/join_requests.ts osLabel)
     let system: String
-    /// system, host, when it asked, and the warning (lib/join_requests.ts noticeBody)
+    let digits: String?
+    let detail: String?
     let notice: String?
 }
 
-/// Decodes a T, or nil when the element is not a valid T (the array goes on).
 struct Lossy<T: Decodable>: Decodable {
     let value: T?
     init(from decoder: Decoder) throws { value = try? T(from: decoder) }
@@ -197,14 +185,12 @@ struct HistoryItem: Codable, Hashable {
     let mtime: Double
     let title: String
     let first: String
-    let agent: String?      // "claude" | "codex" | "omp"; missing = "claude"
+    let agent: String?
 
     var agentId: String { agent ?? "claude" }
 }
 
-/// The coding agents the panel runs: their names for people and what each runs.
 enum Agents {
-    /// The agents a new session can run, in the New Session picker's order.
     static let ids = ["claude", "codex", "omp"]
     static func name(_ id: String) -> String {
         switch id {
@@ -213,7 +199,6 @@ enum Agents {
         default: return "Claude"
         }
     }
-    /// The long name (New Session picker, history badge).
     static func longName(_ id: String) -> String { id == "claude" ? "Claude Code" : name(id) }
     static func tool(_ id: String) -> String {
         switch id {
@@ -224,7 +209,6 @@ enum Agents {
     }
 }
 
-/// One coding agent the server can start (GET /api/agents).
 struct AgentInfo: Codable, Hashable {
     let id: String
     let name: String
@@ -232,8 +216,6 @@ struct AgentInfo: Codable, Hashable {
     let reason: String?
 }
 
-/// "Fetch result": the work of a helper session as a branch helper/<device>/<name> in the matching
-/// repository on this Mac (lib/fetch_result.ts). state: fetching | fetched | failed.
 struct FetchInfo: Codable, Hashable {
     let id: String
     let state: String
@@ -244,7 +226,6 @@ struct FetchInfo: Codable, Hashable {
     let repo: String
     let dirty: Int
 
-    /// The line the detail page shows.
     func text(_ device: String) -> String {
         switch state {
         case "fetching": return "Fetching the result from \(device): \(step)…"
@@ -256,26 +237,31 @@ struct FetchInfo: Codable, Hashable {
     }
 }
 
-/// A helper computer this panel knows (GET /api/peers, and `peers` in the state message): a new
-/// session can start there. `update`: "needed" (it runs an older Thoth), "updating", "failed" or ""
-/// (lib/self_update.ts peerStatus); `error`: why the last update failed.
 struct PeerInfo: Codable, Hashable {
     let device: String
     let online: Bool
     var update: String? = nil
     var error: String? = nil
+    var progress: String? = nil
+    var transport: String? = nil
+    var tidy: Bool? = nil
 
-    /// The sidebar's words after the device name.
     var note: String? {
-        if update == "updating" { return "updating…" }   // offline for a moment while it restarts
+        if update == "updating" {
+            let step = progress ?? ""
+            if step.isEmpty { return "updating…" }
+            return online || step.hasSuffix("…") ? step : "offline · \(step)"
+        }
         var parts: [String] = online ? [] : ["offline"]
         if update == "needed" { parts.append("update needed") } else if update == "failed" { parts.append("update failed") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
-    /// "Update <device>" is offered: it is older, or its last update failed (not while one runs).
     var canUpdate: Bool { update == "needed" || update == "failed" }
-    /// The header shows the Update / Retry button: it can be updated and it answers now.
-    var showsUpdateButton: Bool { canUpdate && online }
+    var showsUpdateButton: Bool { canUpdate }
+    static func updateAllCount(_ peers: [PeerInfo]) -> Int {
+        let n = peers.filter(\.canUpdate).count
+        return n >= 2 ? n : 0
+    }
 }
 struct PeerList: Codable {
     let peers: [PeerInfo]

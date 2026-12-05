@@ -1,24 +1,15 @@
-// oh-my-pi sessions in the panel (https://omp.sh, binary `omp`): the same tmux window model as
-// Claude Code and Codex, but the window runs omp. This file holds everything that is omp-specific:
-//   - the command the panel types (the panel's extension lib/omp_extension.ts with -e: state events
-//     to /api/hook, the brain's prompt hook and MCP tools; the user's ~/.omp is not changed),
-//   - the screen parser (idle / working / needs + menu options), tested against saved screens,
-//   - the session files in ~/.omp/agent/sessions/<folder>/<time>_<id>.jsonl: the file of an id, the
-//     last reply and prompt, the chat items and the history of a folder,
-//   - omp running outside the panel (a terminal).
-// Checked with omp 19.1.0 (2026-11-22).
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import type { AssistantItem, ChatItem, ImageRef, ToolBlock } from './chat.ts';
 import type { BrainFiles } from './claude_args.ts';
+import { binVersion, binVersionAsync, findBin } from './agents/bin.ts';
+import * as Procs from './procs.ts';
 import type { MenuOption, ScreenState } from './screen.ts';
 import { ne } from './truthy.ts';
 
 const ANSI = new RegExp(String.raw`${String.fromCodePoint(27)}\[[\d;?]*[A-Za-z]`, 'g');
-// omp session ids are UUIDv7 (a UUID like Claude's and Codex's)
 const SID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/;
 const shq = (s: string): string => `'${s.replaceAll("'", String.raw`'\''`)}'`;
 const at0 = (lines: readonly string[], i: number): string => lines[i] ?? '';
@@ -26,23 +17,20 @@ const obj = (v: unknown): Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
-/** omp's agent folder: PI_CODING_AGENT_DIR, else ~/.omp/agent (omp's own rule for the default profile). */
 export const agentDir = (): string =>
   (process.env['PI_CODING_AGENT_DIR'] ?? '') || path.join(os.homedir(), '.omp', 'agent');
 const sessionsRoot = (): string => path.join(agentDir(), 'sessions');
 
-// ---------- command ----------
-
-/** The panel's extension file (next to this one). */
 export const EXTENSION = path.join(import.meta.dirname, 'omp_extension.ts');
 
-/**
- * The full command line for a window: a new session, or `--resume <sid>`.
- * hookUrl: this server's /api/hook ('' = no state events); brain: the brain's session files or null.
- * --allow-home: omp otherwise moves a session started in ~ to a temporary folder.
- */
-export function command(sid: string | null | undefined, brain: BrainFiles | null | undefined, hookUrl = ''): string {
+export function command(
+  sid: string | null | undefined,
+  brain: BrainFiles | null | undefined,
+  hookUrl = '',
+  platform: NodeJS.Platform = process.platform,
+): string {
   const envs: string[] = [];
+  if (platform === 'win32' && brain) envs.push('THOTH_BASH="$(cygpath -w "$BASH")"');
   if (hookUrl) envs.push(`THOTH_HOOK_URL=${shq(hookUrl)}`);
   if (brain) envs.push(`THOTH_BRAIN_MCP=${shq(brain.mcp)}`, `THOTH_BRAIN_SETTINGS=${shq(brain.settings)}`);
   const resume = ne(sid) && SID.test(sid) ? ` --resume ${sid}` : '';
@@ -56,31 +44,31 @@ export interface Availability {
 }
 
 const INSTALL = 'curl -fsSL https://omp.sh/install | sh';
-/** Is omp installed? { available, reason, version } (cached for a minute). */
 let availCache: { t: number; v: Availability } | null = null;
-export function availability(): Availability {
-  if (availCache && Date.now() - availCache.t < 60_000) return availCache.v;
+function availabilityOf(bin: string | null, out: string | null): Availability {
   let v: Availability;
-  try {
-    const out = execFileSync('omp', ['--version'], {
-      encoding: 'utf8',
-      timeout: 10_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    // omp keeps its sign-ins in agent.db; it also takes the providers' API key variables
+  if (bin === null) v = { available: false, reason: `oh-my-pi is not installed. Install it with: ${INSTALL}` };
+  else if (out === null) v = { available: false, reason: `oh-my-pi was found at ${bin} but it does not run here.` };
+  else {
     const keys = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY'];
     const loggedIn = fs.existsSync(path.join(agentDir(), 'agent.db')) || keys.some((k) => ne(process.env[k]));
     v = loggedIn
       ? { available: true, version: out }
       : { available: true, version: out, reason: 'oh-my-pi is installed but not signed in. Run omp and sign in.' };
-  } catch {
-    v = { available: false, reason: `oh-my-pi is not installed. Install it with: ${INSTALL}` };
   }
   availCache = { t: Date.now(), v };
   return v;
 }
-
-// ---------- screen ----------
+export function availability(): Availability {
+  if (availCache && Date.now() - availCache.t < 60_000) return availCache.v;
+  const bin = findBin('omp');
+  return availabilityOf(bin, bin === null ? null : binVersion(bin));
+}
+export async function availabilityAsync(): Promise<Availability> {
+  if (availCache && Date.now() - availCache.t < 60_000) return availCache.v;
+  const bin = findBin('omp');
+  return availabilityOf(bin, bin === null ? null : await binVersionAsync(bin));
+}
 
 function screenLines(text: string | null | undefined): string[] {
   const lines = (text ?? '')
@@ -91,26 +79,17 @@ function screenLines(text: string | null | undefined): string[] {
   return lines;
 }
 
-/** A line without the box border omp draws around a menu ("│ … │", a scroll bar "█" or "│" at the end). */
 const unboxed = (l: string): string => l.replace(/^\s*│ ?/, '').replace(/\s*[│█]\s*[│█]?$/, '');
-// the status line: idle " π > model > folder …", working " ⠼ 4s > model > …"
 const STATUS = /^\s*(π|[⠀-⣿])\s.*>/;
 const WORKING = /^\s*[⠀-⣿]\s+\d/;
 const MENU_HINT = /⏎ (select|confirm)/;
-const OPT = /^(\s*)(❯|\s)\s(\S.*)$/; // "❯ Approve" or "  Deny" (after unboxed)
+const OPT = /^(\s*)(❯|\s)\s(\S.*)$/;
 
-/** The index of the last status line, or -1. */
 function statusAt(lines: readonly string[]): number {
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) if (STATUS.test(at0(lines, i))) return i;
   return -1;
 }
 
-/**
- * omp's screen -> { state, last, options, selected, question, live } (same shape as lib/screen.ts
- * parseScreen for Claude). States: 'needs' (a "❯" menu with a "⏎ select" hint: a tool approval,
- * the first-run setup, a picker), 'working' (the status line starts with a spinner and the time),
- * else 'idle'. omp's menus have no numbers: options are numbered 1..n in screen order.
- */
 export function parseScreen(text: string | null | undefined): ScreenState {
   const lines = screenLines(text);
   const tail = lines.slice(-40).map((l) => unboxed(l));
@@ -147,7 +126,6 @@ export function parseScreen(text: string | null | undefined): ScreenState {
         hinted = true;
         break;
       }
-    // the box title ("╭─ Allow tool: bash ───") or the heading above, plus the command it asks about
     for (let i = a - 1; i >= Math.max(0, a - 12); i--) {
       const title = /^\s*╭─+\s*(.*?)\s*─+╮?\s*$/.exec(at0(tail, i));
       if (title) {
@@ -188,15 +166,15 @@ export function parseScreen(text: string | null | undefined): ScreenState {
 
   return {
     state,
-    last: '', // the session file has the reply (info())
+    last: '',
     options: validMenu ? options : [],
     selected,
     question: validMenu ? question : '',
     live: state === 'working' ? live : '',
+    background: false,
   };
 }
 
-/** The text in omp's input box: the lines below the status line ("╰─ text", wrapped lines indented). */
 export function inputBoxText(screen: string | null | undefined): string {
   const lines = screenLines(screen);
   const st = statusAt(lines);
@@ -204,15 +182,12 @@ export function inputBoxText(screen: string | null | undefined): string {
   const first = at0(lines, st + 1);
   const m = /^╰─ (.*)$/.exec(first);
   if (!m) return '';
-  // an empty box shows only a hint far to the right ("⇧⇥ to change thinking effort")
   const body = m[1] ?? '';
   if (/^\s{2,}/.test(body)) return '';
   const parts = [body.replace(/\s{4,}\S.*$/, '')];
   for (let i = st + 2; i < lines.length && /^ {3}\S/.test(at0(lines, i)); i++) parts.push(at0(lines, i).trim());
   return parts.join(' ').trim();
 }
-
-// ---------- session files (~/.omp/agent/sessions/<folder>/<time>_<id>.jsonl) ----------
 
 export interface SessionMeta {
   id: string;
@@ -238,8 +213,7 @@ const parseLine = (line: string | undefined): Record<string, unknown> | null => 
   }
 };
 
-const metaCache = new Map<string, SessionMeta>(); // file -> meta (the header never changes)
-/** The session header (and the fixed-size title line before it) of a session file. */
+const metaCache = new Map<string, SessionMeta>();
 export function readMeta(file: string): SessionMeta | null {
   const hit = metaCache.get(file);
   if (hit) return hit;
@@ -268,7 +242,6 @@ export function readMeta(file: string): SessionMeta | null {
   return meta !== null && meta.id !== '' ? meta : null;
 }
 
-/** All main session files (one folder level under sessions/; subagent files live deeper), newest first. */
 function sessionFiles(): string[] {
   const root = sessionsRoot();
   const ls = (d: string): string[] => {
@@ -282,13 +255,10 @@ function sessionFiles(): string[] {
   for (const d of ls(root))
     for (const f of ls(path.join(root, d)))
       if (/^.+_[\da-f-]{36}\.jsonl$/.test(f)) out.push({ f: path.join(root, d, f), name: f });
-  // the file name starts with the time it was made (ISO, sortable)
   return out.toSorted((a, b) => (a.name < b.name ? 1 : -1)).map((x) => x.f);
 }
 
-const fileCache = new Map<string, string>(); // sid -> file
-// sid -> the file its SessionStart named before omp wrote it (omp writes it with the first message):
-// polls wait for that file instead of searching every session folder again and again
+const fileCache = new Map<string, string>();
 const pending = new Map<string, string>();
 export function sessionFile(sid: string | null | undefined): string | null {
   if (!ne(sid) || !SID.test(sid)) return null;
@@ -306,20 +276,15 @@ export function sessionFile(sid: string | null | undefined): string | null {
   return f;
 }
 
-/** Remember the file a session's SessionStart event named (lib/omp_extension.ts sends it): only a
- * file of that id inside omp's own sessions folder (a hook payload is not trusted to name others). */
 export function noteFile(sid: string, file: string): void {
   if (!SID.test(sid) || !file.endsWith(`_${sid}.jsonl`)) return;
   const root = real(sessionsRoot()) + path.sep;
-  // a file not written yet: its folder must be inside omp's sessions folder
   const where = fs.existsSync(file) ? real(file) : path.join(real(path.dirname(file)), path.basename(file));
   if (!where.startsWith(root)) return;
   if (fs.existsSync(file)) fileCache.set(sid, file);
   else pending.set(sid, file);
 }
 
-/** The first `head` and last `tail` bytes of a file (all of it when small): a session file can be
- * many MB (images, provider data) and is read on every poll while it changes. */
 function headTail(file: string, head: number, tail: number): { head: string; tail: string } {
   const fd = fs.openSync(file, 'r');
   try {
@@ -341,11 +306,6 @@ function headTail(file: string, head: number, tail: number): { head: string; tai
 const TAIL_BYTES = 1024 * 1024;
 const HEAD_BYTES = 256 * 1024;
 
-/**
- * The session a new omp window started: the oldest session in `folder` that began after `sinceMs`
- * (with 5 s slack) and is not some other window's (`claimed`). omp writes the file with the first
- * message; the extension's SessionStart event names the session before that.
- */
 export function discover(folder: string, sinceMs: number, claimed: Set<string> = new Set()): string {
   const want = real(folder);
   let best: { sid: string; t: number; file: string } | null = null;
@@ -389,18 +349,10 @@ const textOf = (content: unknown): string =>
     .filter((p) => p.type === 'text')
     .map((p) => p.text ?? '')
     .join(' ');
-/** A message the person typed (not one an extension or omp added). */
 const isTyped = (m: Message): boolean => m.role === 'user' && (m.attribution ?? 'user') === 'user';
 
-// the entries of the conversation itself; omp also writes bookkeeping entries (model_usage of a
-// background job: a title, a skill description) later, under the leaf of the time the job began,
-// so the last line is not always on the branch on screen (found in the step 9 run)
 const CONVERSATION = new Set(['message', 'custom_message', 'branch_summary', 'compaction']);
 
-/**
- * The entries of the active branch, oldest first. A session file is a tree (parentId); the branch
- * on screen is the path from the newest conversation entry back to the root.
- */
 export function activeBranch(jsonl: string): Record<string, unknown>[] {
   const byId = new Map<string, Record<string, unknown>>();
   let last = '';
@@ -433,8 +385,6 @@ export interface OmpInfo {
   busy: boolean;
 }
 
-/** The newest title of a session file: the newest title_change in `tail`, else the fixed-size title
- * line omp keeps at the start of the file (`head`). */
 function titleOf(head: string, tail = ''): string {
   let title = '';
   for (const line of tail.split('\n')) {
@@ -447,7 +397,6 @@ function titleOf(head: string, tail = ''): string {
   return first?.['type'] === 'title' ? str(first['title']) : '';
 }
 
-/** Last reply, last prompt, title and time of the newest message: same shape as transcriptInfo. */
 const infoCache = new Map<string, { mtime: number; v: OmpInfo }>();
 export function info(sid: string): OmpInfo | null {
   const file = sessionFile(sid);
@@ -470,13 +419,11 @@ export function info(sid: string): OmpInfo | null {
     prompt = '',
     lastMsg = 0,
     busy: boolean | null = null;
-  // the newest part is enough for the last turn (a cut first line does not parse and is skipped)
   const branch = activeBranch(ht.tail);
   for (let i = branch.length - 1; i >= 0 && (!reply || !prompt || busy === null); i--) {
     const e = branch[i] ?? {};
     if (e['type'] !== 'message') continue;
     const m = obj(e['message']) as Message;
-    // a turn runs while the newest message waits for an answer: a prompt, a tool result, a tool call
     if (busy === null) busy = m.role === 'user' || m.role === 'toolResult' || m.stopReason === 'toolUse';
     const t = textOf(m.content).replaceAll(/\s+/g, ' ').trim();
     if (!t) continue;
@@ -501,7 +448,6 @@ export function info(sid: string): OmpInfo | null {
   return v;
 }
 
-/** A tool call's one-line summary: the command for bash, the file for file tools. */
 function toolSummary(name: string, args: unknown): { name: string; summary: string; detail?: string } {
   const a = obj(args);
   const command = str(a['command']);
@@ -522,7 +468,6 @@ const hide = (o: object, k: string, v: unknown): void => {
   Object.defineProperty(o, k, { value: v, enumerable: false, writable: true });
 };
 
-/** Chat items (same shape as lib/chat.ts parseTranscript) from a session file's text. */
 export function parseSession(jsonl: string | null | undefined, { limit = 200 }: { limit?: number } = {}): ChatItem[] {
   const text = jsonl ?? '';
   let cwd = '';
@@ -533,7 +478,6 @@ export function parseSession(jsonl: string | null | undefined, { limit = 200 }: 
   const items: ChatItem[] = [];
   const tools = new Map<string, ToolBlock>();
   let current: AssistantItem | null = null;
-  // the assistant item being built (asst() sets it; a getter keeps its declared type)
   const cur = (): AssistantItem | null => current;
   for (const e of activeBranch(text)) {
     if (e['type'] !== 'message') continue;
@@ -613,7 +557,6 @@ export interface OmpChat {
   items: ChatItem[];
 }
 
-/** Chat for an omp session id: { sid, mtime, items } (cached by file time). */
 const chatCache = new Map<string, { mtime: number; v: OmpChat }>();
 export function chat(sid: string | null | undefined, limit = 300): OmpChat {
   const id = sid ?? '';
@@ -632,7 +575,6 @@ export function chat(sid: string | null | undefined, limit = 300): OmpChat {
   return v;
 }
 
-/** The (user, assistant) text turns of a session, oldest first: for a brief (lib/brief.ts). */
 export function dialogue(sid: string): { role: 'user' | 'assistant'; text: string }[] {
   return chat(sid).items.map((it) =>
     it.role === 'user'
@@ -655,7 +597,6 @@ export interface HistoryEntry {
   agent: 'omp';
 }
 
-/** The first message the person typed in a session file. */
 function firstMessage(text: string): string {
   for (const line of text.split('\n')) {
     if (!line.includes('"role":"user"')) continue;
@@ -668,7 +609,6 @@ function firstMessage(text: string): string {
   return '';
 }
 
-/** Previous omp conversations in a folder (for "resume"), newest first: { sid, mtime, title, first, agent }. */
 export function history(folder: string, max = 25): HistoryEntry[] {
   const want = real(folder),
     out: HistoryEntry[] = [];
@@ -690,8 +630,6 @@ export function history(folder: string, max = 25): HistoryEntry[] {
   return out.toSorted((a, b) => b.mtime - a.mtime);
 }
 
-// ---------- omp running outside the panel (a terminal) ----------
-
 export interface OmpProcess {
   pid: number;
   ppid: number;
@@ -699,7 +637,6 @@ export interface OmpProcess {
   args: string;
 }
 
-// omp's subcommands (`omp --help`): none of them is an interactive session
 const SUB = new Set([
   'acp',
   'agents',
@@ -754,11 +691,9 @@ const VALUE_FLAGS = new Set([
   '--max-time',
 ]);
 
-/** Live interactive omp processes (with a terminal; not -p, not a subcommand, not --mode rpc/json). */
 export function liveTuis(psText: string | null | undefined): OmpProcess[] {
   const out: OmpProcess[] = [];
   for (const line of (psText ?? '').split('\n')) {
-    // pid ppid elapsed-seconds tty command
     const m = /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line.trim());
     if (!m) continue;
     const tty = m[4] ?? '',
@@ -788,28 +723,6 @@ export function liveTuis(psText: string | null | undefined): OmpProcess[] {
   return out;
 }
 
-function cwdOf(pid: number): string {
-  try {
-    const out = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const l = out.split('\n').find((x) => x.startsWith('n'));
-    return l === undefined ? '' : l.slice(1);
-  } catch {
-    return '';
-  }
-}
-
-function etimeSeconds(e: string): number {
-  const p = e.split(/[-:]/).map(Number);
-  const v = (i: number): number => p[i] ?? Number.NaN;
-  if (e.includes('-')) return v(0) * 86_400 + v(1) * 3600 + v(2) * 60 + v(3);
-  if (p.length === 3) return v(0) * 3600 + v(1) * 60 + v(2);
-  return v(0) * 60 + v(1);
-}
-
 export interface OmpRecord {
   pid: number;
   sessionId: string;
@@ -820,39 +733,17 @@ export interface OmpRecord {
   agent: 'omp';
 }
 
-/**
- * omp sessions running outside the panel, as records in the same shape as Claude's
- * (~/.claude/sessions/<pid>.json). The session id comes from `--resume <id>` (a full id), else the
- * session omp started in the process's folder after the process began. `claimed`: the ids of the
- * panel's omp windows, never given to an outside process. A session resumed by picker or `-c` is not
- * found (guessing it by file times could name another conversation, whose process the panel would
- * then stop on a move).
- */
 export function outsideRecords(
   inPanel: (pid: string) => boolean,
   { ps = null, claimed = new Set<string>() }: { ps?: string | null; claimed?: ReadonlySet<string> } = {},
 ): OmpRecord[] {
-  let text = ps;
-  if (text === null) {
-    try {
-      text = execFileSync('ps', ['-axo', 'pid=,ppid=,etime=,tty=,command='], { encoding: 'utf8', timeout: 5000 });
-    } catch {
-      return [];
-    }
-    text = text
-      .split('\n')
-      .map((l) => l.replace(/^(\s*\d+\s+\d+\s+)(\S+)/, (_whole, a: string, e: string) => a + String(etimeSeconds(e))))
-      .join('\n');
-  }
-  // taken: the ids already given to an outside process; a guess (discover) also skips the panel's
-  // own ids, an exact `--resume <id>` does not (a stopped panel window whose conversation runs in
-  // a terminal is the case "elsewhere" exists for)
+  const text = ps ?? Procs.psText(Procs.procTableSync());
   const taken = new Set<string>(),
     out: OmpRecord[] = [];
   for (const t of liveTuis(text).filter((x) => !inPanel(String(x.pid)))) {
     let sid =
       /(?:--resume|-r)[\s=]+([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})\b/.exec(t.args)?.[1] ?? '';
-    const cwd = (sid ? (readMeta(sessionFile(sid) ?? '')?.cwd ?? '') : '') || cwdOf(t.pid);
+    const cwd = (sid ? (readMeta(sessionFile(sid) ?? '')?.cwd ?? '') : '') || Procs.cwdOf(t.pid);
     if (!sid && cwd) sid = discover(cwd, t.start, new Set([...taken, ...claimed]));
     if (!sid || taken.has(sid) || !ne(sessionFile(sid))) continue;
     taken.add(sid);
@@ -869,7 +760,6 @@ export function outsideRecords(
   return out;
 }
 
-/** omp's question for a very long paste ("╭─ Pasted 152 lines ─", Esc pastes it inline). */
 export function pasteDialog(screen: string | null | undefined): boolean {
   const tail = screenLines(screen).slice(-30);
   return tail.some((l) => /╭─+ Pasted \d+ lines?\b/.test(l)) && tail.some((l) => /⎋ to paste inline/.test(l));

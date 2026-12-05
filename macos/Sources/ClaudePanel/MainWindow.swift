@@ -5,10 +5,10 @@ enum Page: Equatable {
     case sessions
     case everywhere
     case session(String)
+    case settings
+    case setup
 }
 
-/// Main window: native sidebar + a content area that shows Home (Ask), All Sessions,
-/// or one session.
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let split = NSSplitViewController()
     let sidebar = SidebarViewController()
@@ -17,6 +17,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let sessionsPage = SessionsViewController()
     let everywhere = EverywhereViewController()
     let detail = SessionDetailViewController()
+    let settings = SettingsViewController()
+    let setupPage = SetupPageController()
     private(set) var page: Page = .home
 
     init() {
@@ -28,7 +30,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         w.titleVisibility = .hidden
         if Theme.web { w.backgroundColor = Theme.paper }
         w.minSize = NSSize(width: 900, height: 560)
-        w.setFrameAutosaveName("ClaudePanelMain")
         super.init(window: w)
         w.delegate = self
 
@@ -41,43 +42,69 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         split.addSplitViewItem(contentItem)
         split.splitView.autosaveName = "ClaudePanelSplit"
         w.contentViewController = split
+        addSidebarButton(w)
+        w.setFrameAutosaveName("ClaudePanelMain")
         if !w.setFrameUsingName("ClaudePanelMain") || w.frame.width <= 901 {
             let vis = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
             let size = NSSize(width: min(1320, vis.width - 80), height: min(860, vis.height - 60))
             w.setFrame(NSRect(x: vis.midX - size.width / 2, y: vis.midY - size.height / 2, width: size.width, height: size.height), display: true)
         }
 
-        sidebar.onSelect = { [weak self] page in self?.show(page) }
+        sidebar.onSelect = { [weak self] page in self?.show(page, focus: false) }
+        sidebar.onClickSession = { [weak self] id in
+            guard let self, self.page == .session(id) else { return }
+            self.detail.focusInput()
+        }
         Backend.shared.onChange.append { [weak self] in self?.refresh() }
         let last = LastPage.load()
         if case .session = last { restorePending = true }
         show(last)
     }
-    /// After launch on a saved session page: wait for that session to appear (after a Mac restart
-    /// the server builds the windows again one by one). The wait lasts while the server says it is
-    /// restoring, and 8 s more after the first connection (a slow server is not counted).
     private var restorePending = false
     private var restoreUntil: Date?
     private var retryQueued = false
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ p: Page) {
+    private func addSidebarButton(_ w: NSWindow) {
+        let b = NSButton(image: Theme.icon("sidebar.left", "Show or Hide Sidebar")!, target: split,
+                         action: #selector(NSSplitViewController.toggleSidebar(_:)))
+        b.bezelStyle = .accessoryBarAction
+        b.isBordered = false
+        b.contentTintColor = .secondaryLabelColor
+        b.toolTip = "Show or Hide Sidebar (⌃⌘S)"
+        b.setAccessibilityIdentifier("window.sidebarToggle")
+        b.frame = NSRect(x: 6, y: 0, width: 28, height: 28)
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 36, height: 28))
+        box.addSubview(b)
+        let acc = NSTitlebarAccessoryViewController()
+        acc.view = box
+        acc.layoutAttribute = .leading
+        w.addTitlebarAccessoryViewController(acc)
+    }
+
+    func show(_ p: Page, focus: Bool = true) {
+        let was = page
         page = p
+        if p != .home { RouteWatcher.shared.leftHome() }
+        if case .session = p { AppDelegate.shared?.noticesMayBeStale() }
         LastPage.save(p)
         switch p {
         case .home: content.set(home)
         case .sessions: content.set(sessionsPage)
-        case .everywhere: content.set(everywhere); everywhere.reload()
+        case .everywhere:
+            content.set(everywhere)
+            if was == .everywhere { everywhere.reload() }
+        case .settings: content.set(settings); settings.reload()
+        case .setup: content.set(setupPage); setupPage.load()
         case .session(let id):
             content.set(detail)
-            detail.load(id)
+            detail.load(id, focus: focus)
         }
         sidebar.select(p)
         refresh()
     }
 
     func refresh() {
-        // no server and the app does not start one (Backend.serverNote): say why above the page
         let note = Backend.shared.connected ? nil : Backend.shared.serverNote
         window?.subtitle = note ?? ""
         content.setBanner(note)
@@ -85,18 +112,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         switch page {
         case .home: home.reload()
         case .sessions: sessionsPage.reload()
-        case .everywhere: break  // brain data, not panel state
+        case .everywhere: break
+        case .settings: settings.refreshUpdates()
+        case .setup: break
         case .session(let id):
             let b = Backend.shared
             if restorePending && b.connected { restorePending = false; restoreUntil = Date().addingTimeInterval(8) }
             let waiting = restorePending || b.restoring || (restoreUntil.map { Date() < $0 } ?? false)
             let here = b.session(id)
-            // a preparing row of a new session on a helper became that session: follow it
             if here == nil, let s = b.sessions.first(where: { $0.preparedAs == id }) { show(.session(s.id)); return }
-            // tmux restarted: window ids are given out again, so the saved transcript id decides
-            // which window holds the conversation (the same id may now be another conversation)
             let want = LastPage.savedSid(id)
-            let launching = restorePending || restoreUntil != nil   // until the saved page is confirmed
+            let launching = restorePending || restoreUntil != nil
             if b.connected, let want, here == nil || (launching && here!.sid != want) {
                 if let s = b.sessions.first(where: { $0.sid == want }) { restoreUntil = nil; show(.session(s.id)); return }
                 if waiting { retryRefresh(); return }
@@ -131,20 +157,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 }
 
-/// Holds one child view controller at a time.
+extension NSLayoutConstraint.Priority {
+    static let pageFill = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 1)
+    static let belowPageFill = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.pageFill.rawValue - 1)
+}
+
+extension NSLayoutConstraint {
+    func with(priority p: NSLayoutConstraint.Priority) -> NSLayoutConstraint { priority = p; return self }
+}
+
 final class ContentContainer: NSViewController {
     private var currentVC: NSViewController?
-    /// Why there is no server and the app does not start one (Backend.serverNote), above every page.
     private let banner = NSTextField(wrappingLabelWithString: "")
     override func loadView() {
         view = NSView()
+        view.clipsToBounds = true
         if Theme.web { view.wantsLayer = true; view.layer?.backgroundColor = Theme.paper.cgColor }
         banner.isHidden = true
         banner.wantsLayer = true
         banner.drawsBackground = true
         banner.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.18)
         banner.textColor = .labelColor
-        banner.font = .systemFont(ofSize: 13, weight: .medium)
+        banner.font = Theme.font(.body, .medium)
         banner.alignment = .center
         banner.layer?.cornerRadius = 8
         banner.setAccessibilityIdentifier("main.serverNote")
@@ -173,56 +207,56 @@ final class ContentContainer: NSViewController {
         view.addSubview(vc.view)
         NSLayoutConstraint.activate([
             vc.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            vc.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            vc.view.trailingAnchor.constraint(equalTo: view.trailingAnchor).with(priority: .pageFill),
             vc.view.topAnchor.constraint(equalTo: view.topAnchor),
-            vc.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            vc.view.bottomAnchor.constraint(equalTo: view.bottomAnchor).with(priority: .pageFill),
         ])
         view.addSubview(banner, positioned: .above, relativeTo: vc.view)
         currentVC = vc
     }
 }
 
-// MARK: - Sidebar
+final class SidebarTable: NSTableView {
+    var drivenRow: Int?
+    override var clickedRow: Int { drivenRow ?? super.clickedRow }
+}
 
 private enum SideRow {
-    case nav(Page, String, String)        // page, title, SF Symbol
+    case nav(Page, String, String)
     case header(String)
     case session(Session)
-    case device(String, Bool, PeerInfo?)  // a helper computer's name, offline (lib/peer.ts), its update state (lib/self_update.ts)
-    case join(JoinRequest)                // a computer waiting for Approve (lib/join_requests.ts)
+    case device(String, Bool, PeerInfo?)
+    case join(JoinRequest)
+    case confirm(PendingConfirm)
 }
 
 final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     var onSelect: ((Page) -> Void)?
-    private let table = NSTableView()
+    var onClickSession: ((String) -> Void)?
+    private let table = SidebarTable()
     private var rows: [SideRow] = []
-    // Order of "Recent": a running session keeps its place; when it finishes it moves to the top.
-    // (Sorting by `activity` moved running sessions on every update.) ms since epoch.
     private var orderKey: [String: Double] = [:]
     private var lastState: [String: SessionState] = [:]
     private var selectedPage: Page = .home
     private var suppress = false
-    // Select mode: the user ticks sessions and closes them together (the "Select" button by "Recent").
-    private(set) var selecting = false
-    private(set) var checked: Set<String> = []
-    // AI tidy: the reason for each suggestion (shown under the name in select mode)
-    private var hints: [String: String] = [:]
-    // the sessions the AI ticked (not the user): only these are unticked when they start working
-    private var aiTicked: Set<String> = []
-    private var tidying = false
-    // join requests with an Approve / Ignore on the way (their buttons stay off until the state drops them)
+    private var sel = ScopedSelection()
+    private var selecting: Bool { sel.active }
+    private var scope: String { sel.scope }
+    private var checked: Set<String> { sel.checked }
+    private var hints: [String: String] { sel.hints }
+    private let tidyFollow = TidyFollow()
     private var deciding: Set<String> = []
-    private static let joinHeader = "Wants to Join"
+    private static let joinHeader = "Wants to join"
+    private static let confirmHeader = "Needs your confirmation"
     private let bar = NSView()
     private var barHeight: NSLayoutConstraint!
-    private let barLabel = label("", size: 11, color: .secondaryLabelColor)
+    private let barLabel = label("", .caption, color: .secondaryLabelColor)
     private lazy var closeBtn: NSButton = {
         let b = NSButton(title: "Close", target: self, action: #selector(closeChecked))
         b.bezelStyle = .rounded; b.controlSize = .small
         b.setAccessibilityIdentifier("sidebar.closeSelected")
         return b
     }()
-    // "Done" in the bar too: the one by "Recent" goes away when no session is left under that header
     private lazy var doneBtn: NSButton = {
         let b = NSButton(title: "Done", target: self, action: #selector(toggleSelecting))
         b.bezelStyle = .rounded; b.controlSize = .small
@@ -249,7 +283,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         table.dataSource = self
         table.delegate = self
         table.target = self
-        table.action = #selector(rowClicked)   // select mode ticks on a click (no row is selectable then)
+        table.action = #selector(rowClicked)
         table.menu = NSMenu()
         table.menu?.delegate = self
         scroll.documentView = table
@@ -258,9 +292,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         let web = Theme.web
         if web {
             root.wantsLayer = true
-            root.layer?.backgroundColor = Theme.side.cgColor   // paper, a little darker than the page
+            root.layer?.backgroundColor = Theme.side.cgColor
         }
-        let brand = label("Thoth", size: 13, weight: .semibold, color: web ? Theme.ink : .secondaryLabelColor)
+        let brand = label("Thoth", .body, weight: .semibold, color: web ? Theme.ink : .secondaryLabelColor)
         if web { brand.font = Theme.serif(21) }
         let mark = NSImageView(image: web ? Theme.mark(height: 20) : NSImage())
         mark.isHidden = !web
@@ -273,13 +307,12 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         newBtn.setAccessibilityIdentifier("sidebar.newSession")
         newBtn.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        // Settings: bottom left of the sidebar, always visible (user, 2026-11-15)
         let settingsBtn = NSButton(title: "Settings", image: Theme.icon("gearshape", "Settings")!, target: self, action: #selector(openSettings))
         settingsBtn.bezelStyle = .accessoryBarAction
         settingsBtn.isBordered = false
         settingsBtn.imagePosition = .imageLeading
         settingsBtn.imageHugsTitle = true
-        settingsBtn.font = .systemFont(ofSize: 13)
+        settingsBtn.font = Theme.font(.body)
         settingsBtn.contentTintColor = web ? Theme.ink : .secondaryLabelColor
         settingsBtn.setAccessibilityIdentifier("sidebar.settings")
         settingsBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -304,11 +337,12 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         ])
         NSLayoutConstraint.activate([
             brand.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            mark.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 80),
+            mark.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 116),
             mark.centerYAnchor.constraint(equalTo: brand.centerYAnchor, constant: 1),
             web ? brand.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 7)
-                : brand.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 82),
+                : brand.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 118),
             newBtn.centerYAnchor.constraint(equalTo: brand.centerYAnchor),
+            brand.trailingAnchor.constraint(lessThanOrEqualTo: newBtn.leadingAnchor, constant: -6),
             newBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             scroll.topAnchor.constraint(equalTo: root.topAnchor, constant: 44),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -322,43 +356,40 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     @objc private func newSession() { AppDelegate.shared.window.showNewSession() }
-    @objc private func openSettings() { SettingsWindowController.shared.present() }
+    @objc private func openSettings() { AppDelegate.shared.showSettings() }
 
-    // MARK: Select mode
+    @objc func toggleSelecting() { sel.stop(); reload() }
 
-    @objc func toggleSelecting() { setSelecting(!selecting) }
-
-    func setSelecting(_ on: Bool, checked ids: Set<String> = []) {
-        selecting = on
-        checked = on ? ids : []
-        if !on { hints = [:]; aiTicked = [] }
+    @objc private func groupSelect(_ sender: NSButton) {
+        sel.pressSelect(sender.identifier?.rawValue ?? "")
         reload()
     }
 
-    /// AI tidy: the server asks Claude which sessions are one-off tasks that are done; they are
-    /// ticked in select mode with the reason under each name. The user closes them with "Close N".
-    @objc func tidy() {
-        guard !tidying else { return }
-        tidying = true
+    private func tickable(_ s: Session) -> Bool { sel.tickable(device: s.device) }
+
+    private static func item(_ s: Session) -> ScopedSelection.Item {
+        .init(id: s.id, device: s.device, busy: s.sessionState == .working || s.sessionState == .needs, offline: s.isOffline)
+    }
+
+    @objc private func tidy(_ sender: NSButton) {
+        let s = sender.identifier?.rawValue ?? ""
+        guard !tidyFollow.busy(s) else { return }
+        tidyFollow.starting.insert(s)
         reload()
-        Backend.shared.send("tidy", [:], fail: { [weak self] msg in
-            self?.tidying = false; self?.reload(); Toast.show(msg)
+        Backend.shared.send("tidyStart", s.isEmpty ? [:] : ["device": s], fail: { [weak self] msg in
+            self?.tidyFollow.startFailed(s); self?.reload(); Toast.error(msg)
         }) { [weak self] json in
             guard let self else { return }
-            self.tidying = false
-            let list = json["sessions"] as? [[String: Any]] ?? []
-            var close: Set<String> = []
-            var hints: [String: String] = [:]
-            for d in list {
-                guard let id = d["id"] as? String else { continue }
-                if let r = d["reason"] as? String, !r.isEmpty { hints[id] = r }
-                if d["close"] as? Bool == true { close.insert(id) }
-            }
-            self.setSelecting(true, checked: close)
-            self.hints = hints
-            self.aiTicked = close
+            if let id = json["id"] as? String { self.tidyFollow.started(s, id: id) } else { self.tidyFollow.startFailed(s) }
             self.reload()
+            DispatchQueue.main.asyncAfter(deadline: .now() + TidyFollow.pendingSeconds + 1) { [weak self] in self?.reload() }
         }
+    }
+
+    private func followTidy() {
+        let r = tidyFollow.update(Backend.shared.tidy)
+        for e in r.errors { Toast.error(e) }
+        for j in r.apply where !selecting || scope == j.scope { sel.apply(j) }
     }
 
     @objc private func checkBox(_ sender: NSButton) {
@@ -366,24 +397,18 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         toggle(id)
     }
 
-    private func toggle(_ id: String) {
-        if checked.contains(id) { checked.remove(id) } else { checked.insert(id) }
-        aiTicked.remove(id)   // the user decided this one now
-        reload()
-    }
+    private func toggle(_ id: String) { sel.toggle(id); reload() }
 
     @objc private func checkAll() {
-        let ids = Set(Backend.shared.sessions.filter { !$0.isRemote }.map(\.id))   // a helper's session cannot be closed from here yet
-        checked = checked == ids ? [] : ids
-        aiTicked = []   // the user's choice now
+        sel.toggleAll(Set(Backend.shared.sessions.filter(tickable).map(\.id)))
         reload()
     }
 
-    /// Closes every ticked session (each one like "Close" in its menu: no confirmation, the
-    /// conversation is saved and can be resumed).
     @objc func closeChecked() {
-        for s in Backend.shared.sessions where checked.contains(s.id) { SessionMenu.close(s) }
-        setSelecting(false)
+        let all = Backend.shared.sessions
+        let ids = Set(sel.toClose(all.map(Self.item)))
+        let list = all.filter { ids.contains($0.id) }
+        if Closing.request(list, many: true) { sel.stop(); reload() }
     }
 
     private func updateBar() {
@@ -393,18 +418,13 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         barLabel.stringValue = n == 0 ? (hints.isEmpty ? "Tick sessions to close" : "AI: nothing to close") : "\(n) selected"
         closeBtn.title = n == 0 ? "Close" : "Close \(n)"
         closeBtn.isEnabled = n > 0
-        allBtn.title = checked.count == Backend.shared.sessions.filter({ !$0.isRemote }).count && n > 0 ? "None" : "All"
+        allBtn.title = checked.count == Backend.shared.sessions.filter(tickable).count && n > 0 ? "None" : "All"
     }
 
     func reload() {
         let sessions = Backend.shared.sessions
-        checked.formIntersection(sessions.map(\.id))  // a session that closed is no longer ticked
-        if selecting && sessions.isEmpty { selecting = false; hints = [:]; aiTicked = [] }   // nothing left to tick
-        // AI tidy ticked it, then it started working or asked for the user: untick it, so Close N never
-        // interrupts a turn the AI judged on an older snapshot (the check box hides the status dot)
-        // (only the AI's ticks: a session the user ticks by hand stays ticked)
-        for x in sessions where aiTicked.contains(x.id) && (x.sessionState == .working || x.sessionState == .needs) { checked.remove(x.id); aiTicked.remove(x.id) }
-        // this Mac's sessions under Needs You / Recent; each helper computer's under its own name
+        followTidy()
+        sel.reconcile(sessions.map(Self.item))
         let local = sessions.filter { !$0.isRemote }
         let needs = local.filter { $0.sessionState == .needs }
         var r: [SideRow] = [
@@ -412,20 +432,24 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             .nav(.sessions, "All Sessions", "square.grid.2x2"),
             .nav(.everywhere, "All Devices", "desktopcomputer"),
         ]
-        // a computer asked to join the cloud brain: right under the pages, before any session
         let joins = Backend.shared.joins
         deciding.formIntersection(joins.map(\.id))
         if !joins.isEmpty {
             r.append(.header(Self.joinHeader))
             r += joins.map { .join($0) }
         }
+        let confirms = Backend.shared.confirms.filter { !LocalAuth.shared.isHandling($0.id) }
+        if !confirms.isEmpty {
+            r.append(.header(Self.confirmHeader))
+            r += confirms.map { .confirm($0) }
+        }
         if !needs.isEmpty {
-            r.append(.header("Needs You"))
+            r.append(.header("Needs you"))
             r += needs.map { .session($0) }
         }
         for s in sessions {
             let state = s.sessionState
-            if orderKey[s.id] == nil { orderKey[s.id] = s.activity }   // first seen: its last activity
+            if orderKey[s.id] == nil { orderKey[s.id] = s.activity }
             else if lastState[s.id] == .working && state != .working { orderKey[s.id] = Date().timeIntervalSince1970 * 1000 }
             lastState[s.id] = state
         }
@@ -435,7 +459,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             r.append(.header("Recent"))
             r += rest.map { .session($0) }
         }
-        // every helper computer has a header (also one without sessions: it may need an update)
         let peers = Backend.shared.peers
         var devices: [String] = peers.map(\.device)
         for s in sessions { if let d = s.device, !devices.contains(d) { devices.append(d) } }
@@ -463,7 +486,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             }
         }
         suppress = true
-        // select mode: no row is highlighted (rows cannot be selected then)
         if selecting { table.deselectAll(nil) }
         else if let idx { table.selectRowIndexes([idx], byExtendingSelection: false) } else { table.deselectAll(nil) }
         suppress = false
@@ -481,9 +503,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch rows[row] {
         case .header: return 26
-        case .device(_, _, let peer): return peer?.showsUpdateButton == true ? 32 : 26   // room for the Update button
+        case .device(_, _, let peer): return peer?.showsUpdateButton == true ? 32 : 26
         case .nav: return 30
-        case .join: return 84
+        case .join(let j): return (j.digits ?? "").isEmpty ? 64 : 118
+        case .confirm: return 84
         case .session(let s): return (s.title?.isEmpty == false || (selecting && hints[s.id] != nil)) ? 44 : 30
         }
     }
@@ -492,8 +515,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         if case .header = rows[row] { return false }
         if case .device = rows[row] { return false }
         if case .join = rows[row] { return false }
-        // select mode: no row can be selected. A mouse click ticks through rowClicked; with VoiceOver the
-        // row's check box (a button) ticks; arrow keys do nothing, drags tick nothing.
+        if case .confirm = rows[row] { return false }
         if selecting { return false }
         return true
     }
@@ -504,7 +526,6 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case .nav(let p, _, _): v?.setAccessibilityIdentifier(navID(p))
         case .session(let s):
             v?.setAccessibilityIdentifier("session.\(s.name)")
-            // Table rows do not expose identifiers; a fixed label lets agents find them.
             v?.setAccessibilityLabel("\(s.name), \(s.sessionState.label)")
         case .header(let t): v?.setAccessibilityIdentifier("header.\(t)")
         case .device(let device, let off, let peer):
@@ -513,62 +534,66 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             v?.setAccessibilityLabel(note.map { "\(device), \($0)" } ?? device)
         case .join(let j):
             v?.setAccessibilityIdentifier("join.\(j.name)")
+        case .confirm(let p):
+            v?.setAccessibilityIdentifier("confirm.\(p.action)")
         }
         return v
     }
 
+    private func groupButtons(scope s: String, offline: Bool, count: Int) -> (NSButton, NSButton) {
+        let busy = tidyFollow.busy(s)
+        let older = !s.isEmpty && Backend.shared.peers.first { $0.device == s }?.tidy == false
+        let g = GroupButtons(scope: s, offline: offline, count: count, busy: busy, selecting: selecting, current: scope, older: older)
+        let device = s
+        let tb = NSButton(title: g.tidy, target: self, action: #selector(tidy(_:)))
+        tb.isEnabled = !busy && g.tidyDisabled.isEmpty
+        tb.toolTip = g.tidyDisabled.isEmpty ? "AI suggests which sessions to close (one-off tasks that are done)" : g.tidyDisabled
+        if s.isEmpty { tb.setAccessibilityIdentifier("sidebar.tidy") } else { tb.setAccessibilityIdentifier("sidebar.device.\(device).tidy") }
+        let b = NSButton(title: g.select, target: self, action: #selector(groupSelect(_:)))
+        b.isEnabled = g.disabled.isEmpty
+        if !g.disabled.isEmpty { b.toolTip = g.disabled }
+        if s.isEmpty { b.setAccessibilityIdentifier("sidebar.select") } else { b.setAccessibilityIdentifier("sidebar.device.\(device).select") }
+        for x in [tb, b] {
+            x.identifier = NSUserInterfaceItemIdentifier(s)
+            x.isBordered = false
+            x.font = Theme.font(.caption, .medium)
+            x.contentTintColor = x.isEnabled ? Theme.accent : .tertiaryLabelColor
+            x.translatesAutoresizingMaskIntoConstraints = false
+            x.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        return (tb, b)
+    }
+
     private var firstSessionHeader: String? {
-        // not "Wants to Join": Select / Tidy belong to the sessions
-        for r in rows { if case .header(let t) = r, t != Self.joinHeader { return t } }
+        for r in rows { if case .header(let t) = r, t != Self.joinHeader, t != Self.confirmHeader { return t } }
         return nil
     }
 
     private func cellView(_ row: Int) -> NSView? {
         switch rows[row] {
         case .header(let t):
-            let l = label(t, size: 11, weight: .semibold, color: .tertiaryLabelColor)
+            let l = Theme.sectionHeader(t)
             let v = NSView(); v.addSubview(l)
             NSLayoutConstraint.activate([l.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 8), l.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -4)])
-            // Select/Done and Tidy on the first session header ("Needs You" when every session needs you)
             if t == firstSessionHeader {
-                let tb = NSButton(title: tidying ? "Tidying…" : "Tidy", target: self, action: #selector(tidy))
-                tb.isBordered = false
-                tb.isEnabled = !tidying
-                tb.font = .systemFont(ofSize: 11, weight: .medium)
-                tb.contentTintColor = Theme.accent
-                tb.toolTip = "AI suggests which sessions to close (one-off tasks that are done)"
-                tb.setAccessibilityIdentifier("sidebar.tidy")
-                tb.translatesAutoresizingMaskIntoConstraints = false
-                v.addSubview(tb)
-                let b = NSButton(title: selecting ? "Done" : "Select", target: self, action: #selector(toggleSelecting))
-                b.isBordered = false
-                b.font = .systemFont(ofSize: 11, weight: .medium)
-                b.contentTintColor = Theme.accent
-                b.setAccessibilityIdentifier("sidebar.select")
-                b.translatesAutoresizingMaskIntoConstraints = false
-                v.addSubview(b)
+                let (tb, b) = groupButtons(scope: "", offline: false, count: Backend.shared.sessions.filter { !$0.isRemote }.count)
+                v.addSubview(tb); v.addSubview(b)
                 NSLayoutConstraint.activate([b.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8), b.firstBaselineAnchor.constraint(equalTo: l.firstBaselineAnchor),
                                              tb.trailingAnchor.constraint(equalTo: b.leadingAnchor, constant: -10), tb.firstBaselineAnchor.constraint(equalTo: l.firstBaselineAnchor)])
             }
             return v
         case .device(let d, let off, let peer):
-            // a helper computer: its name and a status dot (green online, hollow offline); grey with "offline" when it does not answer; "update needed"
-            // (orange) when it runs an older Thoth, "updating…", or "update failed" (red, the error as tooltip).
-            // An older helper that is online gets an "Update" button on the right ("Retry" after a failure);
-            // during an update a spinner stands there instead.
             let img = NSImageView(image: Theme.icon("desktopcomputer", d)!)
             img.contentTintColor = off ? .tertiaryLabelColor : .secondaryLabelColor
             img.translatesAutoresizingMaskIntoConstraints = false
             let note = peer?.note ?? (off ? "offline" : nil)
             let color: NSColor = peer?.update == "failed" ? Theme.red : peer?.update == "needed" ? .systemOrange : .tertiaryLabelColor
-            let l = label(note.map { "\(d) · \($0)" } ?? d, size: 11, weight: .semibold, color: color)
+            let l = label(note.map { "\(d) · \($0)" } ?? d, .caption, weight: .semibold, color: color)
             l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             if let peer, peer.canUpdate {
                 let why = peer.error.flatMap { $0.isEmpty ? nil : $0 + "\n" } ?? ""
-                l.toolTip = why + (peer.online ? "This computer runs an older Thoth than this Mac." : "Offline: update it when it is back.")
+                l.toolTip = why + (peer.online ? "This computer runs an older Thoth than this Mac." : "Offline: Update sends it when it is back.")
             }
-            // the status dot right of the name, as the session rows' dot: green online, hollow offline
-            // (public/helper_update.ts deviceDot)
             let device = d
             let dot = StatusDot(); dot.state = off ? .stopped : .idle
             dot.toolTip = off ? "Offline" : "Online"
@@ -586,12 +611,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             var right: NSView?
             if let peer, peer.showsUpdateButton {
                 let b = NSButton(title: peer.update == "failed" ? "Retry" : "Update", target: self, action: #selector(updateDeviceButton(_:)))
-                // a filled orange (red: Retry) button with white text: a grey bezel was easy to miss
                 b.isBordered = false
                 b.wantsLayer = true
                 b.layer?.backgroundColor = (peer.update == "failed" ? Theme.red : NSColor.systemOrange).cgColor
                 b.layer?.cornerRadius = 5
-                b.attributedTitle = NSAttributedString(string: b.title, attributes: [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 11, weight: .semibold)])
+                b.attributedTitle = NSAttributedString(string: b.title, attributes: [.foregroundColor: NSColor.white, .font: Theme.font(.caption, .semibold)])
                 b.image = Theme.icon("arrow.down.circle.fill", "Update")
                 b.contentTintColor = .white
                 b.imagePosition = .imageLeading
@@ -599,7 +623,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 b.widthAnchor.constraint(equalToConstant: b.intrinsicContentSize.width + 16).isActive = true
                 b.heightAnchor.constraint(equalToConstant: 20).isActive = true
                 b.identifier = NSUserInterfaceItemIdentifier(d)
-                b.toolTip = "Send this Mac's Thoth to \(d): it installs it and restarts (about 20 seconds)"
+                b.toolTip = "Send this Mac's Thoth to \(d): it installs it and restarts; its sessions keep running"
                 b.setAccessibilityIdentifier("sidebar.device.\(device).updateButton")
                 right = b
             } else if peer?.update == "updating" {
@@ -610,25 +634,34 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
                 sp.setAccessibilityIdentifier("sidebar.device.\(device).updating")
                 right = sp
             }
+            let (tb, sb) = groupButtons(scope: d, offline: off, count: Backend.shared.sessions.filter { $0.device == d }.count)
+            v.addSubview(tb); v.addSubview(sb)
+            NSLayoutConstraint.activate([
+                tb.trailingAnchor.constraint(equalTo: sb.leadingAnchor, constant: -10), tb.centerYAnchor.constraint(equalTo: l.centerYAnchor),
+                sb.centerYAnchor.constraint(equalTo: l.centerYAnchor),
+                dot.trailingAnchor.constraint(lessThanOrEqualTo: tb.leadingAnchor, constant: -6),
+            ])
             if let right {
                 right.translatesAutoresizingMaskIntoConstraints = false
                 v.addSubview(right)
                 NSLayoutConstraint.activate([
                     right.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8), right.centerYAnchor.constraint(equalTo: v.centerYAnchor),
-                    dot.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -6),
+                    sb.trailingAnchor.constraint(equalTo: right.leadingAnchor, constant: -8),
                 ])
             } else {
-                dot.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -8).isActive = true
+                sb.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8).isActive = true
             }
             return v
         case .join(let j):
             return joinCell(j)
+        case .confirm(let p):
+            return confirmCell(p)
         case .nav(_, let title, let symbol):
             let v = NSTableCellView()
             let img = NSImageView(image: Theme.icon(symbol, title)!)
             img.contentTintColor = Theme.accent
             img.translatesAutoresizingMaskIntoConstraints = false
-            let l = label(title, size: 13, weight: .medium)
+            let l = label(title, .body, weight: .medium)
             v.addSubview(img); v.addSubview(l)
             NSLayoutConstraint.activate([
                 img.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6), img.centerYAnchor.constraint(equalTo: v.centerYAnchor),
@@ -640,7 +673,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case .session(let s):
             let v = NSTableCellView()
             let dot: NSView
-            if selecting && !s.isRemote {
+            if selecting && tickable(s) {
                 let cb = NSButton(checkboxWithTitle: "", target: self, action: #selector(checkBox(_:)))
                 cb.state = checked.contains(s.id) ? .on : .off
                 cb.identifier = NSUserInterfaceItemIdentifier(s.id)
@@ -650,8 +683,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             } else {
                 let d = StatusDot(); d.state = s.sessionState; dot = d
             }
-            let name = label(s.name, size: 13, weight: .medium)
-            let time = label(s.sessionState == .needs ? "Needs you" : ago(s.activity), size: 11, color: s.sessionState == .needs ? Theme.red : .tertiaryLabelColor)
+            let name = label(s.name, .body, weight: .medium)
+            let time = label(s.sessionState == .needs ? "Needs you" : ago(s.activity), .caption, color: s.sessionState == .needs ? Theme.red : .tertiaryLabelColor)
             time.setContentCompressionResistancePriority(.required, for: .horizontal)
             v.addSubview(dot); v.addSubview(name); v.addSubview(time)
             var cons = [
@@ -672,7 +705,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             }
             let hint = selecting ? hints[s.id] : nil
             if let t = hint ?? s.title, !t.isEmpty {
-                let sub = label(t, size: 11, color: hint != nil ? (checked.contains(s.id) ? Theme.red : Theme.green) : .secondaryLabelColor)
+                let sub = label(t, .caption, color: Theme.Text.secondary)
                 v.addSubview(sub)
                 cons += [
                     name.topAnchor.constraint(equalTo: v.topAnchor, constant: 5),
@@ -686,14 +719,11 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             }
             NSLayoutConstraint.activate(cons)
             v.toolTip = s.device.map { "\($0): \(s.folder)" } ?? shortPath(s.folder)
-            // a helper computer that does not answer: its sessions grey
             if s.isOffline { v.alphaValue = 0.45 }
             return v
         }
     }
 
-    /// "<name> wants to join": the name, the system, Approve and Ignore (the setup page's decide path,
-    /// POST /api/setupCloudDevice). The row goes when the next state message no longer has it.
     private func joinCell(_ j: JoinRequest) -> NSView {
         let v = NSView()
         v.wantsLayer = true
@@ -702,20 +732,25 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         let icon = NSImageView(image: Theme.icon("desktopcomputer", j.system)!)
         icon.contentTintColor = Theme.accent
         icon.translatesAutoresizingMaskIntoConstraints = false
-        let name = label(j.name, size: 13, weight: .medium)
+        let name = label(j.name, .body, weight: .medium)
         name.lineBreakMode = .byTruncatingTail
-        // the system, host, time asked and "Approve only a computer you set up yourself." (server text)
-        let sub = label(j.notice ?? j.system, size: 11, color: .secondaryLabelColor, lines: 2)
+        let sub = label(j.detail ?? j.system, .caption, color: .secondaryLabelColor)
+        sub.lineBreakMode = .byTruncatingTail
+        let digits = label(j.digits ?? "", .body)
+        digits.font = .monospacedSystemFont(ofSize: 17, weight: .semibold)
+        digits.setAccessibilityIdentifier("join.digits.\(j.name)")
+        let confirm = label((j.digits ?? "").isEmpty ? "" : "Approve only if this computer shows the same digits.",
+                            .caption, color: .secondaryLabelColor, lines: 2)
         let busy = deciding.contains(j.id)
         let approve = ActionButton("Approve", prominent: true) { [weak self] in self?.decide(j, "approve") }
         let ignore = ActionButton("Ignore") { [weak self] in self?.decide(j, "ignore") }
-        for b in [approve, ignore] { b.controlSize = .small; b.font = .systemFont(ofSize: 11); b.isEnabled = !busy }
+        for b in [approve, ignore] { b.controlSize = .small; b.font = Theme.font(.caption); b.isEnabled = !busy }
         approve.setAccessibilityIdentifier("join.approve.\(j.name)")
         ignore.setAccessibilityIdentifier("join.ignore.\(j.name)")
         approve.toolTip = "Let \(j.name) send its sessions to your brain"
-        ignore.toolTip = "Do not let \(j.name) join (you can Unignore it in File > Set Up Devices…)"
-        for x in [icon, name, sub] as [NSView] { x.translatesAutoresizingMaskIntoConstraints = false }
-        [icon, name, sub, approve, ignore].forEach { v.addSubview($0) }
+        ignore.toolTip = "Do not let \(j.name) join (you can Unignore it in Settings > Change the brain…)"
+        for x in [icon, name, sub, digits, confirm] as [NSView] { x.translatesAutoresizingMaskIntoConstraints = false }
+        [icon, name, sub, digits, confirm, approve, ignore].forEach { v.addSubview($0) }
         v.setAccessibilityElement(true)
         v.setAccessibilityRole(.group)
         v.setAccessibilityLabel(j.title)
@@ -730,22 +765,64 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             sub.leadingAnchor.constraint(equalTo: name.leadingAnchor),
             sub.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 1),
             sub.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -8),
+            digits.leadingAnchor.constraint(equalTo: name.leadingAnchor),
+            digits.topAnchor.constraint(equalTo: sub.bottomAnchor, constant: 3),
+            confirm.leadingAnchor.constraint(equalTo: name.leadingAnchor),
+            confirm.topAnchor.constraint(equalTo: digits.bottomAnchor, constant: 0),
+            confirm.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -8),
             approve.leadingAnchor.constraint(equalTo: name.leadingAnchor),
             approve.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -6),
             ignore.leadingAnchor.constraint(equalTo: approve.trailingAnchor, constant: 6),
             ignore.centerYAnchor.constraint(equalTo: approve.centerYAnchor),
         ])
-        sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for x in [sub, confirm] { x.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+        return v
+    }
+
+    private func confirmCell(_ p: PendingConfirm) -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.cornerRadius = 6
+        v.layer?.backgroundColor = Theme.accent.withAlphaComponent(0.10).cgColor
+        let what = label("Asked by a session or script: \(p.label)", .caption, lines: 3)
+        let confirm = ActionButton("Confirm…", prominent: true) { [weak self] in
+            LocalAuth.shared.confirm(p, done: { _ in Toast.show("Done: \(p.label)") }, fail: { message in
+                if message.hasPrefix("Not confirmed") { Toast.show(message) } else { Toast.error(message) }
+            })
+            self?.reload()
+        }
+        let cancel = ActionButton("Cancel") { [weak self] in
+            LocalAuth.shared.cancel(p)
+            self?.reload()
+        }
+        for b in [confirm, cancel] { b.controlSize = .small; b.font = Theme.font(.caption) }
+        confirm.setAccessibilityIdentifier("confirm.ok.\(p.action)")
+        cancel.setAccessibilityIdentifier("confirm.cancel.\(p.action)")
+        confirm.toolTip = "Touch ID or your password, then Thoth will \(p.label)"
+        for x in [what, confirm, cancel] as [NSView] { x.translatesAutoresizingMaskIntoConstraints = false; v.addSubview(x) }
+        v.setAccessibilityElement(true)
+        v.setAccessibilityRole(.group)
+        v.setAccessibilityLabel("Needs your confirmation: \(p.label)")
+        NSLayoutConstraint.activate([
+            what.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 8),
+            what.topAnchor.constraint(equalTo: v.topAnchor, constant: 6),
+            what.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -8),
+            confirm.leadingAnchor.constraint(equalTo: what.leadingAnchor),
+            confirm.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -6),
+            cancel.leadingAnchor.constraint(equalTo: confirm.trailingAnchor, constant: 6),
+            cancel.centerYAnchor.constraint(equalTo: confirm.centerYAnchor),
+        ])
+        what.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return v
     }
 
     private func decide(_ j: JoinRequest, _ decision: String) {
-        deciding.insert(j.id)
+        guard deciding.insert(j.id).inserted else { return }
         reload()
-        Backend.shared.send("setupCloudDevice", ["id": j.id, "decision": decision], fail: { [weak self] message in
+        Backend.shared.send("setupCloudDevice", ["id": j.id, "decision": decision, "digits": j.digits ?? ""], fail: { [weak self] message in
             self?.deciding.remove(j.id)
             self?.reload()
-            Toast.show(message)
+            Toast.error(message)
         }, done: { _ in
             Toast.show(decision == "approve" ? "\(j.name) can join now" : "\(j.name) is ignored")
         })
@@ -758,25 +835,28 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case .session(let s): rv.setAccessibilityIdentifier("session.\(s.name)")
         case .header(let t): rv.setAccessibilityIdentifier("header.\(t)")
         case .device(let device, _, _): rv.setAccessibilityIdentifier("sidebar.device.\(device)")
-        case .join: break   // the cell has join.<name>
+        case .join, .confirm: break
         }
         return rv
     }
 
-    /// Select mode: a click on a session row (also the open session's) ticks or unticks it.
     @objc private func rowClicked() {
         let row = table.clickedRow
-        guard selecting, row >= 0, row < rows.count, case .session(let s) = rows[row], !s.isRemote else { return }
-        toggle(s.id)
+        guard row >= 0, row < rows.count, case .session(let s) = rows[row] else { return }
+        if selecting {
+            if tickable(s) { toggle(s.id) }
+            return
+        }
+        DispatchQueue.main.async { [weak self] in self?.onClickSession?(s.id) }
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !suppress, table.selectedRow >= 0 else { return }
-        if selecting { return }   // rows cannot be selected in select mode (shouldSelectRow)
+        if selecting { return }
         switch rows[table.selectedRow] {
         case .nav(let p, _, _): selectedPage = p; onSelect?(p)
         case .session(let s): selectedPage = .session(s.id); onSelect?(.session(s.id))
-        case .header, .device, .join: break
+        case .header, .device, .join, .confirm: break
         }
     }
 }
@@ -785,13 +865,19 @@ extension SidebarViewController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let row = table.clickedRow
-        // a helper computer's header: "Update <device>" when it runs an older Thoth (lib/self_update.ts)
         if row >= 0, case .device(let device, _, let peer) = rows[row] {
             let item = NSMenuItem(title: "Update \(device)", action: peer?.showsUpdateButton == true ? #selector(updateDevice(_:)) : nil, keyEquivalent: "")
             item.target = self
             item.representedObject = device
             item.setAccessibilityIdentifier("sidebar.device.\(device).update")
             menu.addItem(item)
+            let many = PeerInfo.updateAllCount(Backend.shared.peers)
+            if many > 0 {
+                let all = NSMenuItem(title: "Update All (\(many))", action: #selector(updateAll(_:)), keyEquivalent: "")
+                all.target = self
+                all.setAccessibilityIdentifier("sidebar.device.updateAll")
+                menu.addItem(all)
+            }
             return
         }
         guard row >= 0, case .session(let s) = rows[row] else { return }
@@ -802,36 +888,33 @@ extension SidebarViewController: NSMenuDelegate {
 }
 
 extension SidebarViewController {
-    /// "Update <device>": the server sends this Mac's Thoth to the helper; the header shows
-    /// "updating…" until the helper is back with the new build (or "update failed").
     @objc func updateDevice(_ sender: NSMenuItem) {
         guard let d = sender.representedObject as? String else { return }
         Backend.shared.post("updateHelper", ["device": d, "updateId": SessionMenu.newFetchId()])
     }
 
-    /// The "Update" / "Retry" button on the helper's header: the same as the menu item.
+    @objc func updateAll(_ sender: NSMenuItem) {
+        Backend.shared.post("updateAll", [:])
+    }
+
     @objc func updateDeviceButton(_ sender: NSButton) {
         guard let d = sender.identifier?.rawValue else { return }
-        sender.isEnabled = false   // one click (dimmed: its colors are on the layer);
+        sender.isEnabled = false
         sender.alphaValue = 0.5
-        // the header shows "updating…" at the next state message
         Backend.shared.post("updateHelper", ["device": d, "updateId": SessionMenu.newFetchId()])
     }
 }
 
-/// Accessibility identifier of a sidebar navigation row.
 func navID(_ p: Page) -> String {
     switch p {
     case .home: return "nav.home"
     case .sessions: return "nav.sessions"
     case .everywhere: return "nav.everywhere"
+    case .settings, .setup: return "nav.settings"
     case .session(let id): return "nav.session.\(id)"
     }
 }
 
-/// The page the window showed last, saved on every change. After a crash or a force quit the app
-/// opens on the same page and the same session. A session is saved with its transcript id too, so
-/// it is found again when tmux restarted and gave it a new window id.
 enum LastPage {
     private static let key = "lastPage"
 
@@ -841,6 +924,7 @@ enum LastPage {
         case .home: v = ["page": "home"]
         case .sessions: v = ["page": "sessions"]
         case .everywhere: v = ["page": "everywhere"]
+        case .settings, .setup: v = ["page": "settings"]
         case .session(let id):
             let known = Backend.shared.session(id)?.sid ?? ""
             v = ["page": "session", "id": id, "sid": !known.isEmpty ? known : (saved["id"] == id ? saved["sid"] ?? "" : "")]
@@ -855,13 +939,13 @@ enum LastPage {
         switch v["page"] {
         case "sessions": return .sessions
         case "everywhere": return .everywhere
+        case "settings": return .settings
         case "session": if let id = v["id"], id.hasPrefix("@") { return .session(id) }
         default: break
         }
         return .home
     }
 
-    /// The transcript id saved with window `id`, if the saved page is that window.
     static func savedSid(_ id: String) -> String? {
         let v = saved
         guard v["id"] == id, let sid = v["sid"], !sid.isEmpty else { return nil }

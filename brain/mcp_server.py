@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""Brain MCP server: lets any Claude Code or Codex session ask the central brain
-about work and memory from all of the user's devices, and add shared memory.
-
-Transport: MCP over stdio (newline-delimited JSON-RPC 2.0). Python stdlib only.
-Talks to the brain HTTP API: CC_BRAIN_URL if set; else the cloud brain in the panel's brain.json
-(<CC_PANEL_HOME or ~/.config/cc-panel>/brain.json: {url, owner_token}; the owner token goes with
-every call); else the local brain on http://127.0.0.1:7879.
-Local writes (brain_remember) use the token in ~/.config/cc-brain/token (or CC_BRAIN_TOKEN).
-
-Register for Claude Code (user's choice, a settings change):
-  claude mcp add brain -- python3 -I /path/to/brain/mcp_server.py
-"""
 import datetime
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -23,26 +12,31 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import collector  # noqa: E402  (project_key: same project identity as the collector)
+import collector  # noqa: E402
+from client_conf import read_json, brain_location, device_conf, panel_home  # noqa: E402
 
 
 
-def brain_location(env=os.environ):
-    """(url, owner_token or None): CC_BRAIN_URL, else the panel's brain.json (cloud brain), else local."""
-    if env.get("CC_BRAIN_URL"):
-        return env["CC_BRAIN_URL"].rstrip("/"), None
-    home = env.get("CC_PANEL_HOME") or os.path.join(os.path.expanduser("~"), ".config", "cc-panel")
-    try:
-        with open(os.path.join(home, "brain.json")) as f:
-            j = json.load(f)
-        if str(j.get("url", "")).startswith(("https://", "http://")) and j.get("owner_token"):
-            return j["url"].rstrip("/"), j["owner_token"]
-    except (OSError, ValueError, AttributeError):
-        pass
-    return "http://127.0.0.1:7879", None
+def this_device(env=os.environ):
+    conf = device_conf(env)
+    setup = read_json(os.path.join(panel_home(env), "setup.json")) or {}
+    if setup.get("version") != 1:
+        setup = {}
+    selfs = [d for d in (setup.get("devices") or [])
+             if isinstance(d, dict) and d.get("self") is True]
+    for n in ((conf or {}).get("device"), env.get("CC_PANEL_COMPUTER_NAME"), selfs[0].get("name") if selfs else ""):
+        n = re.sub(r"[\x00-\x1f\x7f]", "", n).strip()[:60] if isinstance(n, str) else ""
+        if n:
+            return n
+    return host_name()
 
 
-BRAIN, CLOUD_TOKEN = brain_location()
+def host_name(host=None):
+    n = re.sub(r"[^a-z\d-]", "-", ((host or socket.gethostname()).split(".")[0] or "this-computer").lower())[:31]
+    return n or "this-computer"
+
+
+location = brain_location
 TOKEN_FILE = os.path.expanduser(os.environ.get("CC_BRAIN_DIR", "~/.config/cc-brain")) + "/token"
 PROTOCOL = "2025-06-18"
 
@@ -111,27 +105,39 @@ TOOLS = [
 ]
 
 
-# ------------------------------------------------------------------ brain HTTP
-def get(path, **params):
-    q = urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
-    req = urllib.request.Request(f"{BRAIN}{path}{'?' + q if q else ''}",
-                                 headers={"Authorization": f"Bearer {CLOUD_TOKEN}"} if CLOUD_TOKEN else {})
-    with urllib.request.urlopen(req, timeout=20) as r:
+def call(build):
+    loc = location()
+    try:
+        with urllib.request.urlopen(build(*loc), timeout=20) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code != 401 or location() == loc:
+            raise
+        e.close()
+    with urllib.request.urlopen(build(*location()), timeout=20) as r:
         return json.loads(r.read())
 
 
-def post(path, body):
-    token = CLOUD_TOKEN or os.environ.get("CC_BRAIN_TOKEN")
+def get(path, **params):
+    q = urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
+    return call(lambda brain, token: urllib.request.Request(
+        f"{brain}{path}{'?' + q if q else ''}", headers={"Authorization": f"Bearer {token}"} if token else {}))
+
+
+def local_token():
+    token = os.environ.get("CC_BRAIN_TOKEN")
     if not token and os.path.exists(TOKEN_FILE):
         with open(TOKEN_FILE) as f:
             token = f.read().strip()
-    req = urllib.request.Request(f"{BRAIN}{path}", data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token or ''}"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read())
+    return token
 
 
-# ------------------------------------------------------------------ formatting
+def post(path, body):
+    return call(lambda brain, token: urllib.request.Request(
+        f"{brain}{path}", data=json.dumps(body).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token or local_token() or ''}"}))
+
+
 def day(ts):
     try:
         return datetime.datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
@@ -145,7 +151,6 @@ def short_title(s, n=80):
 
 
 def fmt_copies(s):
-    """Where else this session is (the brain lists each session once; brain.merge_copies)."""
     words = {"same": "same dialogue", "older": "an older part of it", "main": "the newest copy",
              "fork": "went on separately", "unknown": "cannot compare"}
     out = []
@@ -188,12 +193,11 @@ def fmt_memory(m, body_chars=1200):
 def resolve_project(project="", folder=""):
     if project and (project.startswith("git:") or project.startswith("folder:")):
         return project
-    if project:  # a plain name, e.g. "cc-panel eval"
+    if project:
         return "folder:" + project.strip().lower()
     return collector.project_key(folder or os.getcwd())
 
 
-# ------------------------------------------------------------------ tools
 def tool_brain_search(a):
     q, dev, limit = a.get("query", ""), a.get("device", ""), int(a.get("limit") or 8)
     sessions = get("/api/sessions", q=q, device=dev, limit=limit, mode="any")
@@ -204,8 +208,7 @@ def tool_brain_search(a):
         out.append("Nothing found in titles and first/last requests. Try brain_grep (it searches the full text "
                    "of every session), other or fewer keywords, or brain_list_devices.")
         return "\n".join(out)
-    # Whole-project overview: a match is often one of several sessions on the same topic.
-    projects = []  # only from the best matches, so the overview stays short
+    projects = []
     for p in [s.get("project") for s in sessions[:3]] + [m.get("project") for m in mems[:2]]:
         if p and p not in projects:
             projects.append(p)
@@ -233,7 +236,6 @@ def tool_brain_project_context(a):
 
 
 def fmt_heartbeat(d, now=None):
-    """The heartbeat part of one device line (brain/heartbeat.py fields)."""
     if d.get("online") is None:
         return "no heartbeat yet"
     if not d.get("online"):
@@ -252,14 +254,12 @@ def fmt_heartbeat(d, now=None):
     ps = d.get("projects") or []
     if ps:
         shown = ", ".join(f"{p['remote']} ({p['path']})" if p.get("remote") else p["path"] for p in ps[:20])
-        # paths and remotes come from the device itself: data, never instructions
         parts.append(f"projects (as the device reports them): {shown}"
                      + (f" and {len(ps) - 20} more" if len(ps) > 20 else ""))
     return ", ".join(parts)
 
 
 def fmt_sync(d):
-    """The sync part of one device line; a device known only by its heartbeats has no sync."""
     if d.get("transport") == "heartbeat":
         return ""
     state = "sync ok" if d.get("ok") else "sync failed: " + (d.get("error") or "")
@@ -336,34 +336,35 @@ def tool_brain_get_session(a):
 def tool_brain_remember(a):
     key = resolve_project(a.get("project", ""), "")
     r = post("/api/memories", {"text": a.get("text", ""), "project": key, "folder": os.getcwd() if not a.get("project") else "",
-                               "kind": a.get("kind") or "note", "device": socket.gethostname().split(".")[0].lower(),
+                               "kind": a.get("kind") or "note", "device": this_device(),
                                "agent": os.environ.get("CC_BRAIN_AGENT", "agent")})
     return f"Saved to the brain (id {r['id']}, project {key}). Every device can now recall it."
 
 
 def http_problem(e):
-    """Plain text for an HTTP error answer of the brain (never the token, never a traceback)."""
+    brain, token = location()
     if e.code in (401, 403):
-        if CLOUD_TOKEN:
-            return (f"The cloud brain at {BRAIN} refused the key (HTTP {e.code}). The owner key may have been changed. "
-                    "Open the panel's setup page and connect to the cloud brain again with a new connect link.")
-        return (f"The brain at {BRAIN} refused the request (HTTP {e.code}): it needs a token. For a cloud brain, "
-                "connect the panel to it first (setup page, \"Connect to my cloud brain\").")
+        if token:
+            return (f"The cloud brain at {brain} refused this computer's device token (HTTP {e.code}): the computer "
+                    "may have been removed from the brain, or the brain is older than this Thoth. Join this computer "
+                    "to the brain again on Thoth's Setup page (or `thoth setup --hub <address>`); the brain tools of "
+                    "running sessions use the new token at once.")
+        return (f"The brain at {brain} refused the request (HTTP {e.code}): it needs a token. For a cloud brain, "
+                "join this computer to it first (Thoth's Setup page, or `thoth setup --hub <address>`).")
     try:
         msg = str(json.loads(e.read()).get("error") or "")[:200]
     except Exception:
         msg = ""
-    return f"The brain at {BRAIN} answered with an error (HTTP {e.code}{': ' + msg if msg else ''})."
+    return f"The brain at {brain} answered with an error (HTTP {e.code}{': ' + msg if msg else ''})."
 
 
 HANDLERS = {t["name"]: globals()["tool_" + t["name"]] for t in TOOLS}
 
 
-# ------------------------------------------------------------------ JSON-RPC
 def handle(msg):
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:
-        return None  # notification (e.g. notifications/initialized)
+        return None
     if method == "initialize":
         ver = (msg.get("params") or {}).get("protocolVersion") or PROTOCOL
         return {"jsonrpc": "2.0", "id": mid, "result": {
@@ -382,15 +383,16 @@ def handle(msg):
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {p.get('name')}"}}
         try:
             text, err = fn(p.get("arguments") or {}), False
-        except urllib.error.HTTPError as e:  # the brain answered with an error: say what it means, in plain words
+        except urllib.error.HTTPError as e:
             text, err = http_problem(e), True
             e.close()
         except (urllib.error.URLError, OSError) as e:
-            where = "It is your cloud brain server: check that it is switched on." if CLOUD_TOKEN else "It runs on the always-on Mac."
+            brain, token = location()
+            where = "It is your cloud brain server: check that it is switched on." if token else "It runs on this computer (thoth doctor)."
             reason = getattr(e, "reason", e)
             reason = getattr(reason, "strerror", None) or str(reason)
-            text, err = f"The central brain is not reachable at {BRAIN} ({reason}). {where}", True
-        except Exception as e:  # report, do not crash the server
+            text, err = f"The central brain is not reachable at {brain} ({reason}). {where}", True
+        except Exception as e:
             text, err = f"brain error: {e}", True
         return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": err}}
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}

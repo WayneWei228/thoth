@@ -1,9 +1,3 @@
-// The remote listeners for a remote client.
-// One TCP listener per address. The first byte of a connection picks the protocol:
-//  - 0x16 (a TLS handshake) → TLS with this install's self-signed certificate (lib/remote.ts loadCert)
-//  - anything else → plain HTTP, but ONLY on a Tailscale address (`plain: true`; WireGuard encrypts
-//    it). A LAN address never serves plain HTTP: the token would cross the Wi-Fi in clear text.
-// `connect(stream)` feeds any other byte stream (e.g. a relay tunnel) into the same TLS server.
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -36,8 +30,8 @@ export function createRemoteListeners({
   log = () => {},
   idleMs = 10_000,
 }: RemoteListenerOptions): RemoteListeners {
-  const servers = new Map<string, { srv: net.Server; plain: boolean }>(); // ip → { srv, plain }
-  const open = new Set<Duplex>(); // the connections that are open now (closeAll ends them)
+  const servers = new Map<string, { srv: net.Server; plain: boolean }>();
+  const open = new Set<Duplex>();
   let tlsServer: https.Server | null = null,
     certPem = '';
   const plainServer = http.createServer(handler);
@@ -54,9 +48,7 @@ export function createRemoteListeners({
       tlsServer.on('tlsClientError', (_e, s) => {
         try {
           s.destroy();
-        } catch {
-          /* gone */
-        }
+        } catch {}
       });
     }
   }
@@ -65,7 +57,6 @@ export function createRemoteListeners({
     open.add(sock);
     sock.on('close', () => open.delete(sock));
     sock.on('error', () => {});
-    // a connection that sends nothing is closed (no idle slots for scanners)
     sock.setTimeout(idleMs, () => sock.destroy());
     sock.once('data', (b: Buffer) => {
       sock.setTimeout(0);
@@ -81,8 +72,6 @@ export function createRemoteListeners({
     });
   }
 
-  /** Open listeners for `plan` ([{ ip, plain }]) on `port`; close the others. Resolves when the new
-   * listeners are listening (or failed). */
   function sync(plan: ListenPlanEntry[], port: number): Promise<unknown[]> {
     const started: Promise<void>[] = [];
     const want = new Map(plan.map((p) => [p.ip, p]));
@@ -117,8 +106,6 @@ export function createRemoteListeners({
     return Promise.all(started);
   }
 
-  /** Remote access off: no new connections, and the open ones (requests, WebSockets, relay
-   * tunnels) end now. A phone that is connected must not stay in after "off". */
   function closeAll(): void {
     for (const [ip, s] of servers) {
       s.srv.close();
@@ -127,9 +114,6 @@ export function createRemoteListeners({
     dropConnections();
   }
 
-  /** The pairing token or the certificate changed: every open connection ends now (requests,
-   * WebSockets, relay tunnels), so a phone that holds the old ones is shut out. The listeners stay:
-   * a phone with the new pairing link connects at once. Returns how many connections it ended. */
   function dropConnections(): number {
     const n = open.size;
     for (const sock of open) sock.destroy();
@@ -137,7 +121,6 @@ export function createRemoteListeners({
     return n;
   }
 
-  /** A byte stream from elsewhere (a relay tunnel): TLS only, never plain HTTP, never "local". */
   function connect(stream: Duplex): boolean {
     if (!tlsServer) {
       stream.destroy();

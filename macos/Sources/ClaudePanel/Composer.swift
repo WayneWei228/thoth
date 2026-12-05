@@ -2,8 +2,6 @@ import AppKit
 import UniformTypeIdentifiers
 import QuickLookThumbnailing
 
-/// Where pasted and dropped images are stored. Their paths go into the message;
-/// Claude Code reads image files by path, and the chat view shows files from here.
 enum Attachments {
     static let dir: URL = {
         let u = URL(fileURLWithPath: Instance.home).appendingPathComponent("attachments")
@@ -11,7 +9,6 @@ enum Attachments {
         return u
     }()
     static let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic"]
-    /// Documents Claude Code can read by path (same list as the server's ATTACH_EXT).
     static let docExts: Set<String> = ["pdf", "txt", "md", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "htm", "log", "ipynb",
                                        "py", "js", "ts", "swift", "java", "go", "rs", "c", "cpp", "h", "rb", "sh", "sql"]
     static var allExts: Set<String> { imageExts.union(docExts) }
@@ -21,8 +18,6 @@ enum Attachments {
         dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(6)).\(ext)")
     }
 
-    /// Copy an image or document into the attachments folder (the original is not
-    /// touched). The copy keeps the file name, so Claude and the chat show it.
     static func importFile(_ url: URL) -> URL? {
         let ext = url.pathExtension.lowercased()
         guard allExts.contains(ext) else { return nil }
@@ -33,7 +28,6 @@ enum Attachments {
         do { try FileManager.default.copyItem(at: url, to: dst); return dst } catch { return nil }
     }
 
-    /// Save raw image data (a screenshot on the pasteboard) as PNG.
     static func importImage(_ image: NSImage) -> URL? {
         guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { return nil }
@@ -41,11 +35,9 @@ enum Attachments {
         do { try png.write(to: dst); return dst } catch { return nil }
     }
 
-    /// Attachments on a pasteboard, following the Claude app's rule: files are
-    /// attached; image data is attached when there is no text to paste.
     static func images(from pb: NSPasteboard) -> [URL] {
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            let files = urls.filter { allExts.contains($0.pathExtension.lowercased()) }
+            let files = urls.filter { AttachNote.attachable($0, allowed: allExts) }
             if !files.isEmpty { return files.compactMap(importFile) }
         }
         let hasText = (pb.string(forType: .string)?.isEmpty == false)
@@ -55,19 +47,23 @@ enum Attachments {
         }
         return []
     }
+
+    @discardableResult
+    static func tellRejected(from pb: NSPasteboard) -> Bool {
+        let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard let note = AttachNote.note(AttachNote.rejected(urls, allowed: allExts)) else { return false }
+        Toast.error(note)
+        return true
+    }
 }
 
-/// Text view where Enter sends and Shift+Enter adds a new line. Shows a placeholder.
-/// Pasting an image attaches it instead of inserting text.
 final class ComposerTextView: NSTextView {
     var onSubmit: (() -> Void)?
     var onImages: (([URL]) -> Void)?
-    /// Sees each key first; true = the key is used (the command list under the Ask box: CommandMenu.swift).
     var onKey: ((NSEvent) -> Bool)?
     var placeholder = "" { didSet { needsDisplay = true; setAccessibilityPlaceholderValue(placeholder) } }
 
     override func keyDown(with event: NSEvent) {
-        // not while an input method composes text (Chinese): its Enter and arrows belong to it
         if !hasMarkedText(), onKey?(event) == true { return }
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn && !event.modifierFlags.contains(.shift) && !hasMarkedText() {
@@ -77,27 +73,27 @@ final class ComposerTextView: NSTextView {
         super.keyDown(with: event)
     }
 
-    // A plain-text view only accepts string types, so AppKit disables Paste
-    // when the pasteboard holds an image. Declaring image types keeps Paste
-    // enabled; paste(_:) then turns images into attachments.
     override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
         super.readablePasteboardTypes + [.png, .tiff, .fileURL]
     }
 
     override func paste(_ sender: Any?) {
         let imgs = Attachments.images(from: Instance.pasteboard)
+        let told = Attachments.tellRejected(from: Instance.pasteboard)
         if !imgs.isEmpty { onImages?(imgs); return }
-        if Instance.background {   // the instance's own pasteboard, not the system one
+        if told { return }
+        if Instance.background {
             if let s = Instance.pasteboard.string(forType: .string) { insertText(s, replacementRange: selectedRange()) }
             return
         }
         pasteAsPlainText(sender)
     }
 
-    // Images dropped on the text area become attachments, not text.
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let imgs = Attachments.images(from: sender.draggingPasteboard)
+        let told = Attachments.tellRejected(from: sender.draggingPasteboard)
         if !imgs.isEmpty { onImages?(imgs); return true }
+        if told { return true }
         return super.performDragOperation(sender)
     }
 
@@ -115,7 +111,6 @@ final class ComposerTextView: NSTextView {
     }
 }
 
-/// One attached image: thumbnail, file name, remove button (like the Claude app's chip).
 final class AttachmentChip: NSView {
     let url: URL
     init(url: URL, index: Int, idPrefix: String, onRemove: @escaping () -> Void, onPreview: @escaping () -> Void) {
@@ -133,7 +128,6 @@ final class AttachmentChip: NSView {
         let picture = Attachments.isImage(url) ? NSImage(contentsOf: url) : NSWorkspace.shared.icon(forFile: url.path)
         let img = NSImageView(image: picture ?? Theme.icon("doc", nil)!)
         if !Attachments.isImage(url) {
-            // documents: a sharp first-page thumbnail (Quick Look, at the screen's scale)
             let scale = NSScreen.main?.backingScaleFactor ?? 2
             let req = QLThumbnailGenerator.Request(fileAt: url, size: CGSize(width: 34, height: 34), scale: scale, representationTypes: .thumbnail)
             QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { rep, _ in
@@ -150,9 +144,8 @@ final class AttachmentChip: NSView {
         preview.isBordered = false
         preview.translatesAutoresizingMaskIntoConstraints = false
         preview.toolTip = "Preview"
-        // copies are named "<millis>-<original>"; show the original name
         let shown = url.lastPathComponent.replacingOccurrences(of: "^[0-9]{10,}-", with: "", options: .regularExpression)
-        let name = label(shown, size: 11, color: .secondaryLabelColor)
+        let name = label(shown, .caption, color: .secondaryLabelColor)
         let remove = ActionButton("", symbol: "xmark") { onRemove() }
         remove.isBordered = false
         remove.toolTip = "Remove image"
@@ -186,8 +179,6 @@ final class AttachmentChip: NSView {
     }
 }
 
-/// A rounded input box: attachments strip, growing text view, attach and send buttons.
-/// Accepts pasted and dropped images; keeps a draft per `draftKey`.
 final class ComposerBox: NSView {
     let text = ComposerTextView()
     let scroll = NSScrollView()
@@ -199,12 +190,14 @@ final class ComposerBox: NSView {
     var minHeight: CGFloat = 60
     var maxHeight: CGFloat = 220
     private let idPrefix: String
-    /// Asked before a send; true = do not send and keep the text (a command waits for its session).
     var interceptSend: ((String, [String]) -> Bool)?
     private var submitAction: (() -> Void)?
     private var dragging = false { didSet { refreshColors() } }
     private var draftWork: DispatchWorkItem?
-    var draftKey: String? { didSet { if !withoutLoad { loadDraft() } } }
+    var draftKey: String? {
+        willSet { if newValue != draftKey, draftWork?.isCancelled == false { draftWork?.cancel(); saveDraftNow() } }
+        didSet { if !withoutLoad { loadDraft() } }
+    }
 
     init(placeholder: String, fontSize: CGFloat = 15, idPrefix: String, onSend: @escaping (String, [String]) -> Void) {
         self.idPrefix = idPrefix
@@ -291,14 +284,10 @@ final class ComposerBox: NSView {
     required init?(coder: NSCoder) { fatalError() }
     private var stripHeight: NSLayoutConstraint!
 
-    // MARK: attachments
-
     func add(_ urls: [URL]) { setAttachments(attachments + urls) }
 
-    /// Send what is in the box (as Enter does).
     func submit() { submitAction?() }
 
-    /// Empty the box after its text was sent.
     func clear() {
         text.string = ""
         setAttachments([])
@@ -306,7 +295,6 @@ final class ComposerBox: NSView {
         fit()
     }
 
-    /// Replace the text (a command picked from the list); the cursor goes to the end.
     func setText(_ t: String) {
         text.string = t
         text.setSelectedRange(NSRange(location: (t as NSString).length, length: 0))
@@ -315,7 +303,6 @@ final class ComposerBox: NSView {
         fit()
     }
 
-    /// Put text and files back in the box (a request that failed), unless the user typed something new.
     func setDraft(_ t: String, files: [URL]) {
         guard text.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         text.string = t
@@ -324,7 +311,29 @@ final class ComposerBox: NSView {
         fit()
     }
 
-    private func setAttachments(_ urls: [URL]) {
+    func restoreFailed(_ t: String, files: [String], key: String?) {
+        guard let key else { return }
+        let keep = files.filter { FileManager.default.fileExists(atPath: $0) }
+        if key == draftKey {
+            let now = text.string
+            text.string = Self.joinDraft(t, now)
+            setAttachments((keep + attachments.map(\.path).filter { !keep.contains($0) }).map { URL(fileURLWithPath: $0) })
+            text.setSelectedRange(NSRange(location: (text.string as NSString).length, length: 0))
+            saveDraftNow()
+            fit()
+            return
+        }
+        let d = UserDefaults.standard
+        d.set(Self.joinDraft(t, d.string(forKey: "draft.\(key)") ?? ""), forKey: "draft.\(key)")
+        let old = d.stringArray(forKey: "draftFiles.\(key)") ?? []
+        let all = keep + old.filter { !keep.contains($0) }
+        if !all.isEmpty { d.set(all, forKey: "draftFiles.\(key)") }
+    }
+    static func joinDraft(_ failed: String, _ now: String) -> String {
+        now.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? failed : failed + "\n\n" + now
+    }
+
+    private func setAttachments(_ urls: [URL], focus: Bool = true) {
         attachments = urls
         strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (i, u) in urls.enumerated() {
@@ -336,7 +345,7 @@ final class ComposerBox: NSView {
         strip.isHidden = urls.isEmpty
         stripHeight.constant = urls.isEmpty ? 0 : 44
         scheduleDraft()
-        window?.makeFirstResponder(text)
+        if focus { window?.makeFirstResponder(text) }
     }
 
     private func pickImages() {
@@ -352,8 +361,6 @@ final class ComposerBox: NSView {
         }
     }
 
-    // MARK: drag and drop
-
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let ok = sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self, NSImage.self], options: nil)
         dragging = ok
@@ -363,11 +370,10 @@ final class ComposerBox: NSView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         dragging = false
         let imgs = Attachments.images(from: sender.draggingPasteboard)
+        let told = Attachments.tellRejected(from: sender.draggingPasteboard)
         add(imgs)
-        return !imgs.isEmpty
+        return !imgs.isEmpty || told
     }
-
-    // MARK: drafts (like the Claude app: saved 400 ms after typing stops)
 
     private func scheduleDraft() {
         draftWork?.cancel()
@@ -375,7 +381,6 @@ final class ComposerBox: NSView {
         draftWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
     }
-    // Text and attached files are both kept, so a crash or a force quit loses neither.
     private func saveDraftNow() {
         guard let k = draftKey else { return }
         let d = UserDefaults.standard
@@ -386,19 +391,16 @@ final class ComposerBox: NSView {
     private func loadDraft() {
         guard let k = draftKey else { return }
         text.string = UserDefaults.standard.string(forKey: "draft.\(k)") ?? ""
+        text.setSelectedRange(NSRange(location: (text.string as NSString).length, length: 0))
         let files = (UserDefaults.standard.stringArray(forKey: "draftFiles.\(k)") ?? [])
             .filter { FileManager.default.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
-        setAttachments(files)
+        setAttachments(files, focus: false)
         fit()
     }
-    /// Keep the draft that is in the box under a new key (the session got its transcript id).
     func moveDraft(to key: String) {
         guard let old = draftKey, old != key else { return }
         draftWork?.cancel()
-        // an empty box (opened before the server state came): show the draft saved under the new key
         if text.string.isEmpty && attachments.isEmpty { draftKey = key; return }
-        // the session already has a saved draft (a restore): it wins over the text shown under the
-        // window id, which may be an old draft of another conversation that had the same id
         let d = UserDefaults.standard
         if d.string(forKey: "draft.\(key)") != nil || d.stringArray(forKey: "draftFiles.\(key)") != nil {
             if old.hasPrefix("@") { d.removeObject(forKey: "draft.\(old)"); d.removeObject(forKey: "draftFiles.\(old)") }
@@ -410,8 +412,6 @@ final class ComposerBox: NSView {
         saveDraftNow()
     }
     private var withoutLoad = false
-
-    // MARK: layout
 
     private func fit() {
         guard let lm = text.layoutManager, let tc = text.textContainer else { return }

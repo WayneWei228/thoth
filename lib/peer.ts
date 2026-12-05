@@ -1,37 +1,23 @@
-// Remote panel (multi-device plan, PR 4). The main Mac shows and drives the sessions of the owner's
-// helper computers. Every connection goes through the cloud: no LAN address, no open port, no SSH.
-//
-//   helper Mac                         cloud                              main Mac
-//   pairing link ──seal(main's key)──▶ brain /api/peer/link ──owner──▶ open(own key) ──▶ link
-//   Thoth server ◀──TLS (pinned to the link's pin), inside a relay tunnel──── this file
-//
-// - The helper's pairing link (the one a remote client scans: pin, token, relay, phone id and secret) is
-//   sealed to the main panel's X25519 key, so the brain keeps only ciphertext (brain/peers.py).
-// - The main panel joins the relay as that helper's "phone", runs TLS inside the
-//   tunnel and checks the certificate's SHA-256 against the link's pin before it sends a byte, as the
-//   remote client does. The helper checks the pairing token on every request, as for a remote client.
-// - A helper's session has the id `r:<device>:<window id>` on the main panel; its actions and chat
-//   requests go to the helper with the helper's own window id.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type net from 'node:net';
+import type { Duplex } from 'node:stream';
 import path from 'node:path';
 import tls from 'node:tls';
 
 import WebSocket from 'ws';
 
+import { keepAside } from './keep_aside.ts';
+import * as Mux from './peer_mux.ts';
 import * as Relay from './relay_client.ts';
-import { type Build, cleanBuild } from './self_update.ts';
+import { type Build, cleanBuild, STATES } from './self_update.ts';
 
-// ---------------------------------------------------------------- sealing ----
-// seal: an ephemeral X25519 key, ECDH with the recipient's key, HKDF-SHA256, AES-256-GCM.
-// blob = base64url(ephemeral public key 32 | nonce 12 | tag 16 | ciphertext)
 const INFO = 'thoth-peer-link-v1';
 
 export interface KeyPair {
-  pub: string; // base64url, 32 bytes
-  priv: string; // base64url, 32 bytes
+  pub: string;
+  priv: string;
 }
 
 export function newKeyPair(): KeyPair {
@@ -40,7 +26,6 @@ export function newKeyPair(): KeyPair {
   return { pub: publicKey.export({ format: 'jwk' }).x ?? '', priv: jwk.d ?? '' };
 }
 
-/** A public key's id: the first 16 hex characters of SHA-256 of its 32 bytes (brain/peers.py key_id). */
 export const keyId = (pub: string): string =>
   crypto.createHash('sha256').update(Buffer.from(pub, 'base64url')).digest('hex').slice(0, 16);
 
@@ -52,7 +37,6 @@ function derive(shared: Buffer, eph: Buffer, to: Buffer): Buffer {
   return Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.concat([eph, to]), INFO, 32));
 }
 
-/** Seal `text` to the public key `pub` (base64url). */
 export function seal(pub: string, text: string): string {
   if (!KEY.test(pub)) throw new Error('bad public key');
   const eph = crypto.generateKeyPairSync('x25519');
@@ -65,7 +49,6 @@ export function seal(pub: string, text: string): string {
   return Buffer.concat([ephPub, nonce, c.getAuthTag(), ct]).toString('base64url');
 }
 
-/** Open a blob sealed to `kp`; null when it is not one (wrong key, changed bytes). */
 export function open(kp: KeyPair, blob: string): string | null {
   try {
     const b = Buffer.from(blob, 'base64url');
@@ -87,17 +70,15 @@ export function open(kp: KeyPair, blob: string): string | null {
   }
 }
 
-/** This panel's key pair: <home>/peer-key.json (0600), made once. */
-export function loadKeyPair(home: string): KeyPair {
+export function loadKeyPair(home: string, fresh = false): KeyPair {
   const p = path.join(home, 'peer-key.json');
   try {
     const k = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<KeyPair>;
-    if (KEY.test(k.pub ?? '') && KEY.test(k.priv ?? '')) return k as KeyPair;
-  } catch {
-    /* make one */
-  }
+    if (!fresh && KEY.test(k.pub ?? '') && KEY.test(k.priv ?? '')) return k as KeyPair;
+  } catch {}
   const kp = newKeyPair();
   fs.mkdirSync(home, { recursive: true });
+  if (!fresh) keepAside(p);
   const tmp = `${p}.${String(process.pid)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(kp) + '\n', { mode: 0o600 });
   fs.chmodSync(tmp, 0o600);
@@ -105,28 +86,67 @@ export function loadKeyPair(home: string): KeyPair {
   return kp;
 }
 
-/** The helper seals its link to every main panel's key: { key id: blob } (POST /api/peer/link). */
-export function sealFor(keys: readonly { id?: unknown; key?: unknown }[], link: string): Record<string, string> {
+export const MAX_KEYS = 16;
+
+export function sealFor(
+  keys: readonly { id?: unknown; key?: unknown }[],
+  link: string,
+  own = '',
+): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const k of keys.slice(0, 8)) {
+  for (const k of keys.slice(0, MAX_KEYS)) {
     const pub = typeof k.key === 'string' ? k.key : '';
-    if (KEY.test(pub) && k.id === keyId(pub)) out[keyId(pub)] = seal(pub, link);
+    if (KEY.test(pub) && k.id === keyId(pub) && k.id !== own) out[keyId(pub)] = seal(pub, link);
   }
   return out;
 }
 
-// ------------------------------------------------------------------ links ----
+export function oneAtATime(run: () => Promise<void>): () => Promise<void> {
+  let running: Promise<void> | null = null;
+  let again = false;
+  const go = async (): Promise<void> => {
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      try {
+        await run();
+      } finally {
+        running = null;
+      }
+    })();
+    let failed: Error | null = null;
+    try {
+      await running;
+    } catch (error) {
+      failed = error instanceof Error ? error : new Error(String(error));
+    }
+    if (again) {
+      again = false;
+      await go();
+    }
+    if (failed !== null) throw failed;
+  };
+  return go;
+}
+
+export interface PeerPlan {
+  read: boolean;
+  publish: boolean;
+}
+export function peerPlan(o: { mesh: boolean; device: boolean }): PeerPlan {
+  return { read: o.mesh && o.device, publish: o.device };
+}
+
 export interface PeerLink {
   pin: string;
   token: string;
   name: string;
   relay: { url: string; id: string; secret: string };
-  /** the helper's peer secret (lib/remote_new.ts): only in the link sealed for main panels */
   peer: string;
 }
 
-/** A pairing link (lib/remote.ts pairingLink) that has a relay; null otherwise. The LAN hosts of the
- * link are never used (owner decision 2026-11-18: devices reach each other only through the cloud). */
 export function parseLink(link: unknown): PeerLink | null {
   if (typeof link !== 'string' || !link.startsWith('ccpanel://pair?') || link.length > 3000) return null;
   const q = new URLSearchParams(link.slice('ccpanel://pair?'.length));
@@ -147,38 +167,97 @@ export function parseLink(link: unknown): PeerLink | null {
   };
 }
 
-/** The header the main panel sends the helper's peer secret in (checked by lib/remote_new.ts). */
+export function phoneLink(link: string): string | null {
+  if (!parseLink(link)) return null;
+  const q = new URLSearchParams(link.slice('ccpanel://pair?'.length));
+  q.delete('peer');
+  q.set('hosts', '');
+  return `ccpanel://pair?${q.toString()}`;
+}
+
+export function phoneLinks(list: readonly { device: string; link: string }[]): { device: string; link: string }[] {
+  const out: { device: string; link: string }[] = [];
+  for (const x of list) {
+    const link = DEVICE.test(x.device) ? phoneLink(x.link) : null;
+    if (link !== null) out.push({ device: x.device, link });
+  }
+  return out;
+}
+
+export function linksAnswer(
+  list: readonly { device: string; link: string }[],
+  ready: boolean,
+): { links: { device: string; link: string }[]; ready: boolean } {
+  return { links: phoneLinks(list), ready };
+}
+
+export const mayListLinks = (o: { viaRemote: boolean }): boolean => o.viaRemote;
+
 export const PEER_HEADER = 'x-thoth-peer';
 
-// -------------------------------------------------------------- remote ids ----
+export interface KeyRow {
+  id?: unknown;
+  device?: unknown;
+}
+
+export function keepKnown(
+  prev: readonly { device: string; link: string }[],
+  read: readonly { device: string; link: string }[],
+  keys: readonly KeyRow[],
+  self: string,
+): { list: { device: string; link: string }[]; kept: string[] } {
+  const listed = new Set(keys.map((k) => k.device).filter((d): d is string => typeof d === 'string' && d !== ''));
+  const list = read.filter((x) => x.device !== self);
+  const have = new Set(list.map((x) => x.device));
+  const kept: string[] = [];
+  for (const p of prev)
+    if (p.device !== self && !have.has(p.device) && listed.has(p.device)) {
+      list.push(p);
+      have.add(p.device);
+      kept.push(p.device);
+    }
+  return { list, kept };
+}
+
+export function foreignKeys(keys: readonly KeyRow[], self: string, own: string): string[] {
+  if (self === '') return [];
+  return keys.filter((k) => k.device === self && k.id !== own).map((k) => String(k.id));
+}
+
+export function roundResult(o: {
+  prev: readonly { device: string; link: string }[];
+  read: readonly { device: string; link: string }[] | null;
+  keys: readonly KeyRow[];
+  self: string;
+  ownId: string;
+  postedKey: string;
+}): { foreign: string[]; list: { device: string; link: string }[] | null; kept: string[] } {
+  const foreign = o.postedKey !== '' && o.postedKey === o.ownId ? foreignKeys(o.keys, o.self, o.ownId) : [];
+  if (o.read === null) return { foreign, list: null, kept: [] };
+  const next = keepKnown(o.prev, o.read, o.keys, o.self);
+  return { foreign, ...next };
+}
+
 const DEVICE = /^[a-z\d][a-z\d-]{0,30}$/;
+export const isDevice = (s: unknown): s is string => typeof s === 'string' && DEVICE.test(s);
 export const remoteId = (device: string, id: string): string => `r:${device}:${id}`;
 export function parseRemoteId(s: unknown): { device: string; id: string } | null {
-  // @<n>: a session; p-<request id>: a new session still preparing (lib/remote_new.ts)
   const m = typeof s === 'string' ? /^r:([a-z\d][a-z\d-]{0,30}):(@\d+|p-[\da-f]{16})$/.exec(s) : null;
   return m ? { device: m[1] ?? '', id: m[2] ?? '' } : null;
 }
 export const isRemoteId = (s: unknown): boolean => typeof s === 'string' && s.startsWith('r:');
 
-/** Actions the main panel passes to a helper's session (the ones a remote client may use, A4).
- * `queue`: a remote client's reply (typed when the session is ready, PanelClient.replyAction). Close
- * closes it on the helper, as there: the conversation is kept and can be resumed. */
-export const ACTIONS = new Set(['send', 'queue', 'choose', 'interrupt', 'start', 'rename', 'close']);
-/** GET paths the main panel passes on for a helper's session (`win` = the session): the chat, its
- * images and tool results, and the files Claude sent (previews; checked by the helper against that
- * session's transcript). */
-export const READS = new Set(['/api/chat', '/api/media', '/api/toolResult', '/api/sent', '/api/file']);
+export const ACTIONS = new Set(['send', 'queue', 'unqueue', 'choose', 'interrupt', 'start', 'rename', 'close']);
+export const READS = new Set(['/api/chat', '/api/media', '/api/toolResult', '/api/sent', '/api/file', '/api/changes']);
+export const LOCAL_READS = new Set(['/api/changes']);
 
 export type Decision =
   | { forward: true; device: string; path: string; body: Record<string, unknown> }
   | { forward: false; status: number; error: string };
 
-/** What to do with an action for a helper's session: pass it on (with the helper's window id) or
- * refuse it with a message. */
 export function decideAction(name: string, args: Record<string, unknown>): Decision {
   const rid = parseRemoteId(args['id']);
   if (!rid) return { forward: false, status: 400, error: 'No such session' };
-  // a row still preparing: closing it cancels the request on the helper; nothing else works yet
   if (rid.id.startsWith('p-')) {
     if (name !== 'close') return { forward: false, status: 400, error: 'This session is not ready yet' };
     return { forward: true, device: rid.device, path: '/api/peerCancel', body: { requestId: rid.id.slice(2) } };
@@ -190,20 +269,14 @@ export function decideAction(name: string, args: Record<string, unknown>): Decis
   return { forward: true, device: rid.device, path: `/api/${name}`, body: { ...args, id: rid.id } };
 }
 
-/** The main panel's status for a helper's answer: 200 stays, a helper error is 502, any other 400. */
 export const replyStatus = (status: number): number => (status === 200 ? 200 : status >= 500 ? 502 : 400);
 
 const SAFE_TYPES = ['application/json', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'];
-/** The content type a helper's read gets on the main panel: one of a fixed list, never the helper's
- * header text (a header like "application/json, text/html" must not pass); anything else is a
- * download. */
 export function safeType(type: string): string {
   const bare = (type.split(/[;,]/)[0] ?? '').trim().toLowerCase();
   return SAFE_TYPES.find((t) => t === bare) ?? 'application/octet-stream';
 }
 
-/** The headers of a helper's read on the main panel: never a page on the main panel's origin
- * (sandboxed, no sniffing); a PDF or any other file is a download, not shown in the page. */
 export function readHeaders(type: string): Record<string, string> {
   const t = safeType(type);
   const h: Record<string, string> = {
@@ -215,11 +288,8 @@ export function readHeaders(type: string): Record<string, string> {
   return h;
 }
 
-/** The main panel's status for a helper's read: the usual ones stay, anything else is 502. */
 export const readStatus = (status: number): number => ([200, 304, 400, 403, 404].includes(status) ? status : 502);
 
-/** The path and query for a helper's read: the helper's window id, never a token. null for a
- * `check` request: its answer is a path on the helper's disk, which the main Mac must never open. */
 export function readPath(pathname: string, query: URLSearchParams, id: string): string | null {
   if (query.has('check')) return null;
   const q = new URLSearchParams(query);
@@ -228,30 +298,23 @@ export function readPath(pathname: string, query: URLSearchParams, id: string): 
   return `${pathname}?${q.toString()}`;
 }
 
-/** The order-free fingerprint of the main panels' keys (the brain lists them newest first, and each
- * panel posts its key every minute, so the order changes). */
 export const keysFingerprint = (keys: readonly { id?: unknown }[]): string =>
   keys
     .map((k) => (typeof k.id === 'string' ? k.id : ''))
     .toSorted()
     .join(',');
 
-/** The listeners a computer opens: a helper none (it is reached only through the relay). */
-export const listenPlanFor = <T>(helper: boolean, plan: T[]): T[] => (helper ? [] : plan);
+export const listenPlanFor = <T>(lan: boolean, plan: T[]): T[] => (lan ? plan : []);
 
-// the fields of a helper's session the main panel takes, and how much of them
 const TEXT = ['name', 'folder', 'sid', 'state', 'last', 'question', 'branch', 'prompt', 'title', 'live', 'agent'];
 const MAX_TEXT = 4000,
   MAX_SESSIONS = 200,
   MAX_OPTIONS = 20;
 const cut = (v: unknown, n = MAX_TEXT): string => (typeof v === 'string' ? v.slice(0, n) : '');
 
-/** A helper's session with only known fields, each of a bounded size (a helper is not trusted with
- * more than what the panel shows). */
 export function cleanSession(s: Record<string, unknown>): StateSession | null {
   if (typeof s['id'] !== 'string' || !/^(@\d+|p-[\da-f]{16})$/.test(s['id'])) return null;
   const out: StateSession = { id: s['id'] };
-  // the request id of a session started from the main panel (its preparing row became this session)
   if (typeof s['request'] === 'string' && /^[\da-f]{16}$/.test(s['request'])) out['request'] = s['request'];
   for (const k of TEXT) if (typeof s[k] === 'string') out[k] = cut(s[k]);
   for (const k of ['index', 'activity']) if (typeof s[k] === 'number' && Number.isFinite(s[k])) out[k] = s[k];
@@ -262,14 +325,12 @@ export function cleanSession(s: Record<string, unknown>): StateSession | null {
   });
   const ask = s['ask'] as { tool?: unknown; detail?: unknown } | undefined;
   if (ask && typeof ask === 'object') out['ask'] = { tool: cut(ask.tool, 100), detail: cut(ask.detail, 1000) };
-  // an idle session that waits for the owner (server.ts Session.waits)
   const waits = s['waits'] as { kind?: unknown; text?: unknown } | undefined;
   if (waits && typeof waits === 'object' && (waits.kind === 'question' || waits.kind === 'draft'))
     out['waits'] = { kind: waits.kind, text: cut(waits.text, 300) };
   return out;
 }
 
-/** One session as the state message has it: only the fields this file reads or sets. */
 export interface StateSession {
   id: string;
   device?: string;
@@ -281,24 +342,20 @@ export interface PeerView {
   device: string;
   online: boolean;
   sessions: StateSession[];
-  /** the Thoth build the helper runs (lib/self_update.ts); null: it does not say (an older helper) */
   build?: Build | null;
-  /** the helper's last update (lib/self_update.ts Status) */
   update?: { id: string; state: string; error: string } | null;
+  transport?: 'ws' | 'http';
+  tidy?: unknown;
 }
 
-/** The `update` field of a helper's state, with only known fields of a bounded size. */
 export function cleanUpdate(v: unknown): { id: string; state: string; error: string } | null {
   const o = typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : null;
   if (!o || typeof o['id'] !== 'string' || !/^[\da-f]{16}$/.test(o['id'])) return null;
   const state = typeof o['state'] === 'string' ? o['state'] : '';
-  if (!['installing', 'restarting', 'done', 'failed'].includes(state)) return null;
+  if (!STATES.includes(state)) return null;
   return { id: o['id'], state, error: cut(o['error'], 300) };
 }
 
-/** The state message's sessions: this Mac's, then each helper's (by device name) with
- * `id` = r:<device>:<id>, `device` and `offline`. A helper's own remote sessions are left out (no
- * loops between panels). */
 export function mergeSessions(local: readonly object[], peers: readonly PeerView[]): StateSession[] {
   const out = [...local] as StateSession[];
   for (const p of [...peers].sort((a, b) => a.device.localeCompare(b.device))) {
@@ -308,7 +365,6 @@ export function mergeSessions(local: readonly object[], peers: readonly PeerView
       const c = cleanSession(s);
       if (!c) continue;
       const row: StateSession = { ...c, id: remoteId(p.device, c.id), device: p.device, offline: !p.online };
-      // the app follows its open preparing row to the session it became
       if (typeof c['request'] === 'string') row['preparedAs'] = remoteId(p.device, `p-${c['request']}`);
       out.push(row);
     }
@@ -316,15 +372,12 @@ export function mergeSessions(local: readonly object[], peers: readonly PeerView
   return out;
 }
 
-// ------------------------------------------------------------- connection ----
 export interface Reply {
   status: number;
   body: Buffer;
   type: string;
 }
 
-/** A TLS socket to the helper through the relay, checked against the pin before it is handed out
- * (so the pairing token in the first request never reaches another server). */
 export function tunnel(link: PeerLink, cb: (err: Error | null, s?: tls.TLSSocket) => void): void {
   const ws = new WebSocket(`${link.relay.url}/phone`, {
     headers: { Authorization: `Bearer ${link.relay.id}.${link.relay.secret}` },
@@ -363,7 +416,7 @@ export function tunnel(link: PeerLink, cb: (err: Error | null, s?: tls.TLSSocket
       if (fp !== link.pin) {
         s.destroy();
         ws.terminate();
-        finish(new Error('the helper certificate does not match the pin'));
+        finish(new Error("the other computer's certificate does not match the pin"));
         return;
       }
       finish(null, s);
@@ -373,12 +426,10 @@ export function tunnel(link: PeerLink, cb: (err: Error | null, s?: tls.TLSSocket
 
 type CreateConnection = (opts: unknown, cb: (err: Error | null, s?: net.Socket) => void) => net.Socket | undefined;
 
-/** An HTTP agent whose connections are pinned TLS tunnels through the relay. Keep-alive, at most
- * 2 at a time (the relay allows 6 tunnels per phone id; a remote client may use the same one). */
-export function relayAgent(link: PeerLink): http.Agent {
+function agentFor(dial: Mux.Dial): http.Agent {
   const agent = new http.Agent({ keepAlive: true, maxSockets: 2, maxFreeSockets: 1, timeout: 60_000 });
   const create: CreateConnection = (_opts, cb) => {
-    tunnel(link, cb);
+    dial(cb as (err: Error | null, s?: Duplex) => void);
     return undefined;
   };
   (agent as unknown as { createConnection: CreateConnection }).createConnection = create;
@@ -390,6 +441,12 @@ export interface Peer {
   link: string;
   view: () => PeerView;
   request: (method: string, apiPath: string, body?: unknown) => Promise<Reply>;
+  openTerm: (
+    win: string,
+    size: { cols: number; rows: number },
+    onData: (d: string) => void,
+    onEnd: (error: string) => void,
+  ) => Mux.Channel | string;
   pollNow: () => void;
   stop: () => void;
   error: () => string;
@@ -401,29 +458,49 @@ export interface PeerOptions {
   everyMs?: number;
   timeoutMs?: number;
   onChange?: () => void;
+  dial?: Mux.Dial;
+  olderRetryMs?: number;
+  backoffMs?: readonly number[];
 }
 
-/** A connection to one helper: its state every `everyMs` (GET /api/state), its sessions kept while
- * it is offline (shown grey), and requests on its behalf. */
-export function createPeer({ device, link, everyMs = 1500, timeoutMs = 15_000, onChange }: PeerOptions): Peer {
+export function createPeer({
+  device,
+  link,
+  everyMs = 1500,
+  timeoutMs = 15_000,
+  onChange,
+  dial: dialOpt,
+  olderRetryMs = Mux.LIMITS.olderRetryMs,
+  backoffMs = Mux.LIMITS.backoffMs,
+}: PeerOptions): Peer {
   const parsed = parseLink(link);
-  const agent = parsed ? relayAgent(parsed) : null;
+  const dial: Mux.Dial | null =
+    dialOpt ??
+    (parsed
+      ? (cb) => {
+          tunnel(parsed, cb);
+        }
+      : null);
+  const agent = dial ? agentFor(dial) : null;
   const life = { stopped: false };
-  // a function, so the check after an await reads the value of now (stop() can run meanwhile)
   const isStopped = (): boolean => life.stopped;
   let online = false,
     sessions: StateSession[] = [],
     build: Build | null = null,
     update: { id: string; state: string; error: string } | null = null,
+    tidy: unknown = null,
     timer: NodeJS.Timeout | undefined,
+    wsTimer: NodeJS.Timeout | undefined,
     lastKey = '',
     lastError = parsed ? '' : 'the link has no relay',
-    running = false;
+    running = false,
+    transport: 'ws' | 'http' = (parsed?.peer ?? '') === '' ? 'http' : 'ws',
+    conn: Mux.Conn | null = null,
+    attempts = 0;
 
-  function request(method: string, apiPath: string, body?: unknown): Promise<Reply> {
+  function httpRequest(method: string, apiPath: string, data: Buffer | undefined): Promise<Reply> {
     if (!agent || !parsed) return Promise.reject(new Error(lastError));
     return new Promise((resolve, reject) => {
-      const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
       const req = http.request(
         {
           agent,
@@ -442,7 +519,7 @@ export function createPeer({ device, link, everyMs = 1500, timeoutMs = 15_000, o
           let size = 0;
           res.on('data', (c: Buffer) => {
             size += c.length;
-            if (size > 32 * 1024 * 1024) req.destroy(new Error('answer too large'));
+            if (size > Mux.LIMITS.answerBytes) req.destroy(new Error('answer too large'));
             else chunks.push(c);
           });
           res.on('end', () => {
@@ -455,57 +532,118 @@ export function createPeer({ device, link, everyMs = 1500, timeoutMs = 15_000, o
           res.on('error', reject);
         },
       );
-      req.on('timeout', () => req.destroy(new Error('the helper did not answer in time')));
+      req.on('timeout', () => req.destroy(new Error('the other computer did not answer in time')));
       req.on('error', reject);
       req.end(data);
     });
   }
 
+  function request(method: string, apiPath: string, body?: unknown): Promise<Reply> {
+    const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    if (conn?.ready() === true && Mux.validPath(apiPath)) return conn.request(method, apiPath, data ?? Buffer.alloc(0));
+    return httpRequest(method, apiPath, data);
+  }
+
   function changed(): void {
-    const key = JSON.stringify([online, sessions, build, update]);
+    const key = JSON.stringify([online, sessions, build, update, tidy]);
     if (key === lastKey) return;
     lastKey = key;
     onChange?.();
   }
 
+  function take(j: { sessions?: unknown; build?: unknown; update?: unknown; tidy?: unknown }): void {
+    sessions = Array.isArray(j.sessions) ? (j.sessions as StateSession[]) : [];
+    build = cleanBuild(j.build);
+    update = cleanUpdate(j.update);
+    tidy = j.tidy ?? null;
+    online = true;
+    lastError = '';
+  }
+
+  const mode = (): 'ws' | 'http' => transport;
+
+  function openConn(): void {
+    clearTimeout(wsTimer);
+    if (isStopped() || !dial || !parsed || parsed.peer === '' || conn) return;
+    conn = Mux.connect({
+      dial,
+      token: parsed.token,
+      secret: parsed.peer,
+      onOpen: () => {
+        transport = 'ws';
+        attempts = 0;
+        clearTimeout(timer);
+      },
+      onState: (m) => {
+        take(m);
+        changed();
+      },
+      onEnd: ({ older, error }) => {
+        conn = null;
+        if (isStopped()) return;
+        if (older) {
+          transport = 'http';
+          lastError = error;
+          wsTimer = setTimeout(openConn, olderRetryMs);
+          wsTimer.unref();
+          if (!running) void poll();
+          return;
+        }
+        if (transport === 'http') {
+          wsTimer = setTimeout(openConn, olderRetryMs);
+          wsTimer.unref();
+          return;
+        }
+        online = false;
+        lastError = error;
+        changed();
+        wsTimer = setTimeout(openConn, Mux.backoff(attempts++, backoffMs));
+        wsTimer.unref();
+      },
+    });
+  }
+
   async function poll(): Promise<void> {
-    if (life.stopped || running) return;
+    if (life.stopped || running || transport !== 'http') return;
     running = true;
     clearTimeout(timer);
+    const before = build?.commit ?? '';
     try {
-      const r = await request('GET', '/api/state');
-      if (r.status !== 200) throw new Error(`the helper answered ${String(r.status)}`);
-      const j = JSON.parse(r.body.toString()) as { sessions?: unknown; build?: unknown; update?: unknown };
-      sessions = Array.isArray(j.sessions) ? (j.sessions as StateSession[]) : [];
-      build = cleanBuild(j.build);
-      update = cleanUpdate(j.update);
-      online = true;
-      lastError = '';
+      const r = await httpRequest('GET', '/api/state', undefined);
+      if (r.status !== 200) throw new Error(`the other computer answered ${String(r.status)}`);
+      take(JSON.parse(r.body.toString()) as { sessions?: unknown; build?: unknown; update?: unknown; tidy?: unknown });
     } catch (e) {
       online = false;
       lastError = e instanceof Error ? e.message : String(e);
     }
     running = false;
     changed();
-    if (!isStopped()) {
-      // offline: try again less often (the relay limits connections per minute)
-      timer = setTimeout(() => void poll(), online ? everyMs : Math.max(everyMs, 10_000));
-      timer.unref();
-    }
+    if (isStopped() || mode() !== 'http') return;
+    if (online && before !== '' && (build?.commit ?? '') !== before) openConn();
+    timer = setTimeout(() => void poll(), online ? everyMs : Math.max(everyMs, 10_000));
+    timer.unref();
   }
 
-  void poll();
+  if (transport === 'ws') openConn();
+  else void poll();
   return {
     device,
     link,
-    view: () => ({ device, online, sessions, build, update }),
+    view: () => ({ device, online, sessions, build, update, transport, tidy }),
     request,
+    openTerm: (win, size, onData, onEnd) => {
+      if (conn?.ready() === true) return conn.openTerm(win, size, onData, onEnd);
+      if (transport === 'http') return `${device} runs an older Thoth: update it to see its terminal here`;
+      return `${device} is not connected`;
+    },
     pollNow: () => {
-      setTimeout(() => void poll(), 150).unref();
+      if (transport === 'http') setTimeout(() => void poll(), 150).unref();
     },
     stop: () => {
       life.stopped = true;
       clearTimeout(timer);
+      clearTimeout(wsTimer);
+      conn?.close();
       agent?.destroy();
     },
     error: () => lastError,
@@ -516,11 +654,10 @@ export interface PeerSet {
   sync: (list: readonly { device: string; link: string }[]) => void;
   get: (device: string) => Peer | undefined;
   views: () => PeerView[];
+  links: () => { device: string; link: string }[];
   stop: () => void;
 }
 
-/** The helpers this panel knows: one connection each; a changed link replaces the connection, a
- * device no longer in the list goes. */
 export function createPeerSet(opts: Omit<PeerOptions, 'device' | 'link'> = {}): PeerSet {
   const peers = new Map<string, Peer>();
   return {
@@ -540,6 +677,7 @@ export function createPeerSet(opts: Omit<PeerOptions, 'device' | 'link'> = {}): 
     },
     get: (device) => peers.get(device),
     views: () => [...peers.values()].map((p) => p.view()),
+    links: () => [...peers.values()].map((p) => ({ device: p.device, link: p.link })),
     stop() {
       for (const p of peers.values()) p.stop();
       peers.clear();

@@ -1,19 +1,15 @@
 import AppKit
 
-/// Sheet of the All Devices page: connect another computer to the brain.
-/// 1. Name the computer and choose its system. 2. Run one command on it. The sheet shows when it
-/// has joined and how many sessions the brain got. Cancel before it joins and nothing is added.
-final class AddDeviceController: NSViewController {
+final class AddDeviceController: NSViewController, NSTextFieldDelegate {
     private let taken: [String]
-    /// Set = the sheet reconnects this listed computer (a new command; its sessions stay) instead of adding one.
     private let reconnect: String?
-    private var since: Double = 0    // reconnect: the computer is back when it sent data after this time (ms)
+    private var since: Double = 0
     private let onChange: () -> Void
-    private let nameField = NSTextField(string: "")
+    let nameField = NSTextField(string: "")
     private let osPopup = NSPopUpButton()
     private let message = WrappingLabel(wrappingLabelWithString: "")
-    private let step2 = label("2. Run this command on that computer", size: 13, weight: .semibold)
-    private let where_ = label("", size: 12, color: .secondaryLabelColor)
+    private let step2 = label("2. Run this command on that computer", .body, weight: .semibold)
+    private let where_ = label("", .body, color: .secondaryLabelColor)
     private let command = NSTextField(wrappingLabelWithString: "")
     private let commandBox = NSBox()
     private let note = WrappingLabel(wrappingLabelWithString: "")
@@ -21,17 +17,21 @@ final class AddDeviceController: NSViewController {
     private var allow: ActionButton!
     private let spinner = NSProgressIndicator()
     private let state = WrappingLabel(wrappingLabelWithString: "")
-    private var create: ActionButton!
+    private(set) var create: ActionButton!
     private var copy: ActionButton!
-    /// a computer on a cloud brain: one prompt for Claude Code there instead of the command (lib/setup_prompt.ts)
     private var copyPrompt: ActionButton!
     private var prompt = ""
-    private var close: ActionButton!
-    private var device = ""          // the computer being added; empty before step 2
-    private var localMode = false    // the brain is on this computer (a listed computer must be taken back on Cancel)
+    private(set) var close: ActionButton!
+    private var device = ""
+    private var localMode = false
     private var joined = false
     private var timer: Timer?
+    private var asking = false
+    private var closed = false
     private static let systems = [("macOS", "macos"), ("Linux", "linux"), ("Windows", "windows")]
+    var send: (_ action: String, _ body: [String: Any], _ fail: @escaping (String) -> Void, _ done: @escaping ([String: Any]) -> Void) -> Void = {
+        Backend.shared.send($0, $1, fail: $2, done: $3)
+    }
 
     init(taken: [String], reconnect: String? = nil, onChange: @escaping () -> Void) {
         self.taken = taken
@@ -43,23 +43,22 @@ final class AddDeviceController: NSViewController {
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 470))
-        let title = label(reconnect.map { "Reconnect \($0)" } ?? "Add a Computer", size: 17, weight: .semibold)
+        let title = label(reconnect.map { "Reconnect \($0)" } ?? "Add a Computer", .title, weight: .semibold)
         let sub = WrappingLabel(wrappingLabelWithString: reconnect.map { "Use this when \($0) is on and awake but sends nothing: it could not find this Mac again, or it was set up again. Run one command on it. Its sessions in the brain stay." }
             ?? "Its Claude Code, Codex and oh-my-pi sessions and memory files go to your brain. You run one command on that computer; nothing else is installed by hand.")
-        sub.font = .systemFont(ofSize: 12)
+        sub.font = Theme.font(.body)
         sub.textColor = .secondaryLabelColor
-        let step1 = label(reconnect == nil ? "1. Name the computer" : "1. The computer", size: 13, weight: .semibold)
+        let step1 = label(reconnect == nil ? "1. Name the computer" : "1. The computer", .body, weight: .semibold)
         nameField.placeholderString = "for example: office-pc"
         nameField.translatesAutoresizingMaskIntoConstraints = false
         nameField.setAccessibilityIdentifier("addDevice.name")
-        nameField.target = self
-        nameField.action = #selector(createPressed)
+        nameField.delegate = self
         osPopup.translatesAutoresizingMaskIntoConstraints = false
         Self.systems.forEach { osPopup.addItem(withTitle: $0.0) }
         osPopup.setAccessibilityIdentifier("addDevice.os")
         create = ActionButton("Create Command", symbol: "terminal", prominent: true) { [weak self] in self?.createPressed() }
         create.setAccessibilityIdentifier("addDevice.create")
-        message.font = .systemFont(ofSize: 12)
+        message.font = Theme.font(.body)
         message.textColor = .systemRed
         message.setAccessibilityIdentifier("addDevice.message")
 
@@ -79,15 +78,15 @@ final class AddDeviceController: NSViewController {
         copyPrompt = ActionButton("Copy Prompt for Claude Code", symbol: "text.bubble") { [weak self] in self?.copyPromptPressed() }
         copyPrompt.toolTip = "On the new computer (macOS, Linux or Windows), paste this prompt into Claude Code. It installs Thoth, joins with this code, keeps the computer on and checks the result."
         copyPrompt.setAccessibilityIdentifier("addDevice.copyPrompt")
-        note.font = .systemFont(ofSize: 12)
+        note.font = Theme.font(.body)
         note.textColor = .secondaryLabelColor
         note.setAccessibilityIdentifier("addDevice.note")
-        firewall.font = .systemFont(ofSize: 12)
+        firewall.font = Theme.font(.body)
         firewall.textColor = .systemOrange
         firewall.translatesAutoresizingMaskIntoConstraints = false
         firewall.setAccessibilityIdentifier("addDevice.firewall")
         allow = ActionButton("Allow Other Computers…", symbol: "lock.open") { [weak self] in
-            Backend.shared.send("setupFix", ["id": "firewall-allow"], fail: { [weak self] t in self?.firewall.stringValue = t }, done: { [weak self] _ in
+            self?.send("setupFix", ["id": "firewall-allow"], { [weak self] t in self?.firewall.stringValue = t }, { [weak self] _ in
                 self?.firewall.stringValue = "macOS asks for your Mac password once. After that, run the command on the other computer."
             })
         }
@@ -97,7 +96,7 @@ final class AddDeviceController: NSViewController {
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
-        state.font = .systemFont(ofSize: 13, weight: .medium)
+        state.font = Theme.font(.body, .medium)
         state.setAccessibilityIdentifier("addDevice.state")
         close = ActionButton("Cancel") { [weak self] in self?.closePressed() }
         close.keyEquivalent = "\u{1b}"
@@ -185,7 +184,6 @@ final class AddDeviceController: NSViewController {
         if !on { firewall.isHidden = true; allow.isHidden = true }
     }
 
-    /// "Office PC" -> "office-pc": the brain's names are small letters, digits and "-".
     static func tidy(_ s: String) -> String {
         let lowered = s.trimmingCharacters(in: .whitespaces).lowercased()
         let mapped = String(lowered.map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? $0 : "-" })
@@ -193,7 +191,14 @@ final class AddDeviceController: NSViewController {
         return String(squeezed.prefix(31))
     }
 
-    @objc private func createPressed() {
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard control === nameField, selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        createPressed()
+        return true
+    }
+
+    private func createPressed() {
+        guard !asking else { return }
         let name = Self.tidy(nameField.stringValue)
         guard !name.isEmpty else { message.stringValue = "Type a name for the computer: letters, digits and \"-\"."; return }
         nameField.stringValue = name
@@ -204,13 +209,30 @@ final class AddDeviceController: NSViewController {
         message.stringValue = ""
         let os = Self.systems[max(0, osPopup.indexOfSelectedItem)].1
         create.isEnabled = false
+        asking = true
         let body: [String: Any] = reconnect == nil ? ["name": name, "os": os] : ["name": name]
-        Backend.shared.send(reconnect == nil ? "deviceAdd" : "deviceReconnect", body, fail: { [weak self] text in
+        send(reconnect == nil ? "deviceAdd" : "deviceReconnect", body, { [weak self] text in
+            self?.asking = false
             self?.message.stringValue = text
             self?.create.isEnabled = true
-        }, done: { [weak self] r in
-            self?.created(r, os: r["os"] as? String ?? os)
+        }, { [weak self] r in
+            guard let self else { return }
+            self.asking = false
+            if self.closed {
+                self.localMode = (r["mode"] as? String) == "local"
+                self.device = r["device"] as? String ?? ""
+                self.cancelCode()
+                self.onChange()
+                return
+            }
+            self.created(r, os: r["os"] as? String ?? os)
         })
+    }
+
+    private func cancelCode() {
+        if reconnect == nil, localMode, !device.isEmpty, !joined {
+            send("deviceCancelCode", ["name": device], { _ in }, { _ in })
+        }
     }
 
     private func created(_ r: [String: Any], os: String) {
@@ -241,10 +263,10 @@ final class AddDeviceController: NSViewController {
     private func poll() {
         guard !device.isEmpty else { return }
         let name = device
-        Backend.shared.send("deviceStatus", ["name": name], fail: { _ in }, done: { [weak self] r in
+        send("deviceStatus", ["name": name], { _ in }, { [weak self] r in
             guard let self, self.device == name else { return }
             guard r["joined"] as? Bool == true else { return }
-            if self.reconnect != nil {   // it was joined all the time: wait for the new join, then for data after it
+            if self.reconnect != nil {
                 if r["waiting"] as? Bool == true { return }
                 guard (r["lastSeen"] as? Double ?? 0) > self.since else {
                     self.state.stringValue = "\(name) ran the command. It is sending its sessions…"
@@ -284,11 +306,9 @@ final class AddDeviceController: NSViewController {
     }
 
     private func closePressed() {
+        closed = true
         timer?.invalidate()
-        // cancelled before the computer joined: take it off the list, so its code stops working
-        if reconnect == nil, localMode, !device.isEmpty, !joined {
-            Backend.shared.send("deviceRemove", ["name": device], fail: { _ in }, done: { _ in })
-        }
+        cancelCode()
         dismiss(nil)
         onChange()
     }

@@ -1,9 +1,40 @@
 import AppKit
 
 enum Theme {
-    /// Two looks the user picks in Thoth > Appearance (user, 2026-11-15): "Original" (system
-    /// colours, light and dark) and "Website" (ink on paper, the three lights,
-    /// blue for "you"). Views read the look when they are built; switching rebuilds the main window.
+
+    enum Level: CGFloat {
+        case display = 28
+        case title = 20
+        case headline = 15
+        case body = 13
+        case caption = 11
+    }
+
+    static func font(_ level: Level, _ weight: NSFont.Weight = .regular) -> NSFont {
+        .systemFont(ofSize: level.rawValue, weight: weight)
+    }
+
+    enum Text {
+        static let primary = NSColor.labelColor
+        static let secondary = NSColor.secondaryLabelColor
+        static let muted = NSColor.tertiaryLabelColor
+    }
+
+    enum Space {
+        static let xs: CGFloat = 4
+        static let s: CGFloat = 8
+        static let m: CGFloat = 12
+        static let l: CGFloat = 16
+        static let xl: CGFloat = 24
+        static let xxl: CGFloat = 32
+    }
+
+    static func sectionHeader(_ text: String) -> NSTextField {
+        let l = label(text, .body, weight: .semibold, color: Text.secondary)
+        l.setAccessibilityRole(.staticText)
+        return l
+    }
+
     enum Look: String, CaseIterable { case original, website }
     static let lookKey = "ThothLook"
     static var look: Look { Look(rawValue: UserDefaults.standard.string(forKey: lookKey) ?? "") ?? .original }
@@ -18,11 +49,10 @@ enum Theme {
     static var ink: NSColor { web ? hex(0x1B1A17) : .labelColor }
     static var soft: NSColor { web ? hex(0x8E897D) : .secondaryLabelColor }
     static var you: NSColor { web ? hex(0x2947D8) : accent }
-    static var accent: NSColor { web ? ink : NSColor(srgbRed: 0.79, green: 0.39, blue: 0.26, alpha: 1) }     // #C96442
+    static var accent: NSColor { web ? ink : NSColor(srgbRed: 0.79, green: 0.39, blue: 0.26, alpha: 1) }
     static var red: NSColor { web ? hex(0xE4472F) : .systemRed }
     static var amber: NSColor { web ? hex(0xF2A93B) : .systemOrange }
     static var green: NSColor { web ? hex(0x3DA56A) : .systemGreen }
-    /// Instrument Serif, the site's title font (app bundle: Resources/fonts). New York when it is missing.
     private static let serifLoaded: Bool = {
         guard let dir = Bundle.main.resourceURL?.appendingPathComponent("fonts") else { return false }
         let u = dir.appendingPathComponent("instrument-serif-latin-400-normal.woff2")
@@ -33,7 +63,6 @@ enum Theme {
         let d = NSFont.systemFont(ofSize: size).fontDescriptor.withDesign(.serif)
         return d.flatMap { NSFont(descriptor: $0, size: size) } ?? .systemFont(ofSize: size)
     }
-    /// The site's hard shadow: ink, no blur, down and to the right.
     static func hardShadow(_ layer: CALayer?, flipped: Bool = true) {
         guard web else { return }
         layer?.masksToBounds = false
@@ -54,12 +83,10 @@ enum Theme {
     }
 }
 
-/// Flipped view so stacked content starts at the top.
 class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// Status dot: filled for live states, hollow for not running; needs-you pulses.
 final class StatusDot: NSView {
     var state: SessionState = .idle { didSet { update() } }
 
@@ -78,7 +105,7 @@ final class StatusDot: NSView {
         guard let layer else { return }
         let c = Theme.color(for: state)
         let hollow = state == .stopped || state == .elsewhere
-        if Theme.web {   // a light, as on the site: an ink ring, lit in the state colour
+        if Theme.web {
             layer.cornerRadius = 6
             layer.backgroundColor = hollow ? Theme.hex(0xD8D2C5).cgColor : c.cgColor
             layer.borderWidth = 1.5
@@ -99,7 +126,6 @@ final class StatusDot: NSView {
     }
 }
 
-/// Small rounded label for a state.
 final class Pill: NSTextField {
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -107,7 +133,7 @@ final class Pill: NSTextField {
         isSelectable = false
         isBordered = false
         drawsBackground = false
-        font = .systemFont(ofSize: 11, weight: .semibold)
+        font = Theme.font(.caption, .semibold)
         wantsLayer = true
         layer?.cornerRadius = 8
         alignment = .center
@@ -133,14 +159,12 @@ final class Pill: NSTextField {
         }
         invalidateIntrinsicContentSize()
     }
-    /// Muted gray pill, for example the agent badge.
     func setMuted(_ text: String) {
         stringValue = text
         textColor = .secondaryLabelColor
         layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
         invalidateIntrinsicContentSize()
     }
-    /// Small "Codex" / "oh-my-pi" badge for those sessions; nil for Claude Code (keeps the old look).
     static func agent(_ agent: String) -> Pill? {
         guard Agents.ids.contains(agent), agent != "claude" else { return nil }
         let p = Pill()
@@ -156,7 +180,6 @@ final class Pill: NSTextField {
     }
 }
 
-/// Multi-line label that wraps to its current width instead of its one-line width.
 final class WrappingLabel: NSTextField {
     override func layout() {
         super.layout()
@@ -171,10 +194,10 @@ final class WrappingLabel: NSTextField {
     }
 }
 
-func label(_ s: String, size: CGFloat = 13, weight: NSFont.Weight = .regular, color: NSColor = .labelColor, lines: Int = 1) -> NSTextField {
+func label(_ s: String, _ level: Theme.Level = .body, weight: NSFont.Weight = .regular, color: NSColor = Theme.Text.primary, lines: Int = 1) -> NSTextField {
     let l = lines == 1 ? NSTextField(labelWithString: s) : WrappingLabel(labelWithString: s)
-    // page titles use the site's serif (it looks smaller than the system font at the same size)
-    l.font = size >= 20 && Theme.web ? Theme.serif(size * 1.35) : .systemFont(ofSize: size, weight: weight)
+    let big = level == .title || level == .display
+    l.font = big && Theme.web ? Theme.serif(level.rawValue * 1.35) : Theme.font(level, weight)
     l.textColor = color
     l.lineBreakMode = .byTruncatingTail
     l.maximumNumberOfLines = lines
@@ -196,14 +219,12 @@ func button(_ title: String, symbol: String? = nil, style: NSButton.BezelStyle =
     return b
 }
 
-/// Draws a button as on the website: paper fill, ink border, a hard shadow; it moves onto its
-/// shadow while pressed. A prominent button (bezelColor = ink) is ink with paper text.
 final class InkButtonCell: NSButtonCell {
     private var small: Bool { controlSize == .small || controlSize == .mini }
     private var shadow: CGFloat { small ? 2 : 3 }
     private var tint: NSColor? { (controlView as? NSButton)?.bezelColor }
     private var dark: Bool { tint == Theme.ink }
-    private var inkFont: NSFont { .systemFont(ofSize: small ? 12 : 13, weight: .semibold) }
+    private var inkFont: NSFont { Theme.font(.body, .semibold) }
 
     override var cellSize: NSSize {
         let h: CGFloat = small ? 25 : 31
@@ -212,7 +233,6 @@ final class InkButtonCell: NSButtonCell {
         let iw: CGFloat = image == nil ? 0 : (image!.size.width * (small ? 0.8 : 1) + 5)
         return NSSize(width: tw + iw + (small ? 20 : 26) + shadow, height: h)
     }
-    // text and icon keep a distance from the border
     private func padded(_ b: NSRect) -> NSRect { title.isEmpty ? b : b.insetBy(dx: small ? 9 : 12, dy: 0) }
     override func titleRect(forBounds rect: NSRect) -> NSRect { super.titleRect(forBounds: padded(rect)) }
     override func imageRect(forBounds rect: NSRect) -> NSRect { super.imageRect(forBounds: padded(rect)) }
@@ -245,7 +265,7 @@ final class InkButtonCell: NSButtonCell {
     }
     override func drawImage(_ image: NSImage, withFrame frame: NSRect, in controlView: NSView) {
         var img = image
-        if dark {   // ink icons on an ink button: draw them in the paper colour
+        if dark {
             img = NSImage(size: image.size, flipped: false) { r in
                 image.draw(in: r)
                 Theme.panel.set()
@@ -259,7 +279,6 @@ final class InkButtonCell: NSButtonCell {
     }
 }
 
-/// A button that runs a closure.
 final class ActionButton: NSButton {
     override class var cellClass: AnyClass? { get { Theme.web ? InkButtonCell.self : NSButtonCell.self } set {} }
     var handler: (() -> Void)?
@@ -268,7 +287,7 @@ final class ActionButton: NSButton {
         self.handler = handler
         target = self
         action = #selector(fire)
-        bezelStyle = Theme.web ? .smallSquare : .rounded   // website: the cell draws the button itself (InkButtonCell)
+        bezelStyle = Theme.web ? .smallSquare : .rounded
         controlSize = .regular
         if let symbol, let img = Theme.icon(symbol, title) {
             image = img
@@ -280,10 +299,7 @@ final class ActionButton: NSButton {
     @objc private func fire() { handler?() }
 }
 
-/// Rounded card that highlights on hover and reports clicks.
 class CardView: FlippedView {
-    // Only a card with a click action looks clickable (hover, hand cursor, button role).
-    // A card that only highlighted on hover but did nothing on click confused the user (Home's requests).
     var onClick: (() -> Void)? { didSet { window?.invalidateCursorRects(for: self); refresh() } }
     var onMenu: ((NSEvent) -> NSMenu?)?
     var highlighted = false { didSet { refresh() } }
@@ -331,7 +347,6 @@ class CardView: FlippedView {
     }
     override func menu(for event: NSEvent) -> NSMenu? { onMenu?(event) }
 
-    // Accessible as a button, so agents and VoiceOver can press it.
     var accessibleName = ""
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { onClick != nil ? .button : .group }
@@ -340,13 +355,79 @@ class CardView: FlippedView {
     override func resetCursorRects() { if onClick != nil { addCursorRect(bounds, cursor: .pointingHand) } }
 }
 
-/// Transient message at the bottom of the main window.
 enum Toast {
-    private static var view: NSTextField?
+    private static var view: NSView?
+    private static var errorView: NSView?
     private static var work: DispatchWorkItem?
 
+    private static var host: NSView? {
+        if let w = NSApp.mainWindow, w.isVisible { return w.contentView }
+        return AppDelegate.shared?.window?.window?.contentView
+    }
+
+    private static func announce(_ text: String, high: Bool) {
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: (high ? NSAccessibilityPriorityLevel.high : .medium).rawValue])
+    }
+
+    static func errorHeight(text textHeight: CGFloat, window windowHeight: CGFloat) -> CGFloat {
+        min(ceil(textHeight), max(40, (windowHeight * 0.4).rounded(.down)))
+    }
+
+    static func error(_ text: String) {
+        guard let content = host else { return }
+        errorView?.removeFromSuperview()
+        let box = NSView()
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.92).cgColor
+        box.layer?.cornerRadius = 8
+        box.setAccessibilityIdentifier("main.errorToast")
+        let width = min(content.bounds.width * 0.8, 560)
+        let textWidth = max(120, width - 12 - 38)
+        let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.setAccessibilityIdentifier("main.errorToast.scroll")
+        guard let tv = scroll.documentView as? NSTextView else { return }
+        tv.string = text
+        tv.font = .systemFont(ofSize: 13, weight: .medium)
+        tv.textColor = .white
+        tv.drawsBackground = false
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        tv.setAccessibilityIdentifier("main.errorToast.text")
+        tv.layoutManager?.ensureLayout(for: tv.textContainer!)
+        let textHeight = tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 18
+        let close = ActionButton("", symbol: "xmark") { [weak box] in box?.removeFromSuperview(); if errorView === box { errorView = nil } }
+        close.setAccessibilityLabel("Close error")
+        close.setAccessibilityIdentifier("main.errorToast.close")
+        for v in [scroll, close] as [NSView] { v.translatesAutoresizingMaskIntoConstraints = false; box.addSubview(v) }
+        box.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(box)
+        NSLayoutConstraint.activate([
+            box.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            box.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -64),
+            box.widthAnchor.constraint(equalToConstant: width),
+            scroll.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            scroll.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+            scroll.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+            scroll.heightAnchor.constraint(equalToConstant: errorHeight(text: textHeight, window: content.bounds.height)),
+            close.leadingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: 8),
+            close.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -6),
+            close.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            close.widthAnchor.constraint(greaterThanOrEqualToConstant: 24),
+            close.heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
+        ])
+        errorView = box
+        announce("Error: \(text)", high: true)
+    }
+
     static func show(_ text: String) {
-        guard let content = NSApp.mainWindow?.contentView ?? NSApp.windows.first?.contentView else { return }
+        guard let content = host else { return }
         view?.removeFromSuperview()
         let l = NSTextField(labelWithString: "  \(text)  ")
         l.font = .systemFont(ofSize: 13, weight: .medium)
@@ -364,15 +445,17 @@ enum Toast {
             l.heightAnchor.constraint(equalToConstant: 30),
             l.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, multiplier: 0.8),
         ])
+        l.toolTip = text
+        l.setAccessibilityIdentifier("main.toast")
         view = l
+        announce(text, high: false)
         work?.cancel()
         let w = DispatchWorkItem { l.removeFromSuperview() }
         work = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + States.toastSeconds(text), execute: w)
     }
 }
 
-/// Context menu shared by cards, rows and the detail header.
 enum SessionMenu {
     static func make(for s: Session, open: @escaping () -> Void, rename: @escaping () -> Void) -> NSMenu {
         let m = NSMenu()
@@ -382,13 +465,11 @@ enum SessionMenu {
         }
         add("Open", open)
         if s.isPending {
-            // a new session on a helper, not started: closing it cancels it there and removes its folder
             add(s.sessionState == .preparing ? "Cancel" : "Remove") { close(s) }
             return m
         }
         add("Rename…", rename)
         if s.isRemote {
-            // a helper computer's session (lib/peer.ts ACTIONS): no folder on this Mac; it closes on the helper
             if !s.running { add(s.sid.isEmpty ? "Start" : "Resume") { Backend.shared.post("start", ["id": s.id]) } }
             if s.sessionState == .working { add("Stop (Esc)") { Backend.shared.post("interrupt", ["id": s.id]) } }
             if s.canFetch {
@@ -412,9 +493,6 @@ enum SessionMenu {
         return m
     }
 
-    /// "Fetch result" of a helper session: its committed work becomes a branch helper/<device>/<name>
-    /// in the matching repository here (never the current branch, index or working tree). Answers at
-    /// once; the row's `fetch` shows the progress. While it runs, the same item cancels it.
     static func fetch(_ s: Session) {
         if s.isFetching { Backend.shared.post("fetchCancel", ["id": s.id]); return }
         Backend.shared.post("fetchResult", ["id": s.id, "fetchId": newFetchId()])
@@ -423,25 +501,22 @@ enum SessionMenu {
         (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 
-    /// Closes at once, with no confirmation: the conversation is saved and can be resumed from New Session.
     static func close(_ s: Session) {
-        Backend.shared.post("close", ["id": s.id])
-        AppDelegate.shared.window.sessionClosed(s.id)
+        Closing.request([s])
+    }
+
+    static let maxName = 30
+    static let renameNote = Notification.Name("thoth.renameSession")
+
+    static func keptName(_ typed: String) -> String {
+        var v = String.UnicodeScalarView()
+        v.append(contentsOf: typed.trimmingCharacters(in: .whitespaces).unicodeScalars.prefix(maxName))
+        return String(v)
     }
 
     static func askRename(_ s: Session) {
-        let a = NSAlert()
-        a.messageText = "Rename Session"
-        a.addButton(withTitle: "Rename")
-        a.addButton(withTitle: "Cancel")
-        let f = NSTextField(string: s.name)
-        f.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
-        a.accessoryView = f
-        a.window.initialFirstResponder = f
-        if a.runModal() == .alertFirstButtonReturn {
-            let n = f.stringValue.trimmingCharacters(in: .whitespaces)
-            if !n.isEmpty && n != s.name { Backend.shared.post("rename", ["id": s.id, "name": n]) }
-        }
+        AppDelegate.shared.window.show(.session(s.id))
+        DispatchQueue.main.async { NotificationCenter.default.post(name: renameNote, object: s.id) }
     }
 }
 

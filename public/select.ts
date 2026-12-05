@@ -1,30 +1,23 @@
-// Sidebar select mode (MainWindow.swift SidebarViewController, "Select mode"): "Select" on the first
-// session header, tick sessions (a click on the row or its check box), the bar at the bottom of the
-// sidebar with "N selected", All/None, "Close N" and Done. Close N closes each ticked session as "Close"
-// in its menu does (POST /api/close, no confirmation: the conversation is saved and can be resumed).
-// No imports: a test imports this file directly.
-
-/** The part of a session that select mode reads. */
 export interface Pickable {
   id: string;
   name?: string;
   device?: string;
   state: string;
+  offline?: boolean;
 }
 
-/** A helper computer's session cannot be closed from here yet (Session.isRemote): no check box. */
-export const canTick = (s: Pickable): boolean => (s.device ?? '') === '';
+export const canTick = (s: Pickable, scope = ''): boolean => (s.device ?? '') === scope;
 
 export class SelectMode {
   selecting = false;
+  scope = '';
   checked = new Set<string>();
-  /** AI tidy: the reason for each suggestion, shown under the name in select mode. */
   hints = new Map<string, string>();
-  /** The sessions the AI ticked (not the user): only these are unticked when they start working. */
   aiTicked = new Set<string>();
 
-  setSelecting(on: boolean, checked: Iterable<string> = []): void {
+  setSelecting(on: boolean, checked: Iterable<string> = [], scope = ''): void {
     this.selecting = on;
+    this.scope = on ? scope : '';
     this.checked = on ? new Set(checked) : new Set();
     if (!on) {
       this.hints = new Map();
@@ -32,25 +25,26 @@ export class SelectMode {
     }
   }
 
+  tickable(s: Pickable): boolean {
+    return canTick(s, this.scope);
+  }
+
   toggle(id: string): void {
     if (!this.checked.delete(id)) this.checked.add(id);
-    this.aiTicked.delete(id); // the user decided this one now
+    this.aiTicked.delete(id);
   }
 
-  /** "All" ticks every session of this computer; "None" (when all are ticked) unticks them. */
   checkAll(list: Pickable[]): void {
-    const ids = list.filter(canTick).map((s) => s.id);
+    const ids = list.filter((s) => this.tickable(s)).map((s) => s.id);
     const all = ids.length === this.checked.size && ids.every((id) => this.checked.has(id));
     this.checked = all ? new Set() : new Set(ids);
-    this.aiTicked = new Set(); // the user's choice now
+    this.aiTicked = new Set();
   }
 
-  /** On each new state: a session that closed is no longer ticked; with no session left select mode
-   * ends; a session the AI ticked that started working or asks for the user is unticked. */
   reload(list: Pickable[]): void {
     const ids = new Set(list.map((s) => s.id));
     for (const id of this.checked) if (!ids.has(id)) this.checked.delete(id);
-    if (this.selecting && !list.some(canTick)) this.setSelecting(false); // nothing left to tick
+    if (this.selecting && !list.some((s) => this.tickable(s) && s.offline !== true)) this.setSelecting(false);
     for (const s of list)
       if (this.aiTicked.has(s.id) && (s.state === 'working' || s.state === 'needs')) {
         this.checked.delete(s.id);
@@ -71,16 +65,13 @@ export class SelectMode {
 
   allTitle(list: Pickable[]): string {
     const n = this.checked.size;
-    return n > 0 && n === list.filter(canTick).length ? 'None' : 'All';
+    return n > 0 && n === list.filter((s) => this.tickable(s)).length ? 'None' : 'All';
   }
 }
 
-/** The ids Close N closes: the ticked sessions of this computer that are still listed. */
 export const closeIds = (list: Pickable[], sel: SelectMode): string[] =>
-  list.filter((s) => canTick(s) && sel.checked.has(s.id)).map((s) => s.id);
+  list.filter((s) => sel.tickable(s) && sel.checked.has(s.id)).map((s) => s.id);
 
-/** Arrow keys in select mode: the nearest row that can be ticked after (dir 1) or before (-1) the current
- * row; stays at the ends. With no current row, Down starts at the first such row and Up at the last. */
 export function nextRow(rows: { id: string; tick: boolean }[], current: string | null, dir: 1 | -1): string | null {
   const i = current === null ? -1 : rows.findIndex((r) => r.id === current);
   const ticks = rows.filter((r) => r.tick);
@@ -89,15 +80,12 @@ export function nextRow(rows: { id: string; tick: boolean }[], current: string |
   return rows[i]?.tick === true ? current : null;
 }
 
-// ---------- DOM (called by app.ts; nothing here runs on import) ----------
-
 export interface SelectHooks {
   sessions: () => Pickable[];
   render: () => void;
-  close: (ids: string[]) => void;
+  close: (ids: string[]) => Promise<boolean>;
 }
 
-/** The bar at the bottom of the sidebar (sidebar.selectBar): label, All, Close N, Done. */
 export function mountBar(sel: SelectMode, hooks: SelectHooks): { update: () => void } {
   const bar = document.createElement('div');
   bar.id = 'select-bar';
@@ -123,15 +111,19 @@ export function mountBar(sel: SelectMode, hooks: SelectHooks): { update: () => v
   });
   const close = mk('Close', 'sidebar.closeSelected', () => {
     const ids = closeIds(hooks.sessions(), sel);
-    sel.setSelecting(false);
-    hooks.close(ids);
-    hooks.render();
-    focusSelect();
+    const scope = sel.scope;
+    void hooks.close(ids).then((closed) => {
+      if (!closed) return;
+      sel.setSelecting(false);
+      hooks.render();
+      focusSelect(scope);
+    });
   });
   const done = mk('Done', 'sidebar.selectDone', () => {
+    const scope = sel.scope;
     sel.setSelecting(false);
     hooks.render();
-    focusSelect();
+    focusSelect(scope);
   });
   bar.append(lbl, all, close, done);
   document.querySelector('#sidebar')?.append(bar);
@@ -146,31 +138,13 @@ export function mountBar(sel: SelectMode, hooks: SelectHooks): { update: () => v
   };
 }
 
-/** The bar hides after Done / Close N: the keyboard focus goes to Select on the header. */
-function focusSelect(): void {
-  document.querySelector<HTMLElement>('#rows .side-h-btn')?.focus();
+function focusSelect(scope: string): void {
+  document.querySelector<HTMLElement>(`#rows .side-h-btn[data-scope="${CSS.escape(scope)}"]`)?.focus();
 }
 
-/** "Select" / "Done" on the first session header (sidebar.select). */
-export function headerButton(sel: SelectMode, hooks: SelectHooks): HTMLButtonElement {
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.className = 'side-h-btn';
-  b.textContent = sel.selecting ? 'Done' : 'Select';
-  b.dataset['testid'] = 'sidebar.select';
-  b.addEventListener('click', () => {
-    sel.setSelecting(!sel.selecting);
-    hooks.render();
-  });
-  return b;
-}
-
-/** A session row in select mode: a check box in place of the status dot; a click ticks (role checkbox,
- * so Space ticks too and screen readers say checked / not checked). A helper's session keeps its dot
- * and a click does nothing. */
 export function asCheckRow(b: HTMLButtonElement, s: Pickable, sel: SelectMode): void {
-  b.classList.remove('sel'); // select mode: no row is highlighted
-  if (!canTick(s)) {
+  b.classList.remove('sel');
+  if (!sel.tickable(s)) {
     b.classList.add('no-tick');
     return;
   }
@@ -197,17 +171,15 @@ export function asCheckRow(b: HTMLButtonElement, s: Pickable, sel: SelectMode): 
   }
 }
 
-/** A click on a session row in select mode: tick it. Returns true when select mode took the click. */
 export function rowClick(s: Pickable, sel: SelectMode, hooks: SelectHooks): boolean {
   if (!sel.selecting) return false;
-  if (canTick(s)) {
+  if (sel.tickable(s)) {
     sel.toggle(s.id);
-    hooks.render(); // render() keeps the focus on this row
+    hooks.render();
   }
   return true;
 }
 
-/** Up / Down in the session list while selecting: move the focus over the rows that can be ticked. */
 export function onRowsKey(e: KeyboardEvent, sel: SelectMode): void {
   if (!sel.selecting || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
   const els = [...document.querySelectorAll<HTMLElement>('#rows .row')];

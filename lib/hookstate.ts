@@ -1,36 +1,27 @@
-// Session state from Claude Code hooks (the design of cmux, manaflow-ai/cmux: hook events, not
-// the screen). Pure functions, no I/O, so they are tested with event lists.
-//
-// Event → state (checked with Claude Code 2.1.322):
-//   SessionStart → idle         UserPromptSubmit → working     PreToolUse → working
-//   PermissionRequest → needs   PostToolUse → working (the user approved; the tool ran)
-//   Notification permission_prompt / elicitation_dialog → needs; other types: no change
-//   Stop / StopFailure → idle   SessionEnd → stopped           SubagentStop: no change
-// PreToolUse of AskUserQuestion / ExitPlanMode → needs (cmux #6606: with permissions skipped,
-// Claude sends no PermissionRequest for them).
-// A 'needs' record also says what is asked (askOf): the tool and its command, file or address.
-//
-// Codex (codex-cli 0.167) sends the same events with the same payload fields (session_id,
-// tool_name), plus Interrupt when the user presses Esc → idle. It has no Notification event.
-//
-// Claude sends NO hook when the user presses Esc (an interrupted turn, a cancelled question).
-// cmux settles such a turn from terminal activity; we use the screen: when the screen has shown
-// an idle input box for SETTLE_MS since the last hook, the session is idle.
-
 export const SETTLE_MS = 3000;
+const has = (v: unknown): boolean => typeof v === 'string' && v !== '';
 const ASKS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 
 export type HookStateName = 'idle' | 'working' | 'needs' | 'stopped';
 
 export interface HookEventPayload {
   tool_name?: unknown;
+  background_tasks?: unknown;
+  agent_id?: unknown;
   tool_input?: unknown;
   notification_type?: unknown;
   session_id?: unknown;
   [key: string]: unknown;
 }
 
-/** The state after one hook event, or null when the event does not change the state. */
+export function runningTasks(payload: HookEventPayload): number {
+  const list = payload.background_tasks;
+  if (!Array.isArray(list)) return 0;
+  return list.filter(
+    (t: unknown) => typeof t === 'object' && t !== null && (t as Record<string, unknown>)['status'] === 'running',
+  ).length;
+}
+
 export function hookState(event: string, payload: HookEventPayload = {}): HookStateName | null {
   switch (event) {
     case 'SessionStart': {
@@ -54,11 +45,11 @@ export function hookState(event: string, payload: HookEventPayload = {}): HookSt
     }
     case 'Stop':
     case 'StopFailure': {
-      return 'idle';
+      return runningTasks(payload) > 0 ? 'working' : 'idle';
     }
     case 'Interrupt': {
       return 'idle';
-    } // Codex only: Esc on a turn or on an approval menu
+    }
     case 'SessionEnd': {
       return 'stopped';
     }
@@ -68,7 +59,6 @@ export function hookState(event: string, payload: HookEventPayload = {}): HookSt
   }
 }
 
-// What a permission request is about: the tool input field a person reads first.
 const ASK_DETAIL = new Map<string, string[]>([
   ['Bash', ['command']],
   ['WebFetch', ['url']],
@@ -85,14 +75,30 @@ const ASK_MAX = 2000;
 export interface Ask {
   tool: string;
   detail: string;
+  question?: true;
+  labels?: string[];
 }
 
-/**
- * What the session asks the user for: { tool, detail }, or null when the event is not a question
- * or does not name its tool. PermissionRequest carries tool_name and tool_input; so does the
- * PreToolUse of the tools in ASKS. `detail` is always a string ('' for a tool not listed above);
- * a Bash command keeps its newlines.
- */
+function firstQuestion(input: Record<string, unknown>): string {
+  const qs = input['questions'];
+  const first: unknown = Array.isArray(qs) ? qs[0] : undefined;
+  const q = typeof first === 'object' && first !== null ? (first as Record<string, unknown>)['question'] : undefined;
+  return typeof q === 'string' ? q.trim().slice(0, ASK_MAX) : '';
+}
+
+function questionLabels(input: Record<string, unknown>): string[] {
+  const qs = input['questions'];
+  if (!Array.isArray(qs)) return [];
+  const first: unknown = qs[0];
+  const opts = typeof first === 'object' && first !== null ? (first as Record<string, unknown>)['options'] : undefined;
+  if (!Array.isArray(opts)) return [];
+  return (opts as unknown[])
+    .map((o) => (typeof o === 'object' && o !== null ? (o as Record<string, unknown>)['label'] : undefined))
+    .filter((l): l is string => typeof l === 'string' && l.trim() !== '')
+    .map((l) => l.trim().slice(0, 200))
+    .slice(0, 12);
+}
+
 export function askOf(event: string, payload: HookEventPayload = {}): Ask | null {
   const tool = payload.tool_name;
   if (typeof tool !== 'string' || !tool) return null;
@@ -103,7 +109,14 @@ export function askOf(event: string, payload: HookEventPayload = {}): Ask | null
   const value = (ASK_DETAIL.get(tool) ?? [])
     .map((k) => input[k])
     .find((v): v is string => typeof v === 'string' && v.trim() !== '');
-  return { tool, detail: (value ?? '').trim().slice(0, ASK_MAX) };
+  const ask: Ask = { tool, detail: (value ?? '').trim().slice(0, ASK_MAX) };
+  if (ASKS.has(tool)) ask.question = true;
+  const labels = questionLabels(input);
+  if (ask.question === true && labels.length > 0) {
+    ask.labels = labels;
+    if (!ask.detail) ask.detail = firstQuestion(input);
+  }
+  return ask;
 }
 
 export interface HookRecord {
@@ -111,10 +124,9 @@ export interface HookRecord {
   at: number;
   sid: string;
   ask?: Ask;
+  bg?: number;
 }
 
-/** Apply one event to a record { state, at, sid, ask? }. Returns the new record (or the old one).
- * Only a 'needs' record has `ask`. */
 export function applyHook(
   rec: HookRecord | null | undefined,
   event: string,
@@ -123,15 +135,24 @@ export function applyHook(
 ): HookRecord | null {
   const state = hookState(event, payload);
   if (!state) return rec ?? null;
+  if (rec && (rec.bg ?? 0) > 0 && has(payload.agent_id) && state !== 'needs') {
+    if (rec.state !== 'needs') return rec;
+    return { state: 'working', at: now, sid: rec.sid, bg: rec.bg ?? 0 };
+  }
   const sid = typeof payload.session_id === 'string' && payload.session_id ? payload.session_id : '';
   const next: HookRecord = { state, at: now, sid: sid || (rec?.sid ?? '') };
   if (state === 'needs') {
-    // Claude Code sends PermissionRequest first and the notification some seconds later, without
-    // the tool input: the notification keeps what the request said
     const ask =
       askOf(event, payload) ?? (event === 'Notification' && rec && rec.state === 'needs' ? rec.ask : undefined);
     if (ask) next.ask = ask;
   }
+  const bg =
+    event === 'Stop' || event === 'StopFailure'
+      ? runningTasks(payload)
+      : event === 'SessionStart' || event === 'SessionEnd'
+        ? 0
+        : (rec?.bg ?? 0);
+  if (bg > 0) next.bg = bg;
   return next;
 }
 
@@ -145,54 +166,70 @@ export interface CombineInput {
   screen: ScreenLike;
   rec: HookRecord | null | undefined;
   idleSince?: number;
+  bgGoneSince?: number;
   now?: number;
 }
 
-/**
- * The state the panel shows.
- *   running:     the agent process runs in the pane (tmux)
- *   screen:      parseScreen() result ({ state, options })
- *   rec:         the hook record of this window, or null (a session started before hooks)
- *   idleSince:   since when the screen has shown 'idle' without a break (ms), or 0
- */
-export function combine({ running, screen, rec, idleSince = 0, now = Date.now() }: CombineInput): string {
+export function combine({
+  running,
+  screen,
+  rec,
+  idleSince = 0,
+  bgGoneSince = 0,
+  now = Date.now(),
+}: CombineInput): string {
   if (!running) return 'stopped';
-  if (!rec || rec.state === 'stopped') return screen.state; // no hooks in this session: the screen
-  // no input box on screen: Claude cannot take keys, even when a hook said idle (a menu or a running
-  // turn from the hooks still wins: a menu replaces the input box)
+  if (!rec || rec.state === 'stopped') return screen.state;
   if (screen.state === 'starting' && rec.state === 'idle') return 'starting';
-  if (screen.options && screen.options.length >= 2) return 'needs'; // a real menu (key hint + selection)
+  if (screen.options && screen.options.length >= 2) return 'needs';
   if (rec.state === 'idle') return 'idle';
-  // working / needs: Esc sends no hook. A screen that stayed idle since the last hook ends it.
-  if (idleSince && now - Math.max(idleSince, rec.at) >= SETTLE_MS) return 'idle';
+  const settled = (since: number): boolean => since > 0 && now - Math.max(since, rec.at) >= SETTLE_MS;
+  if ((rec.bg ?? 0) > 0) {
+    if (settled(bgGoneSince)) return 'idle';
+    return settled(idleSince) ? 'working' : rec.state;
+  }
+  if (settled(idleSince)) return 'idle';
   return rec.state;
 }
 
-/**
- * Windows whose Claude the panel just started and that have not sent SessionStart yet. Keys typed
- * into such a Claude can be lost, and right after the folder-trust prompt they can stop the window
- * from reading keys at all (staged A->B test, 2026-11-19: the first message of a new remote session
- * was typed 0.2 s after the trust answer, SessionStart came 0.25 s later, and that Claude then ignored
- * every key, also Ctrl-C). Claude runs no hooks before the trust answer, and SessionStart comes when
- * it is ready, so the delivery queue holds messages for these windows until then.
- */
+export interface SessionState {
+  state: string;
+  background: boolean;
+}
+
+export function sessionState(input: CombineInput): SessionState {
+  const state = combine(input);
+  const rec = input.rec;
+  if (state !== 'working' || !rec || (rec.bg ?? 0) <= 0) return { state, background: false };
+  const turn: HookRecord = { state: rec.state, at: rec.at, sid: rec.sid };
+  if (rec.ask) turn.ask = rec.ask;
+  return { state, background: combine({ ...input, rec: turn }) === 'idle' };
+}
+
+export const takesInput = (s: { state?: string; background?: boolean }): boolean =>
+  s.state === 'idle' || (s.state === 'working' && s.background === true);
+
+export interface ScreenSince {
+  idleSince: number;
+  bgGoneSince: number;
+}
+
+export function screenSince(
+  prev: ScreenSince,
+  screen: { state: string; background?: boolean | undefined },
+  now: number,
+): ScreenSince {
+  if (screen.state !== 'idle') return { idleSince: 0, bgGoneSince: 0 };
+  const idleSince = prev.idleSince || now;
+  if (screen.background === true) return { idleSince, bgGoneSince: 0 };
+  return { idleSince, bgGoneSince: prev.bgGoneSince || now };
+}
+
 export interface StartGate {
-  /** The panel typed `claude` (with the state hooks) into window `id` (at `now`, ms). */
   starting: (id: string, now?: number) => void;
-  /** A hook event from window `id`: SessionStart (ready) and SessionEnd (gone) end the hold. */
   hook: (id: string, event: string) => void;
-  /**
-   * One poll of window `id`. Ends the hold, and returns why, when
-   *   - the agent process ended after it ran (the user chose "No, exit" at the trust prompt), or
-   *   - the screen has shown the idle input box for `settleMs` (a SessionStart hook that was lost:
-   *     the hooks post with a 1 s limit). Returns '' otherwise.
-   * A pane that has not run the agent yet is still the shell that `claude` was typed into.
-   */
   poll: (id: string, o: { running: boolean; idleSince: number; now?: number }) => string;
-  /** Forget the windows that are gone (tmux reuses window ids after its server restarts). `ids` is
-   * the window list a poll read at `listedAt`: a window held after that may simply not be in it yet. */
   keep: (ids: ReadonlySet<string>, listedAt: number) => void;
-  /** True while nothing may be typed into window `id` yet. */
   waiting: (id: string) => boolean;
 }
 
@@ -227,15 +264,9 @@ export function createStartGate(settleMs: number = SETTLE_MS): StartGate {
   };
 }
 
-/** What the send action does with a message: a window held for its SessionStart gets it through the
- * delivery queue (typed once Claude is ready); a window whose state is 'starting' (no input box: text
- * typed there waits in the terminal and runs in the shell when Claude exits) is refused; any other
- * window gets it typed now. */
 export const sendMode = (gate: StartGate, id: string, state: string): 'queue' | 'refuse' | 'type' =>
   gate.waiting(id) ? 'queue' : state === 'starting' ? 'refuse' : 'type';
 
-/** The send action's check of `tmux send-keys` (null = tmux failed): an error, never an answer that
- * says nothing about a message that was not typed. */
 export function checkTyped(out: string | null): void {
   if (out === null) throw new Error('The message could not be typed into this session');
 }

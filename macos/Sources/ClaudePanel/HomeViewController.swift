@@ -1,13 +1,11 @@
 import AppKit
 
-/// Home: the first thing the user sees. A large Ask box, then what needs the user,
-/// then recent requests and where they went.
 final class HomeViewController: NSViewController {
     private let stack = NSStackView()
     private let needsStack = NSStackView()
     private let requestsStack = NSStackView()
-    private let needsHeader = label("Needs you", size: 13, weight: .semibold, color: .secondaryLabelColor)
-    private let requestsHeader = label("Recent requests", size: 13, weight: .semibold, color: .secondaryLabelColor)
+    private let needsHeader = Theme.sectionHeader("Needs you")
+    private let requestsHeader = Theme.sectionHeader("Recent requests")
     private var composer: ComposerBox!
     private let commandList = SuggestionList()
     private var commandPicker: CommandPicker!
@@ -22,35 +20,35 @@ final class HomeViewController: NSViewController {
         doc.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = doc
 
-        let greet = label("What should Claude work on?", size: 28, weight: .semibold)
+        let greet = label("What should Claude work on?", .display, weight: .semibold)
         greet.alignment = .center
-        let sub = label("Ask once. It goes to the right session, or a new one in the right folder.", size: 14, color: .secondaryLabelColor)
+        let sub = label("Ask once. It goes to the right session, or a new one in the right folder.", .headline, color: .secondaryLabelColor)
         sub.alignment = .center
         composer = ComposerBox(placeholder: "Ask anything…", idPrefix: "home.ask") { [weak self] t, files in self?.ask(t, files) }
         composer.minHeight = 70
         composer.draftKey = "home"
         commandPicker = CommandPicker(composer: composer, list: commandList)
-        let hint = label("Enter to send · Shift+Enter for a new line · / for Claude Code commands · paste or drop images", size: 11, color: .tertiaryLabelColor)
+        let hint = label("Enter to send · Shift+Enter for a new line · / for Claude Code commands · paste or drop images", .caption, color: .tertiaryLabelColor)
         hint.alignment = .center
 
         for s in [needsStack, requestsStack] {
             s.orientation = .vertical
             s.alignment = .leading
-            s.spacing = 8
+            s.spacing = Theme.Space.s
             s.translatesAutoresizingMaskIntoConstraints = false
         }
 
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 12
+        stack.spacing = Theme.Space.m
         stack.translatesAutoresizingMaskIntoConstraints = false
         [greet, sub, composer, commandList, hint].forEach { stack.addArrangedSubview($0) }
-        stack.setCustomSpacing(6, after: composer)
-        stack.setCustomSpacing(8, after: greet)
-        stack.setCustomSpacing(22, after: sub)
-        stack.setCustomSpacing(36, after: hint)
-        for v in [needsHeader, needsStack, requestsHeader, requestsStack] as [NSView] { stack.addArrangedSubview(v) }
-        stack.setCustomSpacing(26, after: needsStack)
+        stack.setCustomSpacing(Theme.Space.s, after: composer)
+        stack.setCustomSpacing(Theme.Space.s, after: greet)
+        stack.setCustomSpacing(Theme.Space.xl, after: sub)
+        stack.setCustomSpacing(Theme.Space.xxl, after: hint)
+        for v in [firstUse, needsHeader, needsStack, requestsHeader, requestsStack] as [NSView] { stack.addArrangedSubview(v) }
+        stack.setCustomSpacing(Theme.Space.xl, after: needsStack)
         doc.addSubview(stack)
 
         NSLayoutConstraint.activate([
@@ -68,6 +66,7 @@ final class HomeViewController: NSViewController {
             greet.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sub.widthAnchor.constraint(equalTo: stack.widthAnchor),
             needsHeader.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            firstUse.widthAnchor.constraint(equalTo: stack.widthAnchor),
             requestsHeader.widthAnchor.constraint(equalTo: stack.widthAnchor),
             needsStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
             requestsStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
@@ -81,11 +80,30 @@ final class HomeViewController: NSViewController {
         reload()
     }
 
+    private lazy var firstUse: NSView = {
+        let box = NSStackView()
+        box.orientation = .vertical
+        box.alignment = .centerX
+        box.spacing = Theme.Space.s
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.setAccessibilityIdentifier("home.firstUse")
+        let t = label("No sessions yet", .headline, weight: .semibold)
+        t.alignment = .center
+        let d = label("Write a request above: Thoth starts a Claude Code session in the right folder and sends it there. Or choose a folder yourself.",
+                      .body, color: .secondaryLabelColor, lines: 3)
+        d.alignment = .center
+        let b = ActionButton("New Session…", symbol: "plus") { AppDelegate.shared.window.showNewSession() }
+        b.setAccessibilityIdentifier("home.firstUse.newSession")
+        for v in [t, d, b] as [NSView] { box.addArrangedSubview(v) }
+        d.widthAnchor.constraint(lessThanOrEqualTo: box.widthAnchor).isActive = true
+        box.isHidden = true
+        return box
+    }()
+
     private func ask(_ text: String, _ files: [String]) {
-        RouteWatcher.shared.send(text, files)   // a failure shows a sheet with Try Again / Edit
+        RouteWatcher.shared.send(text, files)
     }
 
-    /// A failed request's text goes back into the Ask box ("Edit" in RouteWatcher's sheet).
     func restore(_ text: String, _ files: [String]) {
         _ = view
         composer.setDraft(text, files: files.map { URL(fileURLWithPath: $0) })
@@ -96,24 +114,20 @@ final class HomeViewController: NSViewController {
         guard isViewLoaded else { return }
         let b = Backend.shared
 
-        // jump to the session once the router sent my request
-        if let r = b.routes.first(where: { RouteWatcher.shared.isMine($0.id) }) {
-            if let t = r.target, r.decided != nil, b.session(t) != nil {
-                RouteWatcher.shared.done(r.id)
-                Toast.show("→ \(r.targetName ?? "session"): \(r.reason ?? "")")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { AppDelegate.shared.window.show(.session(t)) }
-                return
-            }
+        if let (r, t) = RouteWatcher.shared.jumpNow(b.routes) {
+            Toast.show("→ \(r.targetName ?? "session"): \(r.reason ?? "")")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { AppDelegate.shared.window.show(.session(t)) }
+            return
         }
 
-        // Needs you
+        firstUse.isHidden = !States.firstUse(loaded: b.connected, sessions: b.sessions.count, requests: b.routes.filter { $0.status != "dry" }.count)
+
         needsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let needs = b.sessions.filter { $0.sessionState == .needs && !$0.isOffline }   // an offline helper cannot answer
+        let needs = b.sessions.filter { $0.sessionState == .needs && !$0.isOffline }
         needsHeader.isHidden = needs.isEmpty
         needsStack.isHidden = needs.isEmpty
         for s in needs { needsStack.addArrangedSubview(needsRow(s)) }
 
-        // Requests
         requestsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let routes = Array(b.routes.filter { $0.status != "dry" }.prefix(8))
         requestsHeader.isHidden = routes.isEmpty
@@ -128,10 +142,10 @@ final class HomeViewController: NSViewController {
         card.accessibleName = "Needs you: \(s.name)"
         card.setAccessibilityIdentifier("home.needs.\(s.name)")
         let dot = StatusDot(); dot.state = .needs
-        let name = label(s.name, size: 13, weight: .semibold)
-        let q = label(s.question.isEmpty ? "\(s.agentName) is waiting for your choice." : s.question, size: 12, color: .secondaryLabelColor, lines: 2)
+        let name = label(s.name, .body, weight: .semibold)
+        let q = label(s.question.isEmpty ? "\(s.agentName) is waiting for your choice." : s.question, .body, color: .secondaryLabelColor, lines: 2)
         let buttons = NSStackView()
-        buttons.spacing = 6
+        buttons.spacing = Theme.Space.s
         buttons.translatesAutoresizingMaskIntoConstraints = false
         for o in s.options.prefix(4) {
             let btn = ActionButton(o.label) { Backend.shared.post("choose", ["id": s.id, "n": o.n]) }
@@ -182,19 +196,17 @@ final class HomeViewController: NSViewController {
         case "error": pill.set(text: r.statusLabel, color: Theme.red, filled: true)
         default: pill.set(text: r.statusLabel, color: Theme.amber)
         }
-        // a task of a split request: "↳ 1/3" under its request
-        let text = label(r.part.map { "↳ \($0)  \(r.text)" } ?? r.text, size: 13, weight: .medium)
-        let time = label(Date(timeIntervalSince1970: r.ts / 1000).formatted(date: .omitted, time: .shortened), size: 11, color: .tertiaryLabelColor)
+        let text = label(r.part.map { "↳ \($0)  \(r.text)" } ?? r.text, .body, weight: .medium)
+        let time = label(Date(timeIntervalSince1970: r.ts / 1000).formatted(date: .omitted, time: .shortened), .caption, color: .tertiaryLabelColor)
         time.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let reason = label(r.error ?? r.reason ?? "", size: 12, color: .secondaryLabelColor, lines: 2)
+        let reason = label(r.error ?? r.reason ?? "", .body, color: .secondaryLabelColor, lines: 2)
         let dismiss = ActionButton("", symbol: "xmark") { Backend.shared.post("dismissRoute", ["routeId": r.id]) }
         dismiss.isBordered = false
         dismiss.toolTip = "Remove"
         let top = NSStackView(views: [pill, text])
-        top.spacing = 8
+        top.spacing = Theme.Space.s
         top.translatesAutoresizingMaskIntoConstraints = false
         if let t = r.target, let s = Backend.shared.session(t) {
-            // clicking the request opens the session it went to (like its "→ name" button)
             card.onClick = { AppDelegate.shared.window.show(.session(t)) }
             let go = ActionButton("→ \(s.name)") { AppDelegate.shared.window.show(.session(t)) }
             go.setAccessibilityIdentifier("home.request.\(r.id).go")
@@ -217,7 +229,6 @@ final class HomeViewController: NSViewController {
         if r.status == "ask" || r.status == "error" {
             let opts = WrapStack()
             var seen = Set<String>()
-            // first choice: just start it, in the default folder (no folder picking needed)
             let def = Backend.shared.defaultFolder
             if !def.isEmpty {
                 let b = ActionButton("New session in \((def as NSString).lastPathComponent)", symbol: "plus", prominent: true) {
@@ -266,7 +277,6 @@ final class HomeViewController: NSViewController {
     }
 }
 
-/// Lays out buttons left to right and wraps to new lines.
 final class WrapStack: FlippedView {
     private var items: [NSView] = []
     private var heightC: NSLayoutConstraint!

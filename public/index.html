@@ -37,6 +37,7 @@
           <span>All Devices</span>
         </button>
       </div>
+      <div id="confirms"></div>
       <div id="joins"></div>
       <div id="rows"></div>
     </nav>
@@ -54,7 +55,6 @@
       <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 3.5v13" stroke="currentColor" stroke-width="1.5"/></svg>
     </button>
 
-    <!-- Home (New Request): HomeViewController.swift. The Ask box, Needs you, Recent requests -->
     <section id="page-home" class="page home hidden" data-page="home">
       <div class="home-col">
         <h1 class="home-title">What should Claude work on?</h1>
@@ -70,12 +70,16 @@
           </button>
           <input id="ask-file" type="file" multiple hidden accept=".png,.jpg,.jpeg,.gif,.webp,.heic,.pdf,.txt,.md,.csv,.tsv,.json,.yaml,.yml,.xml,.html,.htm,.log,.ipynb,.py,.js,.ts,.swift,.java,.go,.rs,.c,.cpp,.h,.rb,.sh,.sql">
         </form>
-        <!-- Claude Code commands: CommandMenu.swift SuggestionList (public/command_menu.ts) -->
         <div id="ask-commands" class="cmd-list hidden" role="listbox" aria-label="Claude Code commands" data-testid="home.commands">
           <div class="cmd-head"></div>
           <div class="cmd-scroll" data-testid="home.commands.scroll"></div>
         </div>
         <p class="home-hint">Enter to send · Shift+Enter for a new line · / for Claude Code commands · paste or drop images</p>
+        <div id="first-use" class="first-use hidden" data-testid="home.firstUse">
+          <h2>No sessions yet</h2>
+          <p>Write a request above: Thoth starts a Claude Code session in the right folder and sends it there. Or choose a folder yourself.</p>
+          <button type="button" id="first-new" class="btn" data-testid="home.firstUse.newSession">New Session…</button>
+        </div>
         <div id="needs-wrap" class="home-group hidden">
           <h2 class="home-h">Needs you</h2>
           <div id="needs" class="home-list"></div>
@@ -87,7 +91,6 @@
       </div>
     </section>
 
-    <!-- All Sessions: SessionsViewController.swift. Sessions grouped by project folder -->
     <section id="page-sessions" class="page sessions hidden" data-page="sessions">
       <div class="page-head">
         <div class="ph-text">
@@ -104,14 +107,13 @@
       <p id="s-empty" class="s-empty hidden"></p>
     </section>
 
-    <!-- All Devices: EverywhereViewController.swift -->
     <section id="page-devices" class="page devices hidden" data-page="devices">
       <h1 class="page-title" data-testid="everywhere.title">All Devices</h1>
       <p class="page-sub">Every Claude Code, Codex and oh-my-pi session on every device, from your brain. Add a computer here, or remove one.</p>
       <div class="dev-row">
         <div id="dev-chips" class="dev-chips"></div>
         <div class="dev-btns">
-          <button id="dev-add" class="btn primary" type="button" title="Connect another computer to your brain" data-testid="everywhere.addDevice">
+          <button id="dev-add" class="btn primary" data-guarded type="button" title="Connect another computer to your brain" data-testid="everywhere.addDevice">
             <svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>Add Computer</button>
           <button id="dev-sync" class="btn" type="button" data-testid="everywhere.sync">
             <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M15.5 8A6 6 0 0 0 4.6 6.3M4.5 12a6 6 0 0 0 10.9 1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M4 3v3.6h3.6M16 17v-3.6h-3.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>Sync Now</button>
@@ -125,48 +127,50 @@
           <button type="button" data-agent="" class="on">All</button><button type="button" data-agent="claude">Claude</button><button type="button" data-agent="codex">Codex</button><button type="button" data-agent="omp">oh-my-pi</button>
         </div>
       </div>
-      <p id="dev-status" class="dev-status" data-testid="everywhere.status"></p>
+      <p class="dev-status-row"><span id="dev-status" class="dev-status" data-testid="everywhere.status"></span><span id="dev-loading" class="spin hidden" role="status" aria-label="Loading" data-testid="everywhere.loading"></span></p>
       <div id="dev-results" class="dev-results"></div>
     </section>
 
-    <!-- Session: SessionDetailViewController.swift -->
+    <section id="page-settings" class="page settings hidden" data-page="settings">
+      <h1 class="page-title" data-testid="settings.title">Settings</h1>
+      <p class="page-sub">Everything Thoth lets you change: how it looks, your computers and the brain.</p>
+      <div id="set-body" class="set-body"><p class="page-sub">Loading…</p></div>
+    </section>
+
+    <section id="page-setup" class="page setup-page hidden" data-page="setup">
+      <button id="setup-back" class="btn setup-back" type="button" data-testid="setupPage.back">‹ Settings</button>
+      <iframe id="setup-frame" class="setup-frame" title="Set up Thoth" data-testid="setup.web"></iframe>
+    </section>
+
     <section id="detail" class="detail hidden" data-page="session">
       <header class="detail-head">
         <div class="dh-left">
           <div class="title-wrap">
             <span id="d-dot" class="dot"></span>
-            <h2 id="d-name" title="Double-click to rename" data-testid="detail.name"></h2>
-            <input id="d-name-edit" class="name-edit hidden" maxlength="30" autocomplete="off" spellcheck="false" aria-label="Session name">
-            <button id="d-edit" class="icon-btn d-edit" type="button" title="Rename" aria-label="Rename" data-testid="detail.rename">
-              <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M13.6 3.4l3 3-9.3 9.3-3.9.9.9-3.9z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M11.8 5.2l3 3" stroke="currentColor" stroke-width="1.6"/></svg>
-            </button>
+            <h2 id="d-name" data-testid="detail.name"></h2>
+            <input id="d-name-edit" class="name-edit hidden" autocomplete="off" spellcheck="false" aria-label="Session name">
             <span class="d-pills"><span id="d-state" class="pill" data-testid="detail.state"></span><span id="d-agent" class="pill agent hidden" title="Runs the Codex CLI">Codex</span></span>
-            <span id="d-title" class="d-title"></span>
           </div>
-          <div id="d-path" class="d-path"></div>
+          <div id="d-path" class="d-path" data-testid="detail.meta"></div>
         </div>
         <div class="actions">
           <div id="d-mode" class="mode-seg" role="radiogroup" aria-label="View" data-testid="detail.mode">
-            <button type="button" data-mode="chat" title="Chat view or the raw terminal">Chat</button><button type="button" data-mode="terminal">Terminal</button>
+            <button type="button" data-mode="chat" title="Chat view or the raw terminal">Chat</button><button type="button" data-mode="terminal">Terminal</button><button type="button" data-mode="changes" title="The code this session added, removed and changed">Changes</button>
           </div>
           <button id="a-start" class="btn primary" type="button" data-testid="detail.resume">
             <svg viewBox="0 0 20 20" width="11" height="11" aria-hidden="true"><path d="M5.5 3.5v13l11-6.5z" fill="currentColor"/></svg><span>Resume</span></button>
           <button id="a-stop" class="btn" type="button" data-testid="detail.stop">
             <svg viewBox="0 0 20 20" width="11" height="11" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2" fill="currentColor"/></svg>Stop</button>
-          <button id="a-fetch" class="btn hidden" type="button" title="Take the committed work of this session to this Mac as a branch helper/&lt;computer&gt;/&lt;name&gt;. Your checkout does not change." data-testid="detail.fetch">
-            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><circle cx="10" cy="10" r="7.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 6v7M7 10.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Fetch Result</span></button>
-          <button id="a-finder" class="btn icon" type="button" title="Show in Finder" aria-label="Show in Finder" data-testid="detail.finder">
-            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg></button>
-          <button id="a-code" class="btn" type="button" data-testid="detail.code">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M7 6l-4 4 4 4M13 6l4 4-4 4M11.2 4.5l-2.4 11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>VS Code</button>
-          <button id="a-close" class="btn icon" type="button" title="Close session" aria-label="Close session" data-testid="detail.close">
+          <button id="a-more" class="btn icon" type="button" title="More actions" aria-label="More actions" aria-haspopup="menu" data-testid="detail.more">
+            <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7.3" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="6.6" cy="10" r="1.1" fill="currentColor"/><circle cx="10" cy="10" r="1.1" fill="currentColor"/><circle cx="13.4" cy="10" r="1.1" fill="currentColor"/></svg></button>
+          <button id="a-close" class="btn icon a-close" type="button" title="Close session" aria-label="Close session" data-testid="detail.close">
             <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="7.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M7.4 7.4l5.2 5.2M12.6 7.4l-5.2 5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
         </div>
       </header>
 
       <div id="notice" class="notice hidden" data-testid="detail.notice"></div>
 
-      <div id="term-wrap"><iframe id="chat" class="hidden" title="Chat" data-testid="detail.chat"></iframe><div id="term"></div></div>
+      <div id="term-wrap"><iframe id="chat" class="hidden" title="Chat" data-testid="detail.chat"></iframe><iframe id="changes" class="hidden" title="Changes" data-testid="detail.changes"></iframe><div id="term"></div></div>
 
       <div id="choice" class="choice hidden" data-testid="detail.choiceBar">
         <svg class="bell" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="currentColor"/><path d="M10 5.2v6" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><circle cx="10" cy="14.6" r="1.3" fill="#fff"/></svg>
@@ -191,12 +195,10 @@
   </main>
 </div>
 
-<!-- New Session: NewSessionController.swift -->
 <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="m-title" data-testid="newSession">
   <div class="modal-card new-card">
     <div class="m-head">
       <h3 id="m-title">New Session</h3>
-      <!-- "This Mac", then the helper computers (GET /api/peers): NewSessionController.computerPopup -->
       <label id="m-computer-wrap" class="m-computer" title="Where the new conversation runs. On another computer, the code of this folder's git project goes there; your checkout does not change.">Computer:
         <select id="m-computer" class="recent-pop" data-testid="newSession.computer"></select></label>
     </div>
@@ -225,18 +227,16 @@
     </div>
     <div class="dialog-foot">
       <button type="button" class="btn" id="m-cancel">Cancel</button>
-      <button type="button" class="btn" id="m-continue" data-testid="newSession.continue">Continue Selected</button>
+      <button type="button" class="btn" id="m-continue" data-testid="newSession.continue" disabled>Continue Selected</button>
     </div>
   </div>
 </div>
 
-<!-- A request that was not sent: RouteWatcher.swift -->
 <div id="route-failed" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="rf-h" data-testid="route.failed">
   <div class="modal-card rf-card">
     <h3 id="rf-h">Your request was not sent</h3>
     <p id="rf-body" class="rf-body"></p>
     <div class="dialog-foot">
-      <!-- macOS alert order: the first button (Try Again) is on the right -->
       <button type="button" class="btn" data-close>Close</button>
       <button type="button" class="btn" id="rf-edit" data-testid="route.failed.edit">Edit</button>
       <button type="button" class="btn primary" id="rf-retry" data-testid="route.failed.retry">Try Again</button>
@@ -244,32 +244,6 @@
   </div>
 </div>
 
-<!-- Settings: the look, as in the Mac app (SettingsWindow.swift) -->
-<div id="settings" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-h">
-  <div class="modal-card settings-card">
-    <header><h3 id="settings-h">Appearance</h3><button class="x" data-close aria-label="Close">✕</button></header>
-    <p class="hint">How Thoth looks. It changes at once; your sessions keep running.</p>
-    <div class="looks">
-      <button class="look-card" data-look="original" data-testid="settings.look.original">
-        <span class="look-t">Original</span><span class="look-d">System colours. Follows light and dark mode.</span>
-      </button>
-      <button class="look-card" data-look="website" data-testid="settings.look.website">
-        <span class="look-t">Website</span><span class="look-d">Ink on paper, like the Thoth website. Light only.</span>
-      </button>
-    </div>
-  </div>
-</div>
-
-<!-- Rename Session, as in the Mac app -->
-<div id="rename" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rename-h">
-  <form class="modal-card rename-card">
-    <h3 id="rename-h">Rename Session</h3>
-    <input id="rename-input" maxlength="30" autocomplete="off">
-    <div class="dialog-foot"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Rename</button></div>
-  </form>
-</div>
-
-<!-- An alert (NSAlert): title, text, buttons. The first button is the default, on the right -->
 <div id="alert" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="al-h" data-testid="alert">
   <div class="modal-card alert-card">
     <h3 id="al-h"></h3>
@@ -278,7 +252,6 @@
   </div>
 </div>
 
-<!-- Add a Computer / Reconnect: AddDeviceController.swift -->
 <div id="add-device" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ad-h" data-testid="addDevice">
   <div class="modal-card ad-card">
     <h3 id="ad-h">Add a Computer</h3>
@@ -315,6 +288,8 @@
 
 <div id="menu" class="ctx hidden" role="menu"></div>
 <div id="toast" class="toast hidden" role="status"></div>
+<div id="error-toast" class="error-toast hidden" role="alert" data-testid="errorToast"><span id="et-text"></span><button type="button" id="et-close" class="btn small ghost" aria-label="Close error" data-testid="errorToast.close">✕</button></div>
+<div id="undo" class="undo-bar hidden" role="status" data-testid="undoBar"><span id="undo-text"></span><button type="button" id="undo-btn" class="btn small" data-testid="undoBar.undo">Undo</button></div>
 
 <script src="/xterm.js"></script>
 <script src="/addon-fit.js"></script>

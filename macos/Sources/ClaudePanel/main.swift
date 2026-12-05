@@ -4,7 +4,7 @@ import UserNotifications
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static var shared: AppDelegate!
     var window: MainWindowController!
-    private var prevStates: [String: String] = [:]
+    private var prevKeys: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
@@ -12,15 +12,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Backend.shared.start()
         window = MainWindowController()
         setUpNotifications()
+        TestDriver.start()
         Backend.shared.onChange.append { [weak self] in self?.notifyChanges() }
         RouteWatcher.shared.start()
         launchGate(deadline: Date().addingTimeInterval(30), started: Date())
         if Instance.background { listenForVerifyPaste() }
     }
 
-    /// Background verify instance only: a key press cannot reach an app that is not in
-    /// front, so the verify script asks for Paste with a notification. It runs the same
-    /// paste(_:) as Cmd+V in the session composer, reading the instance's own pasteboard.
     private func listenForVerifyPaste() {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(verifyPaste),
@@ -43,25 +41,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    // MARK: first run (W1): setup window or normal window
-
     let setup = SetupWindowController()
     private var gateDone = false
 
-    /// Ask the server whether setup is done. Done (or an old server): the normal window.
-    /// Not done: the setup window. No answer yet: the setup window's "Starting…" state after a moment, an error after 30 s.
-    /// Setup was finished on this Mac before (saved when the server says so). Such a launch opens
-    /// the normal window at once, even while the server is still starting (after a restart of the
-    /// Mac it can take many seconds): the window waits for it and shows the last page.
     static let setupSeenKey = "setupDoneSeen"
 
     private func launchGate(deadline: Date, started: Date) {
         if UserDefaults.standard.bool(forKey: Self.setupSeenKey) && !gateDone {
             gateDone = true
             showMain()
-            // the state folder can be new (moved, wiped): then setup runs again
             Backend.shared.fetchSetupDone { [weak self] done in
-                if done == false { UserDefaults.standard.set(false, forKey: Self.setupSeenKey); self?.showSetup(.firstRun) }
+                if done == false { UserDefaults.standard.set(false, forKey: Self.setupSeenKey); self?.showSetup() }
             }
             return
         }
@@ -69,15 +59,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             guard let self, !self.gateDone else { return }
             if let done {
                 self.gateDone = true
-                if done { UserDefaults.standard.set(true, forKey: Self.setupSeenKey); self.showMain() } else { self.showSetup(.firstRun) }
+                if done { UserDefaults.standard.set(true, forKey: Self.setupSeenKey); self.showMain() } else { self.showSetup() }
                 return
             }
             if Date() > deadline {
                 self.gateDone = true
-                self.showSetup(.firstRun)   // the window waits, then shows the error with Copy diagnostics
+                self.showSetup()
                 return
             }
-            if Date().timeIntervalSince(started) > 1.5, !self.setup.window!.isVisible { self.showSetup(.firstRun) }
+            if Date().timeIntervalSince(started) > 1.5, !self.setup.window!.isVisible { self.showSetup() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.launchGate(deadline: deadline, started: started) }
         }
     }
@@ -87,20 +77,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Instance.activate()
     }
 
-    func showSetup(_ mode: SetupWindowController.Mode) {
+    func showSetup() {
         setup.onFinished = { [weak self] in
             self?.gateDone = true
             Backend.shared.fetchSetupDone { done in if done == true { UserDefaults.standard.set(true, forKey: AppDelegate.setupSeenKey) } }
             self?.showMain()
         }
-        setup.present(mode)
+        setup.present()
     }
 
 
+    private func setupFirst() -> Bool {
+        guard let w = setup.window, w.isVisible || w.isMiniaturized else { return false }
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        setup.showWindow(nil)
+        Instance.activate()
+        return true
+    }
+
+    func showSettings() {
+        if setupFirst() { return }
+        guard gateDone else { NSSound.beep(); return }
+        Instance.activate()
+        window.showWindow(nil)
+        window.show(.settings)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Switch the look now: save it, then build the main window again on the same page (views read
-    /// the look when they are built). Sessions keep running; only the window is new.
     func setLook(_ look: Theme.Look) {
         guard look != Theme.look else { return }
         UserDefaults.standard.set(look.rawValue, forKey: Theme.lookKey)
@@ -108,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         guard let old = window else { return }
         let page = old.page, visible = old.window?.isVisible ?? false
         old.window?.saveFrame(usingName: "ClaudePanelMain")
+        old.window?.setFrameAutosaveName("")
         old.window?.orderOut(nil)
         window = MainWindowController()
         window.show(page)
@@ -115,7 +120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         old.close()
     }
 
-    /// claudepanel://session/<tmux window id>  (used by `thoth adopt` / the /panel command)
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme == Instance.urlScheme {
             let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).removingPercentEncoding ?? ""
@@ -126,7 +130,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    /// The new window shows up in the backend state within a poll or two.
     private func openWhenKnown(_ id: String, tries: Int) {
         if Backend.shared.session(id) != nil { window.show(.session(id)); return }
         guard tries > 0 else { return }
@@ -138,14 +141,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !Closing.quitNow else { return .terminateNow }
+        var replied = false
+        let reply = { DispatchQueue.main.async { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } } }
+        Closing.flush(done: reply)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: reply)
+        return .terminateLater
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        noticesMayBeStale()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        // only the view session ends; Claude sessions keep running in tmux
         TerminalHost.shared.stop()
     }
 
-    // MARK: notifications (needs you / finished), only when the app is not in front
-
     private var notificationsAvailable: Bool { Bundle.main.bundleIdentifier != nil && !Instance.isTest }
+    private var categories: [String: UNNotificationCategory] = [:]
+    private var categoryOrder: [String] = []
+    private var deliveredNeeds: Set<String> = []
+    private var lastAtTurnStart: [String: String] = [:]
+    private var pendingDone: [String: Date] = [:]
+    private var doneCheck = false
 
     private func setUpNotifications() {
         guard notificationsAvailable else { return }
@@ -154,22 +173,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         c.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
-    private func notifyChanges() {
-        for s in Backend.shared.sessions {
-            let prev = prevStates[s.id]
-            prevStates[s.id] = s.state
-            guard let prev, prev != s.state, !s.isOffline else { continue }
-            if s.sessionState == .needs { post("\(s.name) needs you", s.question.isEmpty ? "\(s.agentName) is waiting for your choice." : s.question, id: s.id) }
-            if prev == "working" && s.sessionState == .idle { post("\(s.name) is done", s.last, id: s.id) }
-        }
+    private var looking: Bool {
+        let w = window?.window
+        return NSApp.isActive && w?.isVisible == true && w?.isMiniaturized == false && (w?.isKeyWindow == true || w?.isMainWindow == true)
     }
 
-    /// A join request's notification: the server sends one `joinNotice` per request id (lib/join_requests.ts
-    /// Notices), also when the app is in front: the owner may not look at the sidebar.
+    private var openSession: String? {
+        if case .session(let id) = window?.page { return id }
+        return nil
+    }
+
+    private func notifyChanges() {
+        guard window != nil else { return }
+        let open = openSession, look = looking
+        let list = Backend.shared.sessions.map(\.shown)
+        for s in list {
+            let prev = prevKeys[s.id]
+            prevKeys[s.id] = NoticeRule.key(s)
+            if s.state == "working" && prev != "working" { lastAtTurnStart[s.id] = s.last }
+            if s.state != "idle" { pendingDone[s.id] = nil }
+            var n = NoticeRule.notice(s, prev: prev, agent: s.agentName)
+            if n?.needs == false { pendingDone[s.id] = Date(); n = nil }
+            if let since = pendingDone[s.id], s.state == "idle" {
+                guard NoticeRule.doneReady(last: s.last, atTurnStart: lastAtTurnStart[s.id], waited: Date().timeIntervalSince(since)) else {
+                    if !doneCheck {
+                        doneCheck = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.doneCheck = false; self?.notifyChanges() }
+                    }
+                    continue
+                }
+                pendingDone[s.id] = nil
+                n = NoticeRule.notice(s, prev: "working", agent: s.agentName)
+            }
+            guard let n, NoticePrefs.wants(n) else { continue }
+            if NoticeRule.place(looking: look, openSession: open, id: s.id) == .system { post(n, agent: s.agentName) }
+        }
+        takeBackStale(list, looking: look, openSession: open)
+        updateBadge(list)
+    }
+
+    func noticesMayBeStale() {
+        let list = Backend.shared.sessions.map(\.shown)
+        takeBackStale(list, looking: looking, openSession: openSession)
+    }
+
+    private func takeBackStale(_ list: [Session], looking: Bool, openSession: String?) {
+        let gone = deliveredNeeds.filter { id in
+            NoticeRule.takeBack(state: list.first { $0.id == id }?.state, looking: looking, openSession: openSession, id: id)
+        }
+        guard !gone.isEmpty else { return }
+        deliveredNeeds.subtract(gone)
+        for id in gone { testLog("takeBack", NoticeRule.Notice(id: id, title: "", body: "", needs: true)) }
+        guard notificationsAvailable else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: gone.map(SystemNotice.identifier))
+    }
+
+    private func updateBadge(_ list: [Session]) {
+        let label = NoticePrefs.badge ? NoticeRule.badge(list) : nil
+        if NSApp.dockTile.badgeLabel != label { NSApp.dockTile.badgeLabel = label }
+    }
+
+    func noticePrefsChanged() { updateBadge(Backend.shared.sessions.map(\.shown)) }
+
+    private func testLog(_ kind: String, _ n: NoticeRule.Notice) {
+        guard Instance.isTest else { return }
+        let actions = SystemNotice.actions(n).map(\.title).joined(separator: "|")
+        let line = [String(Date().timeIntervalSince1970), kind, n.id, n.title, n.subtitle,
+                    n.body.replacingOccurrences(of: "\n", with: " "), actions,
+                    n.key.replacingOccurrences(of: "\n", with: "\\n")].joined(separator: "\t") + "\n"
+        let path = Instance.home + "/notifications.log"
+        if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile() }
+        else { FileManager.default.createFile(atPath: path, contents: Data(line.utf8)) }
+    }
+
     func notifyJoin(_ j: JoinRequest) {
         let title = String(j.title.prefix(80))
         let body = String((j.notice ?? j.system).prefix(200))
-        // a test instance shows no notifications: it writes them to a file for the check
         if Instance.isTest {
             let line = "\(Date().timeIntervalSince1970)\t\(j.id)\t\(title)\t\(body)\n"
             let path = Instance.home + "/notifications.log"
@@ -187,39 +266,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "join-" + key, content: content, trigger: nil))
     }
 
-    /// A join request's notification shows as a banner also when Thoth is in front.
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
-        done(notification.request.content.userInfo["join"] != nil ? [.banner, .sound] : [])
+        done([.banner, .list, .sound])
     }
 
-    private func post(_ title: String, _ body: String, id: String) {
-        guard notificationsAvailable, !NSApp.isActive else { return }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = String(body.prefix(180))
-        content.sound = .default
-        content.userInfo = ["id": id]
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id + "-" + UUID().uuidString, content: content, trigger: nil))
+    private func post(_ n: NoticeRule.Notice, agent: String) {
+        testLog("system", n)
+        if n.needs { deliveredNeeds.insert(n.id) } else { deliveredNeeds.remove(n.id) }
+        guard notificationsAvailable else { return }
+        let c = UNUserNotificationCenter.current()
+        let cat = SystemNotice.category(n, agent: agent)
+        if categories[cat.identifier] == nil {
+            categories[cat.identifier] = cat
+            categoryOrder.append(cat.identifier)
+            while categoryOrder.count > 64 { categories[categoryOrder.removeFirst()] = nil }
+            c.setNotificationCategories(Set(categories.values))
+        }
+        let id = SystemNotice.identifier(n.id)
+        c.removeDeliveredNotifications(withIdentifiers: [id])
+        c.add(UNNotificationRequest(identifier: id, content: SystemNotice.content(n, sound: NoticePrefs.sound), trigger: nil))
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
-        if response.notification.request.content.userInfo["join"] != nil {
-            // the request is at the top of the sidebar
-            DispatchQueue.main.async {
+        let info = response.notification.request.content.userInfo
+        let action = response.actionIdentifier
+        let reply = (response as? UNTextInputNotificationResponse)?.userText
+        DispatchQueue.main.async {
+            defer { done() }
+            if info["join"] != nil {
                 Instance.activate()
                 self.window.showWindow(nil)
+                return
             }
-        } else if let id = response.notification.request.content.userInfo["id"] as? String {
-            DispatchQueue.main.async {
-                Instance.activate()
-                self.window.showWindow(nil)
-                self.window.show(.session(id))
-            }
+            guard let id = info["id"] as? String else { return }
+            self.answerNotice(id: id, key: info["key"] as? String ?? "", action: action, reply: reply)
         }
-        done()
     }
 
-    // MARK: menu
+    @discardableResult
+    func answerNotice(id: String, key: String, action: String, reply: String?) -> String {
+        let current = Backend.shared.sessions.first { $0.id == id }?.shown
+        switch SystemNotice.decide(action: action, key: key, current: current, reply: reply) {
+        case .choose(let n):
+            Backend.shared.post("choose", ["id": id, "n": n])
+            return "choose"
+        case .send(let text):
+            Backend.shared.post("send", ["id": id, "text": text])
+            return "send"
+        case .open:
+            Instance.activate()
+            window.showWindow(nil)
+            window.show(.session(id))
+            return "open"
+        }
+    }
 
     private func buildMenu() {
         let main = NSMenu()
@@ -227,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let app = NSMenu()
         app.addItem(withTitle: "About Thoth", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        let settingsItem = ClosureMenuItemKey(title: "Settings…", key: ",") { SettingsWindowController.shared.present() }
+        let settingsItem = ClosureMenuItemKey(title: "Settings…", key: ",") { [weak self] in self?.showSettings() }
         settingsItem.setAccessibilityIdentifier("menu.settings")
         app.addItem(settingsItem)
         app.addItem(.separator())
@@ -239,10 +339,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let file = NSMenu(title: "File")
         file.addItem(ClosureMenuItemKey(title: "New Request", key: "n") { [weak self] in self?.window.show(.home) })
         file.addItem(ClosureMenuItemKey(title: "New Session…", key: "N") { [weak self] in self?.window.showNewSession() })
-        file.addItem(.separator())
-        let setupItem = ClosureMenuItemKey(title: "Set Up Devices…", key: "") { [weak self] in self?.showSetup(.menu) }
-        setupItem.setAccessibilityIdentifier("menu.setUpDevices")
-        file.addItem(setupItem)
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = file
@@ -256,6 +352,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Find…", action: #selector(SessionDetailViewController.findInConversation(_:)), keyEquivalent: "f")
         editItem.submenu = edit
 
         let viewItem = NSMenuItem(); main.addItem(viewItem)
@@ -296,10 +394,9 @@ final class ClosureMenuItemKey: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
-// Before anything reads UserDefaults: take over the settings of the old bundle id (once).
+ServerLauncher.runIfAsked(CommandLine.arguments)
+
 let migratedDefaults = LegacyDefaults.migrate()
-// Test switch: do only the migration and exit. It skips the
-// windows and the server start; the migration call above is the same one a normal launch makes.
 if CommandLine.arguments.contains("--migrate-defaults-only") {
     UserDefaults.standard.synchronize()
     print("migrated \(migratedDefaults) keys")
@@ -309,6 +406,6 @@ if CommandLine.arguments.contains("--migrate-defaults-only") {
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-if Theme.web { app.appearance = NSAppearance(named: .aqua) }   // the website look is ink on paper: light only
+if Theme.web { app.appearance = NSAppearance(named: .aqua) }
 app.setActivationPolicy(.regular)
 app.run()

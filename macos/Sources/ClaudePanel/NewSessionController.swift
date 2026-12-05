@@ -1,19 +1,17 @@
 import AppKit
 
-/// Sheet: pick a folder (recent, or the native folder dialog), then start a new
-/// conversation or continue a previous one in that folder.
 final class NewSessionController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private var folder: String
     private let routeId: String?
     private let folderField = NSTextField(string: "")
     private let recentPopup = NSPopUpButton()
     private let table = NSTableView()
-    private let emptyLabel = label("", size: 12, color: .secondaryLabelColor)
+    private let emptyLabel = label("", .body, color: .secondaryLabelColor)
     private var recent: [RecentFolder] = []
     private var history: [HistoryItem] = []
+    private var continueBtn: NSButton?
     private let agentControl = NSSegmentedControl(labels: Agents.ids.map { Agents.longName($0) }, trackingMode: .selectOne, target: nil, action: nil)
-    private let agentNote = label("", size: 11, color: .secondaryLabelColor)
-    /// "This Mac", then the helper computers (GET /api/peers): where a new conversation starts.
+    private let agentNote = label("", .caption, color: .secondaryLabelColor)
     private let computerPopup = NSPopUpButton()
     private var peers: [PeerInfo] = []
     private static let agentKey = "newSession.agent"
@@ -28,8 +26,8 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
 
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 520))
-        let title = label(routeId == nil ? "New Session" : "Send Request to a New Session", size: 17, weight: .semibold)
-        let step1 = label("1. Project folder", size: 13, weight: .semibold)
+        let title = label(routeId == nil ? "New Session" : "Send Request to a New Session", .title, weight: .semibold)
+        let step1 = label("1. Project folder", .body, weight: .semibold)
         folderField.placeholderString = "/path/to/project"
         folderField.stringValue = folder
         folderField.target = self
@@ -42,7 +40,7 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         recentPopup.translatesAutoresizingMaskIntoConstraints = false
         recentPopup.target = self
         recentPopup.action = #selector(recentPicked)
-        let step2 = label("2. Start", size: 13, weight: .semibold)
+        let step2 = label("2. Start", .body, weight: .semibold)
         let fresh = ActionButton("Start New Conversation", symbol: "plus.bubble", prominent: true) { [weak self] in self?.create(sid: "") }
         agentControl.translatesAutoresizingMaskIntoConstraints = false
         agentControl.setAccessibilityIdentifier("newSession.agent")
@@ -51,15 +49,14 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         let saved = UserDefaults.standard.string(forKey: Self.agentKey) ?? "claude"
         agentControl.selectedSegment = Self.agentIds.firstIndex(of: saved) ?? 0
         for (i, id) in Self.agentIds.enumerated() { agentControl.setToolTip("Start \(Agents.tool(id)) in this folder", forSegment: i) }
-        let or = label("or double-click a previous conversation to continue it:", size: 12, color: .secondaryLabelColor)
-        let computerLabel = label("Computer:", size: 12, color: .secondaryLabelColor)
+        let or = label("or double-click a previous conversation to continue it:", .body, color: .secondaryLabelColor)
+        let computerLabel = label("Computer:", .body, color: .secondaryLabelColor)
         computerPopup.translatesAutoresizingMaskIntoConstraints = false
         computerPopup.setAccessibilityIdentifier("newSession.computer")
         computerPopup.addItem(withTitle: "This Mac")
         computerPopup.target = self
         computerPopup.action = #selector(computerPicked)
         computerPopup.toolTip = "Where the new conversation runs. On another computer, the code of this folder's git project goes there; your checkout does not change."
-        // a request the router already holds goes to this Mac's sessions (choosing a computer comes later)
         computerLabel.isHidden = routeId != nil
         computerPopup.isHidden = routeId != nil
 
@@ -81,6 +78,8 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         let cancel = ActionButton("Cancel") { [weak self] in self?.dismiss(nil) }
         cancel.keyEquivalent = "\u{1b}"
         let cont = ActionButton("Continue Selected") { [weak self] in self?.continuePicked() }
+        cont.isEnabled = false
+        continueBtn = cont
         cancel.setAccessibilityIdentifier("newSession.cancel")
         cont.setAccessibilityIdentifier("newSession.continue")
         fresh.setAccessibilityIdentifier("newSession.start")
@@ -134,8 +133,6 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         loadHistory()
     }
 
-    /// The helper computer chosen in "Computer", or nil for this Mac.
-    /// The request id of a new session on a helper (lib/remote_new.ts): one per sheet.
     private let requestId = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16))
     private var chosenDevice: String? {
         let i = computerPopup.indexOfSelectedItem - 1
@@ -156,7 +153,6 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
 
     @objc private func computerPicked() { loadHistory() }
 
-    /// The agent "Start New Conversation" uses.
     private var chosenAgent: String {
         let i = agentControl.selectedSegment
         return i >= 0 && i < Self.agentIds.count ? Self.agentIds[i] : "claude"
@@ -166,7 +162,6 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         UserDefaults.standard.set(chosenAgent, forKey: Self.agentKey)
     }
 
-    /// Codex or oh-my-pi may be missing on this Mac: then its segment is off and the reason is shown.
     private func loadAgents() {
         Backend.shared.get("api/agents", as: [AgentInfo].self) { [weak self] list in
             guard let self else { return }
@@ -198,6 +193,7 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
     private func loadHistory() {
         history = []
         table.reloadData()
+        updateContinue()
         let f = folderField.stringValue.trimmingCharacters(in: .whitespaces)
         guard !f.isEmpty else { emptyLabel.stringValue = "Choose a folder first."; return }
         if let device = chosenDevice {
@@ -210,8 +206,17 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
             self.history = list ?? []
             self.emptyLabel.stringValue = self.history.isEmpty ? "No previous conversations in this folder." : ""
             self.table.reloadData()
+            self.updateContinue()
         }
     }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updateContinue() }
+
+    private func updateContinue() {
+        continueBtn?.isEnabled = Self.canContinue(selectedRow: table.selectedRow, count: history.count)
+    }
+
+    static func canContinue(selectedRow: Int, count: Int) -> Bool { selectedRow >= 0 && selectedRow < count }
 
     @objc private func folderTyped() { loadHistory() }
     @objc private func recentPicked() {
@@ -262,9 +267,6 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         var body: [String: Any] = ["folder": f, "agent": agent]
         if !sid.isEmpty { body["sid"] = sid }
         if let device = chosenDevice, sid.isEmpty {
-            // the server answers at once with a preparing row; the helper copies the code (worktree,
-            // clone or bundle) and the row becomes the session. One request id per sheet: a second
-            // click never starts a second session.
             body["device"] = device
             body["requestId"] = requestId
             dismiss(nil)
@@ -281,17 +283,16 @@ final class NewSessionController: NSViewController, NSTableViewDataSource, NSTab
         }
     }
 
-    // MARK: table
     func numberOfRows(in tableView: NSTableView) -> Int { history.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let h = history[row]
         if tableColumn?.identifier.rawValue == "d" {
-            return label(Date(timeIntervalSince1970: h.mtime / 1000).formatted(date: .abbreviated, time: .shortened), size: 12, color: .secondaryLabelColor)
+            return label(Date(timeIntervalSince1970: h.mtime / 1000).formatted(date: .abbreviated, time: .shortened), .body, color: .secondaryLabelColor)
         }
         let v = NSView()
         let open = Backend.shared.sessions.contains { $0.sid == h.sid }
-        let t = label((h.title.isEmpty ? h.first : h.title) + (open ? "   (open in panel)" : ""), size: 13, weight: .medium)
-        let s = label(h.first, size: 11, color: .secondaryLabelColor)
+        let t = label((h.title.isEmpty ? h.first : h.title) + (open ? "   (open in panel)" : ""), .body, weight: .medium)
+        let s = label(h.first, .caption, color: .secondaryLabelColor)
         let badge = Pill()
         badge.setMuted(Agents.longName(h.agentId))
         v.addSubview(badge); v.addSubview(t); v.addSubview(s)

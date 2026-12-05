@@ -1,23 +1,23 @@
-// First-run setup wizard.
-// Steps: 1 devices, 2 connect them, 3 your brain (cloud or a computer), 4 keep the brain on (skipped
-// for a cloud brain), 5 index and move in.
-// State lives in <panel home>/setup.json so closing and reopening resumes at the same step.
-// The brain location lives in <panel home>/brain.json (0600):
-// { url, owner_token }. No brain.json = the local brain on 127.0.0.1 (as before).
-// Every check returns { id, title, ok, cause, fix } in plain words: the page shows them as they are.
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { Device } from './devices.ts';
+import { agentFile, cloudBrain, identityAt, pickIdentity, readJson, type Device, type DeviceConf } from './devices.ts';
 import * as Firewall from './firewall.ts';
+import { PANEL_INSTALL } from './setup_prompt.ts';
+import { keepAside } from './keep_aside.ts';
+import { pyArgs, python, whereOnPath } from './python.ts';
 import { ne, truthy } from './truthy.ts';
+import * as WinTasks from './win_tasks.ts';
 import { isWsl } from './wsl.ts';
 import * as WslHost from './wsl_host.ts';
 
+export const INSTALL_AGAIN = `curl -fsSL ${PANEL_INSTALL} | bash`;
+
 const NAME = /^[a-z\d][a-z\d-]{0,30}$/;
-export const CLOUD = ':cloud'; // s.brain for a cloud brain (never a device name: NAME has no ':')
+export const CLOUD = ':cloud';
 const OSES = new Set(['macos', 'linux', 'windows']);
 
 export interface SetupState {
@@ -31,13 +31,10 @@ export interface SetupState {
   [key: string]: unknown;
 }
 
-/** The OS family for packages and the setup page's device list. WSL is 'linux' here (apt, tmux);
- * thisSystem() says that it is WSL. */
 export function thisOs(): 'macos' | 'windows' | 'linux' {
   if (process.platform === 'darwin') return 'macos';
   return process.platform === 'win32' ? 'windows' : 'linux';
 }
-/** macos, windows, linux, or windows-wsl (Linux inside WSL on a Windows PC). */
 export function thisSystem(wsl: boolean = isWsl()): string {
   return WslHost.systemOs(process.platform, wsl);
 }
@@ -66,13 +63,54 @@ function file(home: string): string {
 }
 
 export function load(home: string): SetupState {
+  let text: string;
   try {
-    const s = JSON.parse(fs.readFileSync(file(home), 'utf8')) as Partial<SetupState> | null;
-    if (s?.version === 1 && Array.isArray(s.devices)) return s as SetupState;
+    text = fs.readFileSync(file(home), 'utf8');
   } catch {
-    /* first run */
+    return defaultState();
   }
+  try {
+    const s = JSON.parse(text) as Partial<SetupState> | null;
+    if (s?.version === 1 && Array.isArray(s.devices)) return s as SetupState;
+  } catch {}
+  keepAside(file(home), 'unreadable');
   return defaultState();
+}
+
+export const lanListeners = (s: SetupState): boolean => s['lan'] !== false;
+
+export function migrateRole(s: SetupState): boolean {
+  if (s['role'] !== 'helper' || typeof s['lan'] === 'boolean') return false;
+  s['lan'] = false;
+  return true;
+}
+
+export function meshNetworkOnce(s: SetupState, remoteWasOn: boolean): { turnOn: boolean; changed: boolean } {
+  if (s['peerNet'] === true) return { turnOn: false, changed: false };
+  s['peerNet'] = true;
+  if (!remoteWasOn && typeof s['lan'] !== 'boolean') {
+    s['lan'] = false;
+    s['lanAuto'] = true;
+  }
+  return { turnOn: true, changed: true };
+}
+
+export const formerHelper = (s: SetupState): boolean => s['lan'] === false && s['lanAuto'] !== true;
+
+export function relayNow(
+  o: { known: boolean; mesh: boolean; joined: boolean; remoteOn: boolean },
+  s: SetupState,
+): { turnOn: boolean; changed: boolean } {
+  if (!o.joined || !o.known) return { turnOn: false, changed: false };
+  if (!o.mesh) return { turnOn: formerHelper(s), changed: false };
+  return meshNetworkOnce(s, o.remoteOn);
+}
+
+export function phonePaired(s: SetupState): boolean {
+  if (s['lanAuto'] !== true) return false;
+  delete s['lan'];
+  delete s['lanAuto'];
+  return true;
 }
 
 export function save<S>(home: string, s: S): S {
@@ -90,7 +128,6 @@ interface DeviceInput {
 
 const textOf = (v: unknown): string => (truthy(v) ? String(v) : '');
 
-/** Step 1: the user's devices (this one is always there). Throws with a plain reason. */
 export function setDevices(s: SetupState, list: unknown): SetupState {
   if (!Array.isArray(list)) throw new Error('Send a list of devices');
   const self = s.devices.find((d) => d.self === true);
@@ -131,49 +168,49 @@ export function setBrain(s: SetupState, device: string): SetupState {
   s.brain = d.name;
   s.keepOn = false;
   delete s.cloud;
+  delete s['left'];
   s.step = 4;
   return s;
 }
 
-/** Step 3, cloud: the panel is connected to a cloud brain. A server is always on, so step 4 is
- * not needed. With other computers listed, go back to step 2 so they join the cloud brain. */
 export function setCloud(s: SetupState, host: string): SetupState {
   s.brain = CLOUD;
   s.keepOn = true;
   s.cloud = { host, connectedAt: Date.now() };
+  delete s['left'];
   if (!s.done) s.step = s.devices.some((d) => d.self !== true) ? 2 : 5;
   return s;
 }
 
-// ------------------------------------------------------- brain location ----
-const LINK = /^ccbrain:\/\/([A-Za-z\d.-]+(?::\d{1,5})?)\/?#([\w.~-]{16,200})$/;
-/** Parse a connect link `ccbrain://<host>/#<owner-token>`. Returns { host, url, token } or null. */
-export function parseConnectLink(link: unknown): { host: string; url: string; token: string } | null {
+const LINK = /^ccbrain:\/\/([A-Za-z\d.-]+(?::\d{1,5})?)\/?#code=([A-Za-z\d -]{10,40})$/;
+export function parseConnectLink(link: unknown): { host: string; url: string; code: string } | null {
   const m = LINK.exec(textOf(link).trim());
   if (!m) return null;
   const host = (m[1] ?? '').toLowerCase();
-  return { host, url: `https://${host}`, token: m[2] ?? '' };
+  return { host, url: `https://${host}`, code: (m[2] ?? '').trim().toUpperCase() };
 }
-function brainFile(home: string): string {
-  return path.join(home, 'brain.json');
-}
-
-export interface BrainLocation {
-  url: string;
-  owner_token: string;
-}
-
-/** The brain location: { url, owner_token } for a cloud brain, or null (the local brain). */
-export function loadBrainLocation(home: string): BrainLocation | null {
-  try {
-    const j = JSON.parse(fs.readFileSync(brainFile(home), 'utf8')) as { url?: unknown; owner_token?: unknown } | null;
-    const url = typeof j?.url === 'string' ? j.url : '';
-    if (j && /^https?:\/\//.test(url) && truthy(j.owner_token))
-      return { url: url.replace(/\/+$/, ''), owner_token: String(j.owner_token) };
-  } catch {
-    /* none */
-  }
+export function joinLink(input: unknown, leftHub: string): { host: string; url: string; code: string } | null {
+  const t = textOf(input).trim();
+  const direct = parseConnectLink(t);
+  if (direct) return direct;
+  const code = /(?:^|\s)-{1,2}join\s+([A-Za-z\d][A-Za-z\d-]{8,40})(?:\s|$)/i.exec(t)?.[1];
+  const hub = /(?:^|\s)-{1,2}hub\s+https?:\/\/([A-Za-z\d.-]+(?::\d{1,5})?)\/?(?:\s|$)/i.exec(t)?.[1];
+  if (code !== undefined && hub !== undefined) return parseConnectLink(`ccbrain://${hub}/#code=${code}`);
+  if (leftHub !== '' && /^[A-Za-z\d]{4}-?[A-Za-z\d]{4}-?[A-Za-z\d]{2}$/.test(t))
+    return parseConnectLink(`ccbrain://${leftHub}/#code=${t}`);
   return null;
+}
+
+export function dropOldBrainFile(home: string, agent: string, log: (line: string) => void): boolean {
+  const file = path.join(home, 'brain.json');
+  if (!fs.existsSync(file)) return false;
+  fs.rmSync(file, { force: true });
+  log(
+    identityAt(home, agent) !== null
+      ? 'brain.json deleted: this computer uses its own device token for the cloud brain (there is no owner token)'
+      : 'brain.json deleted: its owner token works no more; join this computer to the cloud brain again (Setup)',
+  );
+  return true;
 }
 export function writeSecret(file: string, obj: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -182,13 +219,48 @@ export function writeSecret(file: string, obj: unknown): void {
   fs.chmodSync(tmp, 0o600);
   fs.renameSync(tmp, file);
 }
-export function saveBrainLocation(home: string, loc: BrainLocation): void {
-  writeSecret(brainFile(home), { url: loc.url, owner_token: loc.owner_token });
+export function cloudStays(agent: string): string | null {
+  return pickIdentity({ agent: readJson(agent) as DeviceConf | null }) !== null
+    ? `This computer joined the cloud brain with the join command. Remove ${agent} first, then choose this computer again.`
+    : null;
 }
-export function clearBrainLocation(home: string): void {
-  for (const f of ['brain.json', 'cloud-device.json', 'cloud-device-collector-state.json'])
+export function dropShadowedDeviceFile(home: string, agent: string, log: (line: string) => void): boolean {
+  const ownFile = path.join(home, 'cloud-device.json');
+  const own = readJson(ownFile) as DeviceConf | null;
+  const id = identityAt(home, agent);
+  if (id?.which !== 'agent' || own === null || typeof own.hub !== 'string' || own.hub !== id.conf.hub) return false;
+  for (const f of ['cloud-device.json', 'cloud-device-collector-state.json'])
     fs.rmSync(path.join(home, f), { force: true });
+  log(`${ownFile} deleted: this computer uses the device agent's file ${agent} for the same brain (${own.hub})`);
+  return true;
 }
+export function forgetCloud(home: string, agent?: string): void {
+  for (const f of ['cloud-device.json', 'cloud-device-collector-state.json', 'brain-approved.json'])
+    fs.rmSync(path.join(home, f), { force: true });
+  if (agent !== undefined) fs.rmSync(agent, { force: true });
+}
+
+export function rejoined(s: SetupState, hub: string, token = ''): boolean {
+  const left = s['left'] as { token?: unknown } | undefined;
+  if (left === undefined || hub === '') return false;
+  if (token !== '' && left.token === tokenId(token)) return false;
+  let host = hub;
+  try {
+    host = new URL(hub).host;
+  } catch {}
+  setCloud(s, host);
+  return true;
+}
+
+export function leave(s: SetupState, hub: string, why: 'left' | 'removed', now = Date.now(), token = ''): SetupState {
+  s.brain = '';
+  s.keepOn = false;
+  delete s.cloud;
+  s['left'] = { hub, at: now, why, ...(token === '' ? {} : { token: tokenId(token) }) };
+  return s;
+}
+
+const tokenId = (token: string): string => crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
 
 export function ackKeepOn(s: SetupState, ack: unknown): SetupState {
   if (!s.brain) throw new Error('Choose the brain device first (step 3)');
@@ -205,7 +277,6 @@ export function finish(s: SetupState): SetupState {
   return s;
 }
 
-// ---------------------------------------------------------------- checks ----
 function run(cmd: string, args: string[], env?: NodeJS.ProcessEnv): string | null {
   try {
     return execFileSync(cmd, args, {
@@ -222,15 +293,18 @@ export function which(cmd: string, env: NodeJS.ProcessEnv = process.env): string
   const fake = (env['CC_SETUP_FAKE_MISSING'] ?? '').split(',');
   if (fake.includes(cmd)) return null;
   const pathVar = env['PATH'] ?? '';
+  if (process.platform === 'win32') {
+    const first = whereOnPath(cmd, pathVar ? { ...process.env, PATH: pathVar } : process.env);
+    if (ne(first)) return first;
+    const exe = path.join(os.homedir(), '.local', 'bin', `${cmd}.exe`);
+    return fs.existsSync(exe) ? exe : null;
+  }
   const found = run('sh', ['-c', `command -v ${cmd}`], pathVar ? { ...process.env, PATH: pathVar } : undefined);
   if (ne(found)) return found;
   const local = path.join(os.homedir(), '.local/bin/claude');
   return cmd === 'claude' && fs.existsSync(local) ? local : null;
 }
 
-/** macOS: does the application firewall block incoming connections to this node? (other devices
- * then get an empty reply; found in a real Docker pairing test, 2026-11-09). null = cannot tell.
- * The check itself is in lib/firewall.ts (pairing uses it too). */
 export function firewallBlocksNode(env: NodeJS.ProcessEnv = process.env): boolean | null {
   return Firewall.blocksNodeSync(env);
 }
@@ -257,11 +331,11 @@ export interface CheckOptions {
   brainUp?: unknown;
   otherDevices?: boolean;
   cloudHost?: string;
+  os?: 'macos' | 'windows' | 'linux';
+  probe?: WinTasks.SetupProbe;
 }
 
 function codexCheck(o: string, env: NodeJS.ProcessEnv): Check {
-  // Codex is optional: the panel works without it (Claude Code sessions); it is needed only to
-  // start Codex sessions. A missing Codex is shown, with the fix, but never counts as a problem.
   const codex = which('codex', env);
   const codexHome = (env['CODEX_HOME'] ?? '') || path.join(os.homedir(), '.codex');
   const codexAuth = ne(env['OPENAI_API_KEY']) || fs.existsSync(path.join(codexHome, 'auth.json'));
@@ -293,7 +367,6 @@ function codexCheck(o: string, env: NodeJS.ProcessEnv): Check {
 }
 
 function ompCheck(o: string, env: NodeJS.ProcessEnv): Check {
-  // oh-my-pi is optional like Codex: needed only to start oh-my-pi sessions (lib/omp.ts).
   const omp = which('omp', env);
   const dir = (env['PI_CODING_AGENT_DIR'] ?? '') || path.join(os.homedir(), '.omp', 'agent');
   const keys = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY'];
@@ -352,16 +425,26 @@ function firewallCheck(blocked: boolean): Check {
   };
 }
 
-/** Checks for this machine. `brainUp` is the result of the brain health call. */
 export function checks({
   env = process.env,
   brainUp = null,
   otherDevices = false,
   cloudHost = '',
+  os: system,
+  probe,
 }: CheckOptions = {}): Check[] {
-  const o = thisOs();
+  const o = system ?? thisOs();
+  const p: WinTasks.SetupProbe = probe ?? {
+    which: (c) => which(c, env),
+    run: (c, a) => {
+      const exe = which(c, env);
+      return exe === null ? null : run(exe, a);
+    },
+    exists: (f) => fs.existsSync(f),
+  };
+  const winRows = o === 'windows' ? WinTasks.setupRows(env, p) : [];
   const pkg = (name: string): string =>
-    o === 'macos' ? `brew install ${name}` : `sudo apt-get install -y ${name}   (Fedora: sudo dnf install -y ${name})`;
+    `Run the one-line install command again: it brings ${name} for this user.   ${INSTALL_AGAIN}`;
   const out: Check[] = [];
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   out.push({
@@ -369,19 +452,24 @@ export function checks({
     title: `Node.js ${process.versions.node}`,
     ok: nodeMajor >= 22,
     cause: nodeMajor >= 22 ? '' : `The panel needs Node.js 22; this is ${process.versions.node}.`,
-    fix: nodeMajor >= 22 ? '' : 'Run scripts/install.sh again: it downloads Node.js 22 for you.',
+    fix:
+      nodeMajor >= 22
+        ? ''
+        : `Run the install command again: its bundle brings Node.js 22.   ${o === 'windows' ? WinTasks.INSTALL_PS1_LINE : INSTALL_AGAIN}`,
   });
-  const tmux = ne(which('tmux', env));
-  out.push({
-    id: 'tmux',
-    title: 'tmux (keeps sessions running)',
-    ok: tmux,
-    cause: tmux ? '' : 'tmux is missing, so the panel cannot run Claude sessions.',
-    fix: tmux ? '' : pkg('tmux'),
-    ...(!tmux && o === 'macos'
-      ? { actions: [{ id: 'install-tmux', label: 'Install tmux', note: 'opens Terminal with the command' }] }
-      : {}),
-  });
+  out.push(...winRows.filter((r) => r.id === 'git_bash'));
+  const tmux = o === 'windows' || ne(which('tmux', env));
+  if (o !== 'windows')
+    out.push({
+      id: 'tmux',
+      title: 'tmux (keeps sessions running)',
+      ok: tmux,
+      cause: tmux ? '' : 'tmux is missing, so the panel cannot run Claude sessions.',
+      fix: tmux ? '' : pkg('tmux'),
+      ...(!tmux && o === 'macos'
+        ? { actions: [{ id: 'install-tmux', label: 'Install again', note: 'opens Terminal with the command' }] }
+        : {}),
+    });
   const claude = ne(which('claude', env));
   out.push({
     id: 'claude',
@@ -399,16 +487,18 @@ export function checks({
   });
   out.push(codexCheck(o, env));
   out.push(ompCheck(o, env));
-  const py = ne(which('python3', env));
-  out.push({
-    id: 'python3',
-    title: 'Python 3 (runs the brain)',
-    ok: py,
-    cause: py ? '' : 'python3 is missing, so the brain cannot run.',
-    fix: py ? '' : pkg('python3'),
-  });
+  if (o === 'windows') out.push(...winRows.filter((r) => r.id === 'python3'));
+  else {
+    const py = ne(which('python3', env));
+    out.push({
+      id: 'python3',
+      title: 'Python 3 (runs the brain)',
+      ok: py,
+      cause: py ? '' : 'python3 is missing, so the brain cannot run.',
+      fix: py ? '' : pkg('python3'),
+    });
+  }
   if (otherDevices && !cloudHost) {
-    // a cloud brain: other computers connect out to it, not to this one
     const blocked = firewallBlocksNode(env);
     if (blocked !== null) out.push(firewallCheck(blocked));
   }
@@ -429,7 +519,7 @@ export function checks({
       title: 'Brain service',
       ok: up,
       cause: up ? '' : 'The brain service is not answering on this computer.',
-      fix: up ? '' : 'Start it: python3 brain/brain.py serve   (step 4 can keep it running)',
+      fix: up ? '' : `Start it: ${python().display} brain/brain.py serve   (step 4 can keep it running)`,
     });
   }
   return out;
@@ -443,8 +533,6 @@ export interface KeepOn {
   steps?: string[];
 }
 
-/** Can this machine stay on? macOS: pmset sleep; Linux: systemd sleep targets; WSL and Windows:
- * the Windows power settings. Plain words. */
 export function keepOnCheck(env: NodeJS.ProcessEnv = process.env, wsl: boolean = isWsl()): KeepOn {
   const o = wsl ? 'windows' : thisOs();
   if (ne(env['CC_SETUP_FAKE_SLEEP']))
@@ -508,17 +596,17 @@ export interface DiagnosticsOptions {
   brainUp?: unknown;
 }
 
-/** Plain-text report for "copy diagnostics": versions, checks, setup state, log tail. No tokens. */
 export function diagnostics({ home, logFile, env = process.env, brainUp = null }: DiagnosticsOptions): string {
-  const loc = loadBrainLocation(home);
+  const loc = cloudBrain(home, agentFile(env));
   const claude = ne(which('claude', env)) ? (run('claude', ['--version']) ?? '') || 'found' : 'missing';
   const lines = [
     `Thoth diagnostics  ${new Date().toISOString()}`,
     `os: ${os.type()} ${os.release()} ${os.arch()}${isWsl() ? ' (WSL on Windows)' : ''}   node: ${process.versions.node}`,
-    `tmux: ${(run('tmux', ['-V']) ?? '') || 'missing'}   python3: ${(run('python3', ['--version']) ?? '') || 'missing'}   claude: ${claude}`,
+    `tmux: ${(run('tmux', ['-V']) ?? '') || 'missing'}   python3: ${(run(...pyArgs(['--version'])) ?? '') || 'missing'}   claude: ${claude}`,
     '',
   ];
-  if (loc) lines.push(`brain: cloud ${loc.url} (owner key kept in brain.json, not shown)`, '');
+  if (loc)
+    lines.push(`brain: cloud ${loc.url} as the device '${loc.device}' (its token is in ${loc.file}, not shown)`, '');
   for (const c of checks({ env, brainUp, cloudHost: loc ? loc.url : '' }))
     lines.push(`${c.ok ? 'ok  ' : 'FAIL'} ${c.title}${c.ok ? '' : `: ${c.cause} Fix: ${c.fix}`}`);
   const s = load(home);
@@ -532,9 +620,7 @@ export function diagnostics({ home, logFile, env = process.env, brainUp = null }
   try {
     const tail = fs.readFileSync(logFile, 'utf8').split('\n').slice(-40).join('\n');
     lines.push('', 'server log (last 40 lines):', tail);
-  } catch {
-    /* no log */
-  }
+  } catch {}
   return lines
     .join('\n')
     .replaceAll(/(Bearer\s+|token=)[\w.~+/=-]+/g, '[hidden]')

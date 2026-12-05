@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Device agent: connects this computer to the user's brain and pushes its sessions.
+USAGE = """Device agent: connects this computer to the user's brain and pushes its sessions.
 
-Installed by the join command the setup page shows (device/join.sh, device/join.ps1). Uses only the
-Python standard library and collector.py next to it.
+Run by `thoth setup` from Thoth's own copy for a cloud brain (lib/thoth_setup.ts), and installed by
+the LAN join command the setup page shows (device/join.sh, device/join.ps1). Uses only the Python
+standard library and collector.py next to it.
 
   python3 device_agent.py join <brain-address> [code] [--name NAME] [--no-wait]   join once; keeps a token
   python3 device_agent.py wait                                         wait for Approve (after join --no-wait: exit 6)
@@ -34,6 +35,7 @@ import hmac
 import json
 import os
 import platform
+import re
 import secrets
 import socket
 import ssl
@@ -44,7 +46,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-if not os.path.exists(os.path.join(HERE, "collector.py")):   # run from the repo (the panel's own push)
+if not os.path.exists(os.path.join(HERE, "collector.py")):
     sys.path.insert(1, os.path.join(os.path.dirname(HERE), "brain"))
 CONF = os.environ.get("CC_DEVICE_CONF") or os.path.join(os.path.expanduser("~"), ".cc-brain", "device.json")
 POLL_SECS = float(os.environ.get("CC_DEVICE_POLL_SECS") or 3)
@@ -81,12 +83,11 @@ def post(url, body, token=None, timeout=120):
 def this_os():
     s = platform.system()
     if s == "Linux" and is_wsl():
-        return "windows-wsl"  # Linux inside WSL on a Windows PC (lib/wsl.ts)
+        return "windows-wsl"
     return "macos" if s == "Darwin" else "windows" if s == "Windows" else "linux"
 
 
 def is_wsl(release=None, proc_version=None):
-    """This Linux runs inside WSL: the kernel release or /proc/version names Microsoft."""
     if "microsoft" in (platform.release() if release is None else release).lower():
         return True
     if proc_version is None:
@@ -112,13 +113,10 @@ def save(conf):
 
 
 def cloud_state_file():
-    """Collector state for a cloud brain: next to the device file, so a first push sends everything
-    (a LAN pairing or the local brain may already have their own state in ~/.cc-brain)."""
     return os.path.splitext(CONF)[0] + "-collector-state.json"
 
 
 def is_cloud(hub):
-    """A cloud brain answers GET /api/health with {ok: true}; the LAN device listener does not."""
     status, j = request("GET", hub + "/api/health", timeout=20)
     return status == 200 and j.get("ok") is True, status, j
 
@@ -138,16 +136,16 @@ def approved(hub, j):
 
 
 def poll_once(conf):
-    """While pending: ask the cloud brain once. Returns approved, pending, ignored, gone or error."""
     status, j = request("GET", f"{conf['hub']}/api/join/{conf['pending_id']}", token=conf["poll_secret"], timeout=30)
     st = j.get("status") if status == 200 else None
     if st == "approved" and j.get("token"):
         approved(conf["hub"], {"device": j.get("device") or conf.get("device"), "token": j["token"]})
         return "approved"
     if st in ("pending", "ignored"):
+        keep_digits(conf, digits_of(j))
         return st
     if status in (401, 403, 404, 410) or st == "approved":
-        return "gone"   # the request is unknown now, or its token was already handed out
+        return "gone"
     return "error"
 
 
@@ -159,9 +157,6 @@ def load():
 
 
 def wait_approval():
-    """Ask the cloud brain until the owner decides, for WAIT_SECS. The schedule asks too (join.sh
-    installs it before this wait), and the brain hands the token out once: so read the file each
-    time, the scheduled run may have put the token there."""
     end = time.time() + WAIT_SECS
     while time.time() < end:
         conf = load()
@@ -186,8 +181,7 @@ def wait_approval():
     return 0
 
 
-# ------------------------------------------------ the brain computer moved ----
-SCAN_EVERY = float(os.environ.get("CC_DEVICE_SCAN_EVERY") or 30 * 60)   # look on the network at most this often
+SCAN_EVERY = float(os.environ.get("CC_DEVICE_SCAN_EVERY") or 30 * 60)
 PROVE_TIMEOUT = float(os.environ.get("CC_DEVICE_PROVE_TIMEOUT") or 4)
 
 
@@ -196,11 +190,6 @@ def hostport(hub):
 
 
 def hub_proof(addr, conf, timeout=None):
-    """Ask the machine at addr ("ip:port") to prove it is the brain this computer joined: it must
-    answer a random nonce with HMAC-SHA256(key: the hash of this computer's token, nonce). Only the
-    brain has that hash. Nothing secret is sent. Returns (state, answer):
-    'ok', 'wrong' (a bad proof), 'old' (a brain from before this check), 'refused' (it does not
-    know this computer), 'down' (no answer)."""
     nonce = secrets.token_hex(16)
     status, j = request("POST", f"http://{addr}/api/hub/prove", {"device": conf["device"], "nonce": nonce},
                         timeout=timeout or PROVE_TIMEOUT)
@@ -216,7 +205,6 @@ def hub_proof(addr, conf, timeout=None):
 
 
 def my_address(toward):
-    """This computer's address on the network that leads to `toward` (no packet is sent)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((toward, 9))
@@ -233,7 +221,6 @@ def net24(ip):
 
 
 def listening(net, port, skip=(), timeout=0.5):
-    """The addresses net.1 .. net.254 that accept a connection on the port (the brain's device port)."""
     def open_(ip):
         try:
             with socket.create_connection((ip, port), timeout=timeout):
@@ -246,11 +233,6 @@ def listening(net, port, skip=(), timeout=0.5):
 
 
 def find_hub(conf, now=None):
-    """The brain computer does not answer on its address. Returns its new "ip:port", or "".
-    1. Every address it gave this computer (its other network, Tailscale).
-    2. The computers of this computer's own network, on the brain's port: only when this is the
-       network the brain was on (not a cafe or an office), and at most every SCAN_EVERY seconds.
-    A machine is taken only with a correct proof (hub_proof)."""
     now = time.time() if now is None else now
     old = hostport(conf["hub"])
     known = [a for a in dict.fromkeys([old] + list(conf.get("addresses") or [])) if ":" in a]
@@ -265,7 +247,7 @@ def find_hub(conf, now=None):
         ip, port = a.rsplit(":", 1)
         mine = my_address(ip)
         if not net24(ip) or net24(mine) != net24(ip) or not port.isdigit():
-            continue     # this computer is on another network now: do not knock on strangers' doors
+            continue
         for cand in listening(net24(ip), int(port), skip=(ip,)):
             if hub_proof("%s:%s" % (cand, port), conf)[0] == "ok":
                 return "%s:%s" % (cand, port)
@@ -273,8 +255,6 @@ def find_hub(conf, now=None):
 
 
 def reach_hub(conf):
-    """Before a push to a brain computer on the network: is it there, and is it the right one?
-    Returns True to go on with the push. May change conf["hub"] (and saves it)."""
     state, j = hub_proof(hostport(conf["hub"]), conf)
     if state == "wrong":
         print("The machine on the brain's address did not prove that it is the brain this computer joined, so "
@@ -294,7 +274,29 @@ def reach_hub(conf):
     elif state == "ok" and j.get("addresses") and j["addresses"] != conf.get("addresses"):
         conf["addresses"] = [str(a) for a in j["addresses"]][:8]
         save(conf)
-    return True      # ok, old (a brain without the check) or refused (the push then says why)
+    return True
+
+
+def digits_of(j):
+    d = j.get("digits")
+    return d if isinstance(d, str) and re.fullmatch(r"[0-9]{6}", d) else ""
+
+
+def keep_digits(conf, digits):
+    if not digits or digits == conf.get("digits"):
+        return
+    now = load() or {}
+    if now.get("token") or now.get("pending_id") != conf.get("pending_id"):
+        return
+    save({**now, "digits": digits})
+
+
+def waiting_text(conf):
+    d = conf.get("digits") or ""
+    same = (f" Confirmation digits: {d[:3]} {d[3:]}. Approve only if that computer shows the same digits."
+            if d else "")
+    return ("Waiting for approval. In Thoth on any of your other computers: the join request at the top of the "
+            "sidebar, or the setup page (Settings > Change the brain…). Choose Approve there." + same)
 
 
 def join_cloud(hub, code, name, wait=True):
@@ -307,11 +309,11 @@ def join_cloud(hub, code, name, wait=True):
         return 0
     if status == 200 and j.get("pending_id") and j.get("poll_secret"):
         conf = {"hub": hub, "device": body["name"], "pending_id": j["pending_id"], "poll_secret": j["poll_secret"], "mode": "cloud",
-                "machine": body.get("machine", "")}
+                "machine": body.get("machine", ""), "digits": digits_of(j)}
         save(conf)
         print(f"Asked your cloud brain to let '{body['name']}' join.")
-        print("Waiting for approval. In Thoth on your main Mac: the join request at the top of the sidebar, or File > Set Up Devices… Choose Approve there.", flush=True)
-        return wait_approval() if wait else 6   # 6: asked, not approved yet (join.sh installs the schedule, then runs "wait")
+        print(waiting_text(conf), flush=True)
+        return wait_approval() if wait else 6
     if status in (401, 403) and code:
         print(f"Joining failed: {j.get('error') or 'the code is wrong, used or expired'}.")
         print("Make a new code on the setup page, or run the command without a code and approve the computer there.")
@@ -344,14 +346,11 @@ def join(hub, code, name="", wait=True):
 
 
 def own_name():
-    """A device name from this computer's host name (a-z, 0-9, -)."""
     n = "".join(c if c.isascii() and c.isalnum() else "-" for c in socket.gethostname().split(".")[0].lower()).strip("-")
     return n[:31] or "computer"
 
 
 def copied(conf, why):
-    """This device file belongs to another computer. Move it aside, then (cloud brain) ask to join
-    with this computer's own name. Returns the exit code."""
     print(f"This computer's device file was copied from another computer ({why}). Its token stays with "
           f"'{conf.get('device')}', so nothing was sent.", flush=True)
     try:
@@ -378,8 +377,6 @@ PART_BYTES = int(os.environ.get("CC_DEVICE_PART_BYTES", str(4 * 1024 * 1024)))
 
 
 def parts(out, limit=None):
-    """Split a collector document into documents of about `limit` bytes of sessions. The first part
-    carries everything that is not a session (memories, removed files); the others only sessions."""
     limit = limit or PART_BYTES
     groups, cur, size = [], [], 0
     for s in out.get("sessions", []):
@@ -407,12 +404,12 @@ def push():
     if cloud and not conf.get("token"):
         st = poll_once(conf) if conf.get("pending_id") else "gone"
         if st in ("pending", "error"):
-            print("Waiting for approval. In Thoth on your main Mac: the join request at the top of the sidebar, or File > Set Up Devices… Choose Approve there.")
+            print(waiting_text(load() or conf))
             return 0
         if st == "ignored":
             print("The owner chose Ignore, so this computer does not send sessions.")
             return 4
-        conf = load() or conf   # approved just now, or the waiting join command got the token first
+        conf = load() or conf
         if st == "gone" and not conf.get("token"):
             print("The brain no longer knows this request. Run the join command again.")
             return 5
@@ -420,7 +417,7 @@ def push():
     if conf.get("token") and here and conf.get("machine") and conf["machine"] != here:
         return copied(conf, "the machine id is different")
     if conf.get("token") and here and not conf.get("machine"):
-        conf["machine"] = here    # a file from before machine ids: this computer adopts it
+        conf["machine"] = here
         save(conf)
     if not cloud and not reach_hub(conf):
         return 1
@@ -431,8 +428,6 @@ def push():
     url = conf["hub"] + ("/api/ingest" if cloud else "/api/device/push")
 
     def send(out):
-        """Send one collector document in parts of a few MB (the dialogue of every session is large).
-        Stops at the first part that fails. Returns the last (status, answer)."""
         out["device"] = conf["device"]
         status, j = 0, {}
         for part in parts(out):
@@ -441,19 +436,14 @@ def push():
                 break
         return status, j
 
-    # The dialogue of every session goes only to a brain that said it keeps dialogues (its last answer).
     out, new_state = collector.collect(dialogue_too=bool(conf.get("dialogue")))
     status, j = send(out)
     if status == 200 and j.get("sessions") == 0 and not out.get("sessions") and new_state:
-        # The brain has nothing from this computer, but this computer remembers that it sent its
-        # sessions: the brain is new, or the owner removed this computer and added it again.
-        # Send everything once.
         out, new_state = collector.collect(all_sessions=True, dialogue_too=bool(conf.get("dialogue")))
         status, j = send(out)
     if status == 200:
         collector.save_state(new_state)
         if bool(j.get("dialogue")) != bool(conf.get("dialogue")):
-            # the brain was updated (or replaced by an older one): the next run sends every session again
             conf["dialogue"] = bool(j.get("dialogue"))
             save(conf)
         print(f"Sent {len(out.get('sessions', []))} new or changed sessions; the brain has {j.get('sessions', '?')} from this device.")
@@ -479,12 +469,12 @@ def main(argv):
                 continue
             rest.append(argv[i])
             i += 1
-        return join(argv[1], rest[0] if rest else "", name, wait)
+        return join(argv[1], rest[0] if rest else os.environ.get("CC_DEVICE_JOIN_CODE", ""), name, wait)
     if argv[:1] == ["wait"]:
         return wait_approval()
     if argv[:1] == ["push"]:
         return push()
-    print(__doc__)
+    print(USAGE)
     return 2
 
 

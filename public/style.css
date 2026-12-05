@@ -1,5 +1,5 @@
 :root {
-  --paper: #ececec; --panel: #ffffff; --side: #e4e4e4; --ink: rgba(0,0,0,.85); --soft: rgba(0,0,0,.5);
+  --paper: #ececec; --panel: #ffffff; --side: #e4e4e4; --ink: rgba(0,0,0,.85); --soft: rgba(0,0,0,.6);
   --tertiary: rgba(0,0,0,.26); --quaternary: rgba(0,0,0,.1); --separator: rgba(0,0,0,.1); --sel: rgba(0,0,0,.08);
   --accent: #c96442; --you: #c96442; --red: #ff3b30; --amber: #ff9500; --green: #28cd41; --term: #1b1b1a;
   --hollow: transparent; --btn: #ffffff; --btn-line: rgba(0,0,0,.15); --scrim: rgba(0,0,0,.3);
@@ -16,10 +16,9 @@
     --shadow: 0 .5px 1px rgba(0,0,0,.4);
   }
 }
-/* The Website look (Theme.swift, user 2026-11-15): ink on paper, light only. html.website beats :root in dark mode too. */
 html.website {
   color-scheme: light;
-  --paper: #f1ece2; --panel: #fbf8f1; --side: #e8e2d5; --ink: #1b1a17; --soft: #8e897d;
+  --paper: #f1ece2; --panel: #fbf8f1; --side: #e8e2d5; --ink: #1b1a17; --soft: #5f5a50;
   --tertiary: rgba(0,0,0,.26); --quaternary: rgba(0,0,0,.1); --separator: rgba(0,0,0,.1); --sel: color-mix(in srgb, #1b1a17 6%, #e8e2d5);
   --accent: #1b1a17; --you: #2947d8; --red: #e4472f; --amber: #f2a93b; --green: #3da56a;
   --hollow: #d8d2c5; --btn: #fbf8f1; --btn-line: #1b1a17; --scrim: rgba(27,26,23,.3);
@@ -27,7 +26,6 @@ html.website {
   --shadow: 4px 5px 0 rgba(27,26,23,.12);
 }
 :root {
-  /* older names, kept for setup.html and the page areas that still use them */
   --bg: var(--paper); --line: var(--separator); --text: var(--ink); --muted: var(--soft); --gray: var(--tertiary); --blue: var(--you);
   --accent-2: color-mix(in srgb, var(--accent) 85%, black);
   --red-bg: color-mix(in srgb, var(--red) 12%, var(--panel)); --amber-bg: color-mix(in srgb, var(--amber) 12%, var(--panel));
@@ -47,7 +45,6 @@ input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px
 html.website input, html.website textarea { border: 1.5px solid var(--ink); border-radius: 9px; }
 html.website input:focus, html.website textarea:focus { border-color: var(--you); box-shadow: none; }
 
-/* ---------- sidebar (MainWindow.swift) ---------- */
 #sidebar { --w: 230px; position: relative; width: var(--w); min-width: 230px; max-width: 340px; flex: none; background: var(--side);
   border-right: 1px solid var(--separator); display: flex; flex-direction: column; }
 #sidebar .side-head { position: relative; height: 44px; flex: none; }
@@ -71,7 +68,7 @@ html.website #sidebar .nav .ic.web { display: block; }
 .ic .f-red { fill: var(--red); } .ic .f-amber { fill: var(--amber); } .ic .f-green { fill: var(--green); }
 #sidebar .nav.sel, #sidebar .row.sel { background: var(--sel); }
 #sidebar .nav:focus-visible, #sidebar .row:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent); outline-offset: -2px; }
-.side-h { display: flex; align-items: flex-end; height: 26px; padding: 0 8px 4px; margin: 0 10px; font: 600 11px/13px var(--sans); color: var(--tertiary); }
+.side-h { display: flex; align-items: flex-end; height: 26px; padding: 0 8px 4px; margin: 0 10px; font: 600 13px/16px var(--sans); color: var(--soft); }
 #sidebar .row { position: relative; }
 #sidebar .row.tall { height: 44px; }
 #sidebar .row .dot { margin-left: 10px; }
@@ -96,14 +93,12 @@ body.side-hidden #sidebar { display: none; }
 body.side-hidden .side-toggle { display: inline-grid; }
 .scrim { position: fixed; inset: 0; background: var(--scrim); z-index: 40; }
 @media (max-width: 899px) {
-  /* narrow window: the sidebar becomes an overlay, the page keeps the full width */
   #sidebar { position: fixed; inset: 0 auto 0 0; z-index: 41; box-shadow: var(--pop); }
   body:not(.side-open) #sidebar { display: none; }
   body:not(.side-open) .side-toggle { display: inline-grid; }
   .side-grip { display: none; }
 }
 
-/* ---------- status dot (Icons.swift StatusDot) ---------- */
 .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--hollow); border: 1.5px solid var(--soft); }
 .dot.needs, .dot.working, .dot.starting, .dot.idle { border: 0; }
 .dot.needs { background: var(--red); animation: pulse 1.4s linear infinite; }
@@ -114,7 +109,6 @@ body.side-hidden .side-toggle { display: inline-grid; }
 html.website .dot { width: 12px; height: 12px; border: 1.5px solid var(--ink); }
 html.website .dot.stopped, html.website .dot.elsewhere, html.website .dot:not(.needs):not(.working):not(.starting):not(.idle) { background: var(--hollow); border-color: var(--soft); }
 
-/* ---------- pill (Icons.swift Pill) ---------- */
 .pill { display: inline-block; flex: none; height: 18px; padding: 0 7px; border-radius: 8px; font: 600 11px/18px var(--sans);
   background: var(--quaternary); color: var(--soft); white-space: nowrap; }
 .pill.needs { background: var(--red); color: #fff; }
@@ -123,7 +117,6 @@ html.website .dot.stopped, html.website .dot.elsewhere, html.website .dot:not(.n
 .pill.idle { color: var(--green); background: color-mix(in srgb, var(--green) 15%, transparent); }
 .pill.agent { font-weight: 600; }
 
-/* ---------- buttons: Original = macOS push button; Website = InkButtonCell ---------- */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; padding: 0 10px; border-radius: 6px;
   background: var(--btn); border: .5px solid var(--btn-line); box-shadow: var(--shadow); color: var(--ink);
   font: 500 13px/1 var(--sans); cursor: pointer; white-space: nowrap; }
@@ -145,7 +138,6 @@ html.website .btn.tint-green, html.website .choice-opts .btn.yes { background: c
 html.website .btn:disabled { opacity: 1; background: color-mix(in srgb, var(--panel) 50%, var(--paper)); border-color: rgba(27,26,23,.35);
   color: rgba(27,26,23,.4); box-shadow: 2px 2px 0 rgba(27,26,23,.08); }
 
-/* ---------- card (Icons.swift Card), shared by Home and All Sessions ---------- */
 .card { border-radius: 12px; border: 1px solid var(--separator); background: var(--panel); color: inherit; text-align: left; }
 .card.click:hover { background: color-mix(in srgb, var(--ink) 6%, var(--panel)); cursor: pointer; }
 .card.hl { border-color: var(--accent); }
@@ -154,7 +146,6 @@ html.website .card { border-radius: 14px; border: 2px solid var(--ink); box-shad
 html.website .card.hl { border-color: var(--you); }
 html.website .card.tint-red { background: color-mix(in srgb, var(--red) 14%, var(--panel)); border-color: var(--red); }
 
-/* ---------- pages ---------- */
 #main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--paper); }
 .page { flex: 1; min-height: 0; overflow-y: auto; padding: 44px 32px 32px; }
 .page-title { margin: 0; font: 600 24px/1.2 var(--sans); }
@@ -164,14 +155,12 @@ html.website .page-title { font: 400 32.4px/1.1 var(--serif); }
 .ph-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 html.website .page-title + .page-sub, html.website .ph-text .page-sub { color: rgba(0,0,0,.5); }
 .ph-tools input { width: 200px; max-width: 100%; }
-/* NSSearchField: a pill with a magnifier */
 #filter, #dev-q { height: 26px; padding: 0 10px 0 27px; border-radius: 13px;
   background: var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Ccircle cx='8.5' cy='8.5' r='5.2' fill='none' stroke='%23888' stroke-width='1.8'/%3E%3Cpath d='M12.4 12.4l4.3 4.3' stroke='%23888' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat 9px 50% / 13px 13px; }
 html.website #filter, html.website #dev-q { height: 31px; border-radius: 16px; }
 .sec-h { margin: 22px 0 8px; font: 600 13px/1.3 var(--sans); color: var(--soft); }
 .hint, .muted { color: var(--soft); }
 
-/* All Sessions: one section per project folder (SessionsViewController.section) */
 .fsecs { margin-top: 24px; }
 .fsec + .fsec { margin-top: 26px; }
 .fsec-h { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -192,7 +181,6 @@ html.website .fsec-h .fic .fill { fill: var(--amber); stroke: var(--ink); stroke
 .tile-last { margin-top: 4px; font: 400 12px/16px var(--sans); color: var(--ink); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .s-empty { margin: 24px 0 0; font: 400 14px/1.4 var(--sans); color: var(--soft); }
 
-/* All Devices (EverywhereViewController.swift) */
 .dev-row { display: flex; align-items: center; gap: 10px; margin-top: 14px; min-height: 44px; }
 .dev-chips { flex: 1; min-width: 0; display: flex; gap: 10px; flex-wrap: wrap; }
 .dev-btns { flex: none; display: flex; gap: 8px; align-self: flex-start; margin-top: 7px; }
@@ -226,7 +214,6 @@ html.website .fsec-h .fic .fill { fill: var(--amber); stroke: var(--ink); stroke
 .pill.ag-codex { color: #af52de; background: color-mix(in srgb, #af52de 15%, transparent); }
 .pill.ag-omp { color: #ff9f0a; background: color-mix(in srgb, #ff9f0a 15%, transparent); }
 
-/* the segmented control of the Session page and All Devices (NSSegmentedControl): a grey track */
 .mode-seg { display: inline-flex; flex: none; height: 24px; padding: 2px; gap: 0; border-radius: 7px; background: var(--quaternary); }
 .mode-seg button { border: 0; background: none; color: var(--ink); padding: 0 12px; border-radius: 5px; cursor: pointer; font: 400 13px/1 var(--sans); }
 .mode-seg button.on { background: var(--panel); box-shadow: var(--shadow); font-weight: 500; }
@@ -234,7 +221,6 @@ html.website .mode-seg { height: 31px; border-radius: 8px; background: rgba(27,2
 html.website .mode-seg button { padding: 0 14px; border-radius: 6px; }
 html.website .mode-seg button.on { background: rgba(27,26,23,.14); box-shadow: none; }
 
-/* ---------- session page ---------- */
 .detail { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .detail-head { display: flex; align-items: center; gap: 12px; padding: 30px 20px 10px; background: transparent; }
 .dh-left { flex: 1; min-width: 0; }
@@ -242,9 +228,7 @@ html.website .mode-seg button.on { background: rgba(27,26,23,.14); box-shadow: n
 .title-wrap .dot { margin-right: 10px; }
 .title-wrap h2 { margin: 0; max-width: 280px; min-width: 0; font: 600 18px/24px var(--sans); cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .name-edit, html.website .name-edit { width: 280px; max-width: 100%; height: 26px; padding: 0 5px; margin-left: -6px; font: 600 18px/24px var(--sans); border: 1px solid var(--ink); border-radius: 6px; background: var(--panel); }
-.d-edit { flex: none; margin-left: 2px; color: var(--soft); }
 .d-pills { flex: none; display: flex; align-items: center; gap: 6px; margin-left: 8px; }
-.d-title { min-width: 0; margin-left: 10px; color: var(--soft); font: 400 12px/16px var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .d-path { margin: 2px 0 0 24px; font: 400 12px/16px var(--sans); color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .actions { flex: none; display: flex; gap: 6px; align-items: center; margin-top: 16px; }
 .btn.icon { width: 24px; padding: 0; }
@@ -252,13 +236,11 @@ html.website .btn.icon { width: 28px; padding: 0; }
 .btn svg { flex: none; }
 .notice { padding: 9px 20px; background: color-mix(in srgb, var(--amber) 12%, transparent); color: var(--ink); font: 400 12px/16px var(--sans);
   overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-/* the terminal keeps its size in Chat mode (hidden, not removed), so the tmux window keeps its width */
 #term-wrap { position: relative; flex: 1; min-height: 0; background: var(--term); }
 #term { position: absolute; top: 6px; right: 4px; bottom: 4px; left: 14px; }
 #term-wrap.chat-mode { background: transparent; }
-#term-wrap.chat-mode #term { visibility: hidden; }
-#chat { position: absolute; inset: 0; display: block; width: 100%; height: 100%; border: 0; background: transparent; }
-/* the choice bar only: the Needs card buttons use .nc-opt, not .choice */
+#term-wrap.chat-mode #term { visibility: hidden; overflow: hidden; }
+#chat, #changes { position: absolute; inset: 0; display: block; width: 100%; height: 100%; border: 0; background: transparent; }
 #choice.choice { display: flex; align-items: flex-start; gap: 8px; padding: 11px 20px 12px; background: color-mix(in srgb, var(--red) 12%, transparent); }
 .choice .bell { flex: none; margin-top: 1px; color: var(--red); }
 .choice-body { flex: 1; min-width: 0; }
@@ -277,7 +259,6 @@ html.website .choice-opts .btn { line-height: 19px; }
   .dev-search input { flex-basis: 100%; }
 }
 
-/* ---------- dialogs ---------- */
 .modal { position: fixed; inset: 0; background: var(--scrim); display: grid; place-items: center; z-index: 50; }
 .modal-card { width: min(720px, 92vw); max-height: 86vh; overflow-y: auto; background: var(--paper); border-radius: 12px; box-shadow: var(--pop); padding: 18px 20px; }
 html.website .modal-card { border: 2px solid var(--ink); border-radius: 14px; }
@@ -288,7 +269,22 @@ html.website .modal-card { border: 2px solid var(--ink); border-radius: 14px; }
 .label { font-weight: 600; margin-bottom: 8px; }
 .folder-row { display: flex; gap: 8px; align-items: center; }
 .folder-row input { flex: 1; }
-.settings-card { width: min(460px, 92vw); }
+.set-body { max-width: 720px; margin-top: 18px; }
+.set-sec { margin-bottom: 32px; }
+.set-h { margin: 0; font: 600 15px/1.3 var(--sans); }
+.set-sec > .page-sub { margin-bottom: 12px; }
+.set-card { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; margin-bottom: 8px; border-radius: 12px; border: 1px solid var(--separator); background: var(--panel); }
+html.website .set-card { border: 2px solid var(--ink); border-radius: 14px; }
+.set-t { font-weight: 600; }
+.set-d { color: var(--soft); }
+.set-row { display: flex; align-items: center; gap: 8px; min-height: 24px; flex-wrap: wrap; }
+.set-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--separator); flex: none; }
+.set-dot.on { background: #34c759; }
+.set-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.set-key { font: 500 13px/1.4 ui-monospace, monospace; word-break: break-all; user-select: all; }
+.setup-page { display: flex; flex-direction: column; gap: 8px; padding-top: 36px; padding-bottom: 0; overflow: hidden; }
+.setup-back { align-self: flex-start; }
+.setup-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: var(--paper); }
 .looks { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
 .look-card { display: flex; flex-direction: column; gap: 4px; padding: 12px; text-align: left; cursor: pointer; border-radius: 12px; border: 1px solid var(--separator); background: var(--panel); color: var(--ink); }
 .look-card.on { border: 2px solid var(--accent); padding: 11px; }
@@ -302,7 +298,6 @@ html.website .look-card.on { border-color: var(--you); }
 .rename-card input { width: 260px; max-width: 100%; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; }
 
-/* ---------- context menu (SessionMenu) ---------- */
 .ctx { position: fixed; z-index: 60; background: var(--panel); border-radius: 8px; box-shadow: var(--pop); padding: 5px; min-width: 200px; }
 html.website .ctx { border: 1.5px solid var(--ink); }
 .ctx button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); padding: 3px 10px; border-radius: 4px; cursor: default; font: 400 13px/18px var(--sans); }
@@ -310,15 +305,26 @@ html.website .ctx { border: 1.5px solid var(--ink); }
 html.website .ctx button:hover, html.website .ctx button:focus-visible { background: var(--ink); color: var(--panel); }
 .ctx hr.sep { border: 0; border-top: 1px solid var(--separator); margin: 4px 0; }
 
-/* ---------- toast (Theme.swift Toast) ---------- */
 .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 70; height: 30px; line-height: 30px; padding: 0 10px;
   background: rgba(0,0,0,.8); color: #fff; font: 500 13px/30px var(--sans); border-radius: 8px; max-width: 80%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* spinner: setup.html uses it */
+.undo-bar { position: fixed; bottom: 64px; left: 50%; transform: translateX(-50%); z-index: 70; display: flex; align-items: center; gap: 12px;
+  max-width: min(80%, 520px); padding: 6px 6px 6px 14px; background: rgba(0,0,0,.85); color: #fff; font: 500 13px/18px var(--sans); border-radius: 8px; }
+.undo-bar span { overflow-wrap: anywhere; }
+.undo-bar .btn { flex: none; }
+
+.error-toast { position: fixed; bottom: 64px; left: 50%; transform: translateX(-50%); z-index: 72; display: flex; align-items: flex-start; gap: 8px;
+  max-width: min(80%, 560px); padding: 8px 6px 8px 12px; background: var(--red); color: #fff; font: 500 13px/18px var(--sans); border-radius: 8px; }
+.error-toast span { flex: 1; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 40vh; overflow-y: auto; user-select: text; }
+.error-toast .btn { flex: none; min-width: 24px; min-height: 24px; color: #fff; }
+.first-use { text-align: center; margin: 8px auto 24px; max-width: 520px; }
+.first-use h2 { font: 600 15px/20px var(--sans); margin: 0 0 6px; }
+.first-use p { font: 400 13px/18px var(--sans); color: var(--soft); margin: 0 0 10px; }
+.dev-status-row { display: flex; align-items: center; gap: 8px; }
+
 .spin { width: 10px; height: 10px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: rot .8s linear infinite; }
 @keyframes rot { to { transform: rotate(360deg); } }
 
-/* ---------- Home (HomeViewController.swift): one centered column, 86% wide, at most 760px ---------- */
 .page.home { padding: 0; background: var(--paper); }
 .home-col { display: flex; flex-direction: column; gap: 12px; width: 86%; max-width: 760px; margin: 110px auto 40px; }
 .home-title { margin: 0 0 -4px; text-align: center; color: var(--ink); font: 600 28px/1.2 var(--sans); }
@@ -332,7 +338,6 @@ html.website .home-sub { color: rgba(0,0,0,.5); }
 html.website .home-h { color: rgba(0,0,0,.5); }
 .home-list { display: flex; flex-direction: column; gap: 8px; }
 
-/* Ask box (Composer.swift ComposerBox) */
 .composer-box { position: relative; display: flex; flex-direction: column; padding: 8px 72px 6px 8px; border-radius: 16px;
   background: var(--panel); border: 1px solid var(--separator); }
 .composer-box.drag { border: 2px solid var(--you); padding: 7px 71px 5px 7px; }
@@ -352,7 +357,6 @@ html.website .send-btn:active { transform: translate(3px, 3px); box-shadow: none
   background: none; color: var(--soft); cursor: pointer; border-radius: 5px; }
 .attach-btn:hover { color: var(--ink); }
 html.website .attach-btn { color: var(--ink); }
-/* attachment chips: a row of 44px above the text */
 .chips { display: flex; gap: 6px; height: 44px; margin-left: 4px; min-width: 0; overflow-x: auto; overflow-y: hidden; }
 .chip-att { flex: none; display: flex; align-items: center; height: 44px; max-width: 220px; padding: 0 6px 0 5px; border-radius: 8px;
   border: 1px solid var(--separator); background: var(--paper); }
@@ -364,7 +368,6 @@ html.website .chip-att { border-color: var(--ink); }
 html.website .ca-name { color: rgba(0,0,0,.5); }
 .ca-x { margin-left: 4px; width: 16px; height: 16px; }
 
-/* Needs you card (red tint) and Recent requests card (amber tint for ask / error) */
 .need-card { display: flex; align-items: flex-start; padding: 12px 14px; }
 .need-card > .dot { margin-top: 2px; }
 .nc-body { flex: 1; min-width: 0; margin-left: 10px; }
@@ -390,7 +393,6 @@ html.website .card.tint-amber.click:hover { background: color-mix(in srgb, var(-
 .rq-opts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 4px 2px 0; }
 .pill.amber-fill { background: var(--amber); color: #fff; }
 
-/* New Session (NewSessionController.swift): a sheet 640 x 520 */
 .new-card { width: 640px; max-width: 92vw; height: 520px; max-height: 86vh; display: flex; flex-direction: column; padding: 20px 22px 18px; overflow: hidden; }
 .new-card h3 { margin: 0; font: 600 17px/1.2 var(--sans); }
 .new-card .label { margin: 20px 0 8px; font: 600 13px/16px var(--sans); }
@@ -398,7 +400,6 @@ html.website .card.tint-amber.click:hover { background: color-mix(in srgb, var(-
 .recent-pop { width: 300px; max-width: 100%; margin-top: 8px; height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--separator);
   background: var(--panel); color: var(--ink); font: 400 13px var(--sans); }
 html.website .recent-pop { border: 1.5px solid var(--ink); border-radius: 9px; }
-/* NSPopUpButton: a push button with up/down chevrons on the right */
 select.recent-pop { appearance: none; -webkit-appearance: none; padding: 0 26px 0 9px; box-shadow: var(--shadow); cursor: pointer;
   background: var(--btn) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 14'%3E%3Cpath d='M2 5l3-3 3 3M2 9l3 3 3-3' fill='none' stroke='%23777' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 9px center / 8px 12px; }
 html.website select.recent-pop { background-color: var(--panel); font-weight: 600; box-shadow: 3px 3px 0 color-mix(in srgb, var(--ink) 18%, transparent); }
@@ -433,17 +434,16 @@ html.website .hist.alt { background: var(--paper); }
 .hist-empty { position: absolute; inset: 0; display: grid; place-items: center; font: 400 13px var(--sans); color: var(--soft); }
 .new-card .dialog-foot { flex: none; margin-top: 18px; }
 
-/* Your request was not sent (RouteWatcher.swift) */
 .rf-card { width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px; }
 .rf-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 400 12px/1.4 var(--sans); color: var(--ink); max-height: 50vh; overflow-y: auto; }
 
-/* alert (NSAlert) */
 .alert-card { width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px; }
 .al-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 400 12px/1.4 var(--sans); max-height: 50vh; overflow-y: auto; }
+.al-input { width: 100%; box-sizing: border-box; margin: 4px 0 0; }
+.al-option { display: flex; gap: 6px; align-items: center; font: 400 12px/1.4 var(--sans); margin: 4px 0 0; }
 .btn.danger { color: var(--red); }
 html.website .btn.danger { color: var(--red); }
 
-/* Add a Computer (AddDeviceController.swift): a sheet 600 wide */
 .ad-card { width: 600px; max-width: 92vw; padding: 20px 22px 18px; }
 .ad-card h3 { font: 600 17px/1.2 var(--sans); }
 .ad-sub { margin: 6px 0 0; font: 400 12px/1.4 var(--sans); color: var(--soft); }
@@ -464,17 +464,13 @@ html.website .ad-cmd { border: 1.5px solid var(--ink); }
 .ad-foot { display: flex; align-items: center; gap: 8px; margin-top: 18px; }
 .ad-state { flex: 1; min-width: 0; font: 500 13px/1.35 var(--sans); }
 
-/* setup.html uses .brand outside the sidebar */
 .brand { font-weight: 600; }
-.logo { width: 22px; height: 18px; vertical-align: -3px; margin-right: 3px; } /* setup.html: the mark */
-/* the sidebar is hidden: room for the show-sidebar button */
+.logo { width: 22px; height: 18px; vertical-align: -3px; margin-right: 3px; }
 body.side-hidden .detail-head, body.side-hidden .page { padding-left: 44px; }
 @media (max-width: 899px) { body:not(.side-open) .detail-head, body:not(.side-open) .page { padding-left: 44px; } .page { padding-right: 16px; } }
 .page a { color: var(--you); }
-/* Home keeps its centered column; the show-sidebar button sits above it */
 body.side-hidden .page.home, body .page.home { padding: 0; }
 
-/* ---------- join requests (public/joins.ts; MainWindow.swift joinCell) ---------- */
 #sidebar .join { display: flex; flex-direction: column; gap: 1px; margin: 0 10px 4px; padding: 6px 8px 6px 8px; border-radius: 6px;
   background: color-mix(in srgb, var(--accent) 10%, transparent); }
 #sidebar .join .jh { min-width: 0; display: flex; align-items: center; gap: 6px; }
@@ -482,10 +478,13 @@ body.side-hidden .page.home, body .page.home { padding: 0; }
 #sidebar .join .nm { font: 500 13px/16px var(--sans); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #sidebar .join .sub { font: 400 11px/14px var(--sans); color: var(--soft); margin-left: 21px;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+#sidebar .join .jd { margin: 3px 0 0 21px; font: 600 17px/20px "SF Mono", Menlo, monospace; letter-spacing: 1px; color: var(--ink); }
+#sidebar .join .jc { margin-left: 21px; font: 400 11px/14px var(--sans); color: var(--soft); }
 #sidebar .join .jb { flex: none; display: flex; gap: 6px; margin: 5px 0 0 21px; }
+#sidebar #confirms .join .sub { margin-left: 0; font-size: 12px; line-height: 15px; color: var(--ink); -webkit-line-clamp: 4; }
+#sidebar #confirms .join .jc, #sidebar #confirms .join .jb { margin-left: 0; }
 
 
-/* ---------- helper computers in the sidebar and "Update <device>" (helper_update.ts) ---------- */
 .side-h.side-dev { gap: 5px; align-items: center; height: auto; min-height: 26px; padding-top: 9px; }
 .side-h.side-dev .dic { width: 13px; height: 13px; flex: none; color: var(--soft); }
 .side-h.side-dev.off .dic { color: var(--tertiary); }
@@ -495,6 +494,11 @@ body.side-hidden .page.home, body .page.home { padding: 0; }
 .side-h.side-dev.has-right { min-height: 32px; padding-top: 6px; padding-bottom: 3px; }
 .side-h.side-dev .dev-dot { margin-left: 2px; }
 .side-h.side-dev .dn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-h.side-dev.has-right { flex-wrap: wrap; row-gap: 2px; }
+.side-h.side-dev.has-right .dn { min-width: 64px; }
+.side-h .side-h-acts { margin-left: auto; display: flex; align-items: center; flex: none; }
+.side-h .side-h-acts .side-h-tidy { margin-left: 0; }
+.side-h.side-dev .side-h-acts .dev-update, .side-h.side-dev .side-h-acts .dev-spin { margin-left: 8px; }
 .side-h.side-dev .dev-update { margin-left: auto; flex: none; height: 20px; padding: 0 8px; border: 0; border-radius: 5px;
   background: var(--amber); color: #fff; font: 600 11px/20px var(--sans); cursor: default; }
 .side-h.side-dev .dev-update.retry { background: var(--red); }
@@ -504,25 +508,20 @@ body.side-hidden .page.home, body .page.home { padding: 0; }
 @keyframes dev-spin { to { transform: rotate(360deg); } }
 
 
-/* ---------- helper computers' sessions (public/helpers.ts; MainWindow.swift, SessionsViewController.swift) ---------- */
-/* a helper computer that does not answer: its rows and cards grey (alphaValue 0.45) */
 #rows .row.offline,
 .tile.offline {
   opacity: 0.45;
 }
 
-/* ---------- Ask box: Claude Code commands (CommandMenu.swift SuggestionList; public/command_menu.ts) ---------- */
 .cmd-list { border: 1px solid var(--separator); border-radius: 12px; background: var(--panel); padding: 8px 0 4px; }
 html.website .cmd-list { border: 2px solid var(--ink); }
 .cmd-head { margin: 0 14px 4px; font: 600 11px/1.3 var(--sans); color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* at most 8 rows of 30 px; native scrolling and scroll bar */
 .cmd-scroll { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; padding: 0 4px; position: relative; }
 .cmd-row { display: flex; align-items: center; gap: 12px; height: 30px; padding: 0 10px; border-radius: 8px; cursor: pointer; min-width: 0; }
 .cmd-row[aria-selected="true"] { background: color-mix(in srgb, var(--you) 16%, transparent); }
 .cmd-title { flex: none; max-width: 50%; font: 600 13px/1 var(--sans); color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cmd-detail { flex: 1; min-width: 0; font: 400 12px/1 var(--sans); color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* ---------- sidebar select mode (public/select.ts; MainWindow.swift "Select mode") ---------- */
 .side-h .side-h-btn { margin-left: auto; padding: 0; border: 0; background: none; color: var(--accent); font: 500 11px/13px var(--sans); cursor: pointer; }
 .side-h .side-h-btn:hover { text-decoration: underline; }
 #sidebar .row .tick { flex: none; width: 14px; height: 14px; margin-left: 6px; border: 1.5px solid var(--soft); border-radius: 4px; background: var(--panel); display: grid; place-items: center; }
@@ -530,20 +529,21 @@ html.website .cmd-list { border: 2px solid var(--ink); }
 #sidebar .row .tick.on::after { content: ''; width: 4px; height: 8px; margin-top: -2px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
 #sidebar .row.ticking .rt { margin-left: 6px; }
 #sidebar .row.tall .tick { align-self: flex-start; margin-top: 7px; }
-#sidebar .row .sub.hint-close { color: var(--red); }
-#sidebar .row .sub.hint-keep { color: var(--green); }
+#sidebar .row .sub.hint-close, #sidebar .row .sub.hint-keep { color: var(--soft); }
 .select-bar { flex: none; display: flex; align-items: center; gap: 3px; height: 40px; padding: 0 8px 0 10px; border-top: 1px solid var(--separator); }
 .select-bar .sb-label { flex: 1; min-width: 0; font-size: 11px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .select-bar .btn.small { padding: 0 5px; font-size: 11px; }
 
-/* ---------- New Session on a helper computer (public/helpers.ts; NewSessionController.swift computerPopup) ---------- */
 .new-card .m-head { display: flex; align-items: center; gap: 12px; }
 .new-card .m-head h3 { flex: 1; min-width: 0; }
 .new-card .m-computer { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--soft); }
 .new-card .m-computer select { width: auto; min-width: 160px; margin: 0; }
 
-/* ---------- AI tidy (public/tidy.ts; MainWindow.swift tidy) ---------- */
 .side-h .side-h-tidy { margin: 0 10px 0 auto; padding: 0; border: 0; background: none; color: var(--accent); font: 500 11px/13px var(--sans); cursor: pointer; }
 .side-h .side-h-tidy:hover { text-decoration: underline; }
 .side-h .side-h-tidy:disabled { color: var(--soft); cursor: default; text-decoration: none; }
 .side-h .side-h-tidy + .side-h-btn { margin-left: 0; }
+.side-h .side-h-btn:disabled, .side-h .side-h-tidy:disabled { color: var(--tertiary); cursor: default; text-decoration: none; }
+.actions .a-close { margin-left: 16px; }
+
+body[data-confirm-block] [data-guarded] { opacity: 0.45; pointer-events: none; }

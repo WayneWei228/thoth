@@ -1,7 +1,4 @@
-// thoth server: a mouse-friendly web UI over a tmux session ("cc") that holds
-// Claude Code sessions. tmux keeps sessions alive; this server only watches and
-// controls them. Binds to 127.0.0.1 only.
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -16,71 +13,116 @@ import { WebSocketServer, type WebSocket } from 'ws';
 
 import * as Attachments from './lib/attachments.ts';
 import * as Brief from './lib/brief.ts';
+import * as Changes from './lib/changes.ts';
 import * as Commands from './lib/commands.ts';
-import { TranscriptFile, ChatRevisions, wasSent, wasSentFile, pendingEchoes } from './lib/chat.ts';
-import { claudeArgs, stateHooks } from './lib/claude_args.ts';
-import * as Codex from './lib/codex.ts';
-import * as Omp from './lib/omp.ts';
+import {
+  ChatRevisions,
+  wasSent,
+  wasSentFile,
+  missingChatStatus,
+  itemsBefore,
+  toolInTranscript,
+  isToolId,
+  crossSite,
+  TranscriptReads,
+} from './lib/chat.ts';
+import * as PhonePages from './lib/phone_pages.ts';
+import * as Echoes from './lib/echoes.ts';
+import * as Queue from './lib/queue.ts';
+import * as Agents from './lib/agents/index.ts';
+import { findBin } from './lib/agents/bin.ts';
+import * as Failover from './lib/agents/failover.ts';
+import { moved, orderAction, readOrder, writeOrder } from './lib/agents/order.ts';
+import { failoverAsk, reroute } from './lib/agents/reroute.ts';
+import { AgentQuotas } from './lib/agents/quotas.ts';
+import type { AgentReport } from './lib/agents/report.ts';
+import { AgentReports } from './lib/agents/reports.ts';
+import type { SessionChat } from './lib/agents/types.ts';
+import * as DiffView from './lib/diff_view.ts';
 import * as Copies from './lib/copies.ts';
+import * as Desktop from './lib/desktop.ts';
 import * as DevicePick from './lib/device_pick.ts';
+import * as DeviceName from './lib/device_name.ts';
+import * as CreateBrain from './lib/create_brain.ts';
+import * as FirstDevice from './lib/first_device.ts';
 import * as Devices from './lib/devices.ts';
+import * as SettingsView from './lib/settings_view.ts';
+import { FRAME_HEADERS } from './lib/frame_guard.ts';
 import * as Joins from './lib/join_requests.ts';
 import { BrainEvents } from './lib/brain_events.ts';
-import { readRecords, outsideHolders, paneSessions, paneRunning, isBlocked, migrationPlan } from './lib/elsewhere.ts';
-import { newestSid, sameConversation } from './lib/continued.ts';
+import { type outsideHolders, paneRunning, isBlocked, migrationPlan } from './lib/elsewhere.ts';
 import * as Firewall from './lib/firewall.ts';
 import { highlight } from './lib/highlight.ts';
 import * as Fetch from './lib/fetch_result.ts';
 import * as Heartbeat from './lib/heartbeat.ts';
+import * as LocalAuth from './lib/local_auth.ts';
+import * as WinHello from './lib/win_hello.ts';
 import * as HookState from './lib/hookstate.ts';
 import { instance as makeInstance, guardedFolder } from './lib/instance.ts';
+import * as Backend from './lib/mux/backend.ts';
 import * as Media from './lib/media.ts';
 import * as Pairing from './lib/pairing.ts';
+import { isTempFolder } from './lib/paths.ts';
+import { pyArgs, python } from './lib/python.ts';
 import * as Paste from './lib/paste.ts';
+import * as Procs from './lib/procs.ts';
+import * as DevicePush from './lib/device_push.ts';
+import * as Leave from './lib/leave.ts';
+import * as MachineId from './lib/machine_id.ts';
 import * as Peer from './lib/peer.ts';
+import * as PeerMux from './lib/peer_mux.ts';
+import * as PeerTidy from './lib/peer_tidy.ts';
 import * as Permissions from './lib/permissions.ts';
 import * as PermNeed from './lib/permneed.ts';
+import * as FolderAccess from './lib/folder_access.ts';
 import * as RelayConfig from './lib/relay_client.ts';
 import * as Remote from './lib/remote.ts';
+import * as Once from './lib/once.ts';
 import * as RemoteNew from './lib/remote_new.ts';
 import { createRemoteListeners } from './lib/remote_listen.ts';
 import * as Restore from './lib/restore.ts';
+import * as TccMove from './lib/tcc_move.ts';
 import * as SelfUpdate from './lib/self_update.ts';
+import * as UpdateJobs from './lib/update_jobs.ts';
+import * as AppBuild from './lib/app_build.ts';
 import { isWsl } from './lib/wsl.ts';
 import * as router from './lib/router.ts';
-import { parseScreen, ANSI, inputBoxText, draftText, type MenuOption } from './lib/screen.ts';
+import { ANSI, inputBoxText, draftText, type MenuOption } from './lib/screen.ts';
 import * as Asks from './lib/asks.ts';
+import * as Choose from './lib/choose.ts';
 import * as Setup from './lib/setup.ts';
 import * as SetupFix from './lib/setup_fix.ts';
 import * as SetupOutside from './lib/setup_outside.ts';
 import * as SetupPrompt from './lib/setup_prompt.ts';
+import { joinState } from './lib/thoth_setup.ts';
 import * as Thumb from './lib/thumb.ts';
 import * as Tidy from './lib/tidy.ts';
+import * as LogTime from './lib/log_time.ts';
+import * as Perf from './lib/perf.ts';
+import * as PollGate from './lib/poll_gate.ts';
+import { answerFailure, requestUrl } from './lib/request_url.ts';
+import * as StaticCache from './lib/static_cache.ts';
+import * as TidyJobs from './lib/tidy_jobs.ts';
 import * as Trust from './lib/trust.ts';
+import * as WindowTarget from './lib/window_target.ts';
 import * as WslHost from './lib/wsl_host.ts';
 
 const ROOT = import.meta.dirname;
 const env = (name: string): string => process.env[name] ?? '';
 const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const errCode = (e: unknown): unknown => (e instanceof Error && 'code' in e ? e.code : undefined);
-/** A JSON value as an object whose fields can be read, or null. */
 type Json = Record<string, unknown>;
 const truthy = (v: unknown): boolean => Boolean(v);
-/** A non-empty string (strict-boolean-expressions: '' and null/undefined handled in one place). */
 const has = (v: string | null | undefined): v is string => v !== undefined && v !== null && v !== '';
-/** An error's stack (for the log), else the value itself. */
 const errStack = (e: unknown): unknown => (e instanceof Error && has(e.stack) ? e.stack : e);
-/** A request field that must be text: the string, or null. */
 const textOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 const asObj = (v: unknown): Json | null =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null;
-/** A request field as text: strings as they are, numbers as digits, anything else ''. */
 const asText = (v: unknown): string => {
   if (typeof v === 'string') return v;
   if (typeof v === 'number') return String(v);
   return '';
 };
-/** An action error: `status` is informational, `extra` goes to the client as `problem`. */
 interface ActionError extends Error {
   status?: number;
   extra?: unknown;
@@ -88,56 +130,55 @@ interface ActionError extends Error {
 const fail = (message: string, status = 400, extra?: unknown): ActionError =>
   Object.assign(new Error(message), { status, ...(extra === undefined ? {} : { extra }) });
 
+LogTime.stampConsole();
 const INST = makeInstance();
-type Agent = 'claude' | 'codex' | 'omp';
-const AGENTS = new Set(['claude', 'codex', 'omp']);
-const agentOf = (a: unknown): Agent => (a === 'codex' || a === 'omp' ? a : 'claude');
-/** The agent's name for people. */
-const AGENT_LABEL: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi' };
+const perfLog = new Perf.PerfLog(path.join(INST.home, 'perf.log'));
+const perfStats = new Perf.Stats();
+const clientStats = new Perf.Stats(100);
+const pushWatch = new Perf.PushWatch();
+const perfSince = new Date().toISOString();
+Perf.watchLoop((ms, what) => {
+  perfStats.add('loop stall', ms);
+  perfLog.add({ src: 'server', kind: 'stall', ms, note: (what || 'unmarked').slice(0, 100) });
+});
+const TEST_AGENT_FILE = Devices.testAgentFile(process.env, INST.test, INST.home);
+if (TEST_AGENT_FILE !== null) process.env['CC_DEVICE_AGENT_FILE'] = TEST_AGENT_FILE;
+type Agent = string;
+const agentOf = Agents.agentId;
+const agentLabel = (a: unknown): string => Agents.provider(a).short;
 const PORT = INST.port;
 const BRAIN_PORT = Number(env('CC_BRAIN_PORT') || 7879);
 const HOST = '127.0.0.1';
 const S = 'cc';
 const HOME = os.homedir();
-// This computer's name for people (the phone shows it; the state message carries it with HOME).
-// macOS: the name in System Settings, read once and not waited for; until then, and on other
-// systems, the host name. CC_PANEL_COMPUTER_NAME wins (tests and evals).
-let COMPUTER = env('CC_PANEL_COMPUTER_NAME').trim() || os.hostname().replace(/\.local$/, '');
-if (!env('CC_PANEL_COMPUTER_NAME').trim() && process.platform === 'darwin') {
-  execFile('scutil', ['--get', 'ComputerName'], { timeout: 3000 }, (err, out) => {
-    const n = out.trim();
-    if (!err && n) COMPUTER = n;
-  });
+const NAME_MS = 2000;
+let nameCache = { at: 0, name: '' };
+function thisComputer(now: number = Date.now()): string {
+  if (nameCache.name !== '' && now - nameCache.at < NAME_MS) return nameCache.name;
+  const name = DeviceName.nameAt(INST.home, process.env, LOCAL_DEVICE);
+  nameCache = { at: now, name };
+  return name;
 }
-const PROJECTS = path.join(HOME, '.claude', 'projects');
 const CONF = path.join(INST.home, 'sessions.conf');
 const PUBLIC = path.join(ROOT, 'public');
 const ORIGINS = new Set([`http://${HOST}:${String(PORT)}`, `http://localhost:${String(PORT)}`]);
 
-// ---------- helpers ----------
+const BACKEND = INST.mux ? Backend.muxBackend(INST.muxSocket) : Backend.tmuxBackend(INST.tmuxArgs);
+let lastKeysAt = 0;
+function noteKeys(args: string[]): void {
+  if (args.includes('send-keys') || args.includes('paste-buffer')) lastKeysAt = Date.now();
+}
 function tmux(args: string[]): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile('tmux', [...INST.tmuxArgs, ...args], { maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
-      resolve(err ? null : out);
-    });
-  });
+  noteKeys(args);
+  return BACKEND.run(args);
 }
-// tmux with `input` on its standard input (load-buffer -)
 function tmuxIn(args: string[], input: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const child = execFile('tmux', [...INST.tmuxArgs, ...args], (err, out) => {
-      resolve(err ? null : out);
-    });
-    // tmux that exits before reading its input (no server, bad socket) gives EPIPE here; the callback
-    // above already resolves null, and an unhandled 'error' would stop this server
-    child.stdin?.on('error', () => {});
-    child.stdin?.end(input);
-  });
+  if (args.includes('load-buffer')) lastKeysAt = Date.now();
+  return BACKEND.runIn(args, input);
 }
-// Put `text` into the input box of window `id`: typed keys, or one bracketed paste for a long
-// Claude message (typed keys lose its head; lib/paste.ts). null when tmux failed.
 async function typeText(id: string, text: string, agent: Agent): Promise<string | null> {
-  if (Paste.inputMethod(text, agent) === 'type') return tmux(['send-keys', '-t', id, '-l', '--', text]);
+  if (Paste.inputMethod(text, Agents.provider(agent).input.pasteOver) === 'type')
+    return tmux(['send-keys', '-t', id, '-l', '--', Paste.forTyping(text)]);
   const buffer = `thoth-paste-${crypto.randomBytes(6).toString('hex')}`;
   if ((await tmuxIn(['load-buffer', '-b', buffer, '-'], Paste.forPaste(text))) === null) return null;
   const out = await tmux(['paste-buffer', '-p', '-d', '-b', buffer, '-t', id]);
@@ -145,40 +186,24 @@ async function typeText(id: string, text: string, agent: Agent): Promise<string 
   return out;
 }
 function tmuxSync(args: string[]): string | null {
-  try {
-    return execFileSync('tmux', [...INST.tmuxArgs, ...args], { encoding: 'utf8' });
-  } catch {
-    return null;
-  }
+  noteKeys(args);
+  return BACKEND.runSync(args);
 }
-// windows whose Claude the panel started and that have not sent SessionStart yet (lib/hookstate.ts)
 const startGate = HookState.createStartGate();
 const sleep = (ms: number): Promise<void> =>
   new Promise((r) => {
     setTimeout(r, ms);
   });
-/** poll() again in `ms` (after an action, a hook event, a choice). */
+const pollTimer = new PollGate.Soon(() => {
+  void poll();
+});
 function pollSoon(ms: number): void {
-  setTimeout(() => {
-    void poll();
-  }, ms);
+  pollTimer.in(ms);
 }
-// Claude Code names a project folder after the folder's real path (symlinks
-// resolved, e.g. /var -> /private/var), so resolve before building the slug.
-const slugOf = (folder: string): string => {
-  let real = folder;
-  try {
-    real = fs.realpathSync(folder);
-  } catch {
-    /* folder gone: use as given */
-  }
-  return real.replace(/[^A-Za-z0-9]/g, '-');
-};
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const isUuid = (s: unknown): s is string => typeof s === 'string' && UUID.test(s);
 const SHELLS = new Set(['zsh', 'bash', 'sh', 'fish', '-zsh', 'login']);
 
-// ---------- bootstrap tmux session ----------
 async function waitForPrompt(target: string): Promise<void> {
   for (let i = 0; i < 40; i++) {
     const t = await tmux(['capture-pane', '-p', '-t', target]);
@@ -194,19 +219,40 @@ interface NewWindow {
   run?: boolean;
   mcp?: string;
   agent?: string;
+  keepBlocked?: boolean;
+}
+async function folderCheck(folder: string, session = false): Promise<{ code: FolderAccess.FolderBlock; text: string }> {
+  const code = await FolderAccess.folderBlock(folder);
+  const text = code ? FolderAccess.blockedText(folder, code, { platform: process.platform, home: HOME, session }) : '';
+  return { code, text };
+}
+const folderBlockedText = async (folder: string): Promise<string> => (await folderCheck(folder)).text;
+async function windowFolder(id: string): Promise<string> {
+  const out = (await tmux(['display-message', '-p', '-t', id, '#{@folder}\t#{pane_current_path}'])) ?? '';
+  return (
+    out
+      .replace(/\n$/, '')
+      .split('\t')
+      .find((f) => f !== '') ?? ''
+  );
 }
 async function createWindow({
   name,
   folder,
   sid = '',
-  run = true,
+  run: runIn = true,
   mcp = '',
-  agent: agentIn = 'claude',
+  agent: agentIn = '',
+  keepBlocked = false,
 }: NewWindow): Promise<string> {
   const agent = agentOf(agentIn);
-  // One tmux command list: the window never exists without its options. (Separate set-option
-  // calls let a poll see a Codex window without @agent and treat it as Claude: a flaky user
-  // journey under load, 2026-11-10.) A unique temporary name targets it inside the list.
+  const wp = FolderAccess.windowPlan({
+    run: runIn,
+    blocked: runIn ? (await folderCheck(folder, keepBlocked)).text : '',
+    keepBlocked,
+  });
+  if ('error' in wp) throw new Error(wp.error);
+  const { run, mark: blocked } = wp;
   const tmp = `cc-new-${String(process.pid)}-${crypto.randomBytes(4).toString('hex')}`;
   const t = `${S}:=${tmp}`;
   const opts: [string, string][] = [
@@ -215,8 +261,10 @@ async function createWindow({
     ['@created', String(Math.floor(Date.now() / 1000))],
     ...(sid ? [['@sid', sid] as [string, string]] : []),
     ...(mcp === 'brain' ? [['@mcp', 'brain'] as [string, string]] : []),
-    ...(agent === 'claude' ? [] : [['@agent', agent] as [string, string]]),
+    ...(agent === Agents.defaultProvider().id ? [] : [['@agent', agent] as [string, string]]),
+    ...(blocked ? [['@blocked', blocked] as [string, string]] : []),
   ];
+  if (blocked) console.log(`new window: ${name}: not started: ${blocked}`);
   const winEnv = wslWindowEnv();
   const out = await tmux([
     'new-window',
@@ -243,7 +291,6 @@ async function createWindow({
   await waitForPrompt(id);
   await tmux(['send-keys', '-t', id, 'C-l']);
   if (run) {
-    // the delivery queue must not start Claude a second time while this one boots
     starting.add(id);
     setTimeout(() => starting.delete(id), 30000);
     await startAgent(id, sid, agent);
@@ -251,10 +298,6 @@ async function createWindow({
   return id;
 }
 
-// Every session the panel starts gets the central brain (architecture):
-// the brain MCP tools and a UserPromptSubmit hook that sends each prompt through the brain
-// first, so the brain can add context. Passed with --mcp-config / --settings: the user's
-// own Claude config is not changed. Files are written by `brain.py session-files`.
 const BRAIN_DIR = env('CC_BRAIN_DIR') || path.join(HOME, '.config', 'cc-brain');
 const brainToken = (): string => {
   try {
@@ -263,82 +306,75 @@ const brainToken = (): string => {
     return '';
   }
 };
-function brainSessionFiles(): { mcp: string; settings: string } | null {
-  // the brain's session files (MCP tools + prompt hook), or null
-  try {
-    execFileSync('python3', ['-I', path.join(ROOT, 'brain', 'brain.py'), 'session-files'], {
-      stdio: 'ignore',
-      timeout: 10000,
+let sessionFilesRun: Promise<boolean> | null = null;
+async function brainSessionFiles(): Promise<{ mcp: string; settings: string } | null> {
+  if (!sessionFilesRun) {
+    const [file, args] = pyArgs(['-I', path.join(ROOT, 'brain', 'brain.py'), 'session-files']);
+    sessionFilesRun = new Promise<boolean>((resolve) => {
+      execFile(file, args, { timeout: 10000, windowsHide: true }, (err) => {
+        resolve(!err);
+      });
+    }).finally(() => {
+      sessionFilesRun = null;
     });
-    return { mcp: path.join(BRAIN_DIR, 'session-mcp.json'), settings: path.join(BRAIN_DIR, 'session-settings.json') };
-  } catch {
-    return null;
   }
+  return (await sessionFilesRun)
+    ? { mcp: path.join(BRAIN_DIR, 'session-mcp.json'), settings: path.join(BRAIN_DIR, 'session-settings.json') }
+    : null;
 }
 
-async function startClaude(id: string, sid: string): Promise<void> {
-  // brain files when the brain is in use; a test instance also turns Remote Control off (lib/claude_args.ts)
-  // + the state hooks (lib/hookstate.ts): Claude reports its state to /api/hook (CC_PANEL_NO_HOOKS turns them off)
-  const hooks = env('CC_PANEL_NO_HOOKS') ? null : stateHooks(PORT);
-  const extra = claudeArgs(env('CC_PANEL_NO_BRAIN') ? null : brainSessionFiles(), INST, hooks);
-  const cmd = (sid ? `claude --resume ${sid}` : 'claude') + extra;
-  // the queue types nothing into this window until Claude's SessionStart hook (lib/hookstate.ts)
-  if (hooks) startGate.starting(id);
+async function startAgent(id: string, sid: string, agent: unknown): Promise<string> {
+  const { code, text: blocked } = await folderCheck(await windowFolder(id), true);
+  if (blocked) {
+    await tmux(['set-option', '-w', '-t', id, '@blocked', blocked]);
+    if (FolderAccess.startDecision(code) === 'stop-fail-queued') failPending(id, blocked);
+    console.log(`start: ${id}: not started: ${blocked}`);
+    pollSoon(100);
+    return blocked;
+  }
+  await tmux(['set-option', '-wu', '-t', id, '@blocked']);
+  const plan = Agents.provider(agent).start({
+    sid: isUuid(sid) ? sid : '',
+    folder: ((await tmux(['show-options', '-wqv', '-t', id, '@folder'])) ?? '').trim(),
+    brain: env('CC_PANEL_NO_BRAIN') ? null : await brainSessionFiles(),
+    hookPort: env('CC_PANEL_NO_HOOKS') ? null : PORT,
+    hookHost: HOST,
+    inst: INST,
+  });
+  if (plan.markStarted) await tmux(['set-option', '-w', '-t', id, '@started', String(Date.now())]);
+  if (plan.gate) startGate.starting(id);
   await tmux(['send-keys', '-t', id, 'C-u']);
-  await tmux(['send-keys', '-t', id, '-l', '--', cmd]);
+  await tmux(['send-keys', '-t', id, '-l', '--', plan.command]);
   await tmux(['send-keys', '-t', id, 'Enter']);
+  return '';
 }
 
-// Codex in a panel window (lib/codex.ts): the brain's MCP tools and prompt hook are
-// passed with -c (the user's ~/.codex/config.toml is not changed). @started tells poll() from when
-// to look for the session's record (Codex writes it with the first message).
-async function startCodex(id: string, sid: string): Promise<void> {
-  const brain = env('CC_PANEL_NO_BRAIN') ? null : brainSessionFiles();
-  await tmux(['set-option', '-w', '-t', id, '@started', String(Date.now())]);
-  await tmux(['send-keys', '-t', id, 'C-u']);
-  const hooks = env('CC_PANEL_NO_HOOKS') ? null : stateHooks(PORT, Codex.STATE_EVENTS);
-  await tmux(['send-keys', '-t', id, '-l', '--', Codex.command(isUuid(sid) ? sid : '', brain, hooks)]);
-  await tmux(['send-keys', '-t', id, 'Enter']);
-}
-// oh-my-pi in a panel window (lib/omp.ts): the panel's extension (lib/omp_extension.ts) sends the
-// state events and gives the brain's prompt hook and MCP tools. omp writes its session file with the
-// first message; the extension's SessionStart names it before that; @started lets poll() find it when that event is lost.
-async function startOmp(id: string, sid: string): Promise<void> {
-  const brain = env('CC_PANEL_NO_BRAIN') ? null : brainSessionFiles();
-  const hookUrl = env('CC_PANEL_NO_HOOKS') ? '' : `http://${HOST}:${String(PORT)}/api/hook`;
-  await tmux(['set-option', '-w', '-t', id, '@started', String(Date.now())]);
-  // the queue types nothing into this window until the extension's SessionStart (lib/hookstate.ts)
-  if (hookUrl) startGate.starting(id);
-  await tmux(['send-keys', '-t', id, 'C-u']);
-  await tmux(['send-keys', '-t', id, '-l', '--', Omp.command(isUuid(sid) ? sid : '', brain, hookUrl)]);
-  await tmux(['send-keys', '-t', id, 'Enter']);
-}
-function startAgent(id: string, sid: string, agent: unknown): Promise<void> {
-  const a = agentOf(agent);
-  if (a === 'codex') return startCodex(id, sid);
-  if (a === 'omp') return startOmp(id, sid);
-  return startClaude(id, sid);
-}
-
-// After a restart of the Mac (no tmux session yet): build the windows again and resume the
-// sessions that were running before (lib/restore.ts). Until that is done, poll does not write
-// windows.json, so a half-built list cannot replace the saved one.
-//
-// The tmux session option @restored marks a finished restore. A session without it was built by
-// a restore that was cut off (the server was killed half-way, 2026-11-17 19:32: the next server
-// found the session with only its first window, skipped the restore and saved that one window
-// over windows.json). Such a session gets the missing windows on the next start. When tmux dies
-// while the server runs, poll calls this again and the windows come back.
 const WINDOWS_FILE = path.join(INST.home, 'windows.json');
-const lastRun = new Map<string, number>(); // window id -> last time an agent ran in it
+const launchedByThoth = ((): boolean => {
+  if (process.platform !== 'darwin') return false;
+  try {
+    return TccMove.byLauncher(
+      execFileSync('/bin/ps', ['-o', 'args=', '-p', String(process.ppid)], { encoding: 'utf8' }),
+    );
+  } catch {
+    return false;
+  }
+})();
+let tmuxMoving = false;
+let tmuxMoveWaitLogged = '';
+let tmuxMoveDone = false;
+let tmuxMoveIdlePolls = 0;
+const unsentBox = new Set<string>();
+const lastRun = new Map<string, number>();
 let restoring = false;
-let restored = false; // the tmux session holds every saved window: poll may write windows.json
+let restored = false;
 function ensureSession(): void {
   if (restoring) return;
   let fresh = false;
-  let home = ''; // the shell window tmux needs to create the session; closed once a saved window exists
+  let home = '';
   if (tmuxSync(['has-session', '-t', S]) === null) {
     restored = false;
+    const newServer = tmuxSync(['list-sessions', '-F', '#{session_name}']) === null;
     const made = tmuxSync([
       'new-session',
       ...wslWindowEnv(),
@@ -353,9 +389,10 @@ function ensureSession(): void {
       '-c',
       HOME,
     ]);
-    if (made === null) return; // no tmux: try at the next poll
+    if (made === null) return;
     home = made.trim();
     fresh = true;
+    if (launchedByThoth && newServer) tmuxSync(['set-option', '-g', TccMove.OPTION, TccMove.MARK]);
   } else if ((tmuxSync(['show-options', '-qv', '-t', S, '@restored']) ?? '').trim() === '1') {
     restored = true;
     return;
@@ -364,14 +401,18 @@ function ensureSession(): void {
   let conf = '';
   try {
     conf = fs.readFileSync(CONF, 'utf8');
-  } catch {
-    /* none */
-  }
+  } catch {}
   restoring = true;
   void (async () => {
     try {
-      await scanElsewhere(); // a session open in VS Code or a terminal is not started a second time
-      let windows = Restore.plan(saved as Parameters<typeof Restore.plan>[0], conf, (sid) => elsewhere.has(sid));
+      await scanElsewhere();
+      let windows = Restore.plan(
+        saved as Parameters<typeof Restore.plan>[0],
+        conf,
+        (sid) => elsewhere.has(sid),
+        () => true,
+      );
+      const planned = windows;
       if (!fresh) {
         const rows = await tmux([
           'list-windows',
@@ -385,16 +426,54 @@ function ensureSession(): void {
           console.log(`restore: the tmux session misses ${String(windows.length)} saved window(s); building them`);
       }
       let built = 0;
-      for (const w of windows) {
+      const keepIds = fresh && !INST.mux;
+      let next = keepIds ? (Restore.idNumber(home) ?? -1) + 1 : null;
+      const gapName = Restore.GAP_PREFIX + crypto.randomBytes(4).toString('hex');
+      for (const w of Restore.buildOrder(windows)) {
         try {
-          await createWindow({ name: w.name, folder: w.folder, sid: w.sid, run: w.run, agent: w.agent });
+          if ((await FolderAccess.folderState(w.folder)) === 'MISSING') {
+            console.log(`restore: ${w.name}: its folder ${w.folder} is gone; not built`);
+            continue;
+          }
+          if (next !== null && Restore.burnCount(next, w.id) > 0) {
+            const step = Restore.idStep(next, await tmux(['list-windows', '-a', '-F', '#{window_id}']), w.id);
+            for (const call of Restore.burnCommands(S, gapName, step.burn)) await tmux(call);
+            next = step.next;
+          }
+          const id = await createWindow({
+            name: w.name,
+            folder: w.folder,
+            sid: w.sid,
+            run: w.run,
+            agent: w.agent,
+            keepBlocked: true,
+          });
           built++;
-          if (w.run) console.log(`restore: resumed ${w.name} (${w.sid})`);
+          const n = Restore.idNumber(id);
+          next = next === null || n === null ? null : n + 1;
+          if (w.id && id !== w.id) console.log(`restore: ${w.name} came back as ${id} (it was ${w.id})`);
+          const kept = w.run && ((await tmux(['show-options', '-wqv', '-t', id, '@blocked'])) ?? '').trim() !== '';
+          if (w.run && !kept) console.log(`restore: resumed ${w.name} (${w.sid})`);
         } catch (e) {
           console.log(`restore: ${w.name}: ${errMsg(e)}`);
         }
       }
       if (home && built > 0) await tmux(['kill-window', '-t', home]);
+      if (!INST.mux) {
+        const present = Restore.windowsWithIds(
+          await tmux([
+            'list-windows',
+            '-t',
+            S,
+            '-F',
+            '#{window_id}\t#{@sid}\t#{@label}\t#{window_name}\t#{@folder}\t#{pane_current_path}',
+          ]),
+        );
+        const m = Restore.matchSaved(present, planned, Restore.notSaved);
+        for (const [wid, index] of Restore.moves(m.built, m.others))
+          if ((await tmux(['move-window', '-s', wid, '-t', `${S}:${String(index)}`])) === null)
+            console.log(`restore: could not move ${wid} to index ${String(index)}`);
+      }
       await tmux(['set-option', '-t', S, '@restored', '1']);
       restored = true;
     } finally {
@@ -403,28 +482,10 @@ function ensureSession(): void {
   })();
 }
 
-// ---------- state detection ----------
-// Messages sent from the chat composer that the transcript does not show yet (lib/chat.ts
-// pendingEchoes). window id -> [{ text, at, phase }]; phase: 'sending' (keys typed), 'brain' (the
-// prompt hook runs: the brain looks for context), 'working' (no brain). The chat view shows them.
-// a type, not an interface: lib/chat.ts Echo has an index signature
-type Echo = { text: string; at: number; phase: string };
-type ChatItems = Parameters<typeof pendingEchoes>[1];
-const echoes = new Map<string, Echo[]>();
-function echoesFor(win: string, items: ChatItems): Echo[] {
-  const list = echoes.get(win);
-  if (!list) return [];
-  const left = pendingEchoes(list, items);
-  if (left.length) echoes.set(win, left);
-  else echoes.delete(win);
-  return left.map(({ text, at, phase }) => ({ text, at, phase }));
-}
+const echoes = new Echoes.EchoStore();
 const ATTACH_DIR = path.join(INST.home, 'attachments');
-// attachments (lib/attachments.ts): the types Claude Code reads by path, the upload rules
 const { IMAGE_EXT, ATTACH_EXT, withAttachments } = Attachments;
-const CLAUDE_SESSIONS = path.join(HOME, '.claude', 'sessions');
 
-// branch cache
 const branchCache = new Map<string, { t: number; v: string }>();
 function gitBranch(folder: string): string {
   const c = branchCache.get(folder);
@@ -442,64 +503,40 @@ function gitBranch(folder: string): string {
   return v;
 }
 
-// folders that have a Claude process running OUTSIDE the panel (e.g. VS Code)
-// conversations held by a Claude process OUTSIDE the panel: sessionId -> process record
-// (lib/elsewhere.ts; records come from ~/.claude/sessions/<pid>.json)
 type Holders = ReturnType<typeof outsideHolders>;
 type Holder = Holders extends Map<string, infer R> ? R : never;
 let elsewhere: Holders = new Map<string, Holder>();
-let paneSid = new Map<string, string>(); // pane pid -> session id of the Claude running in it (exact)
+let paneSid = new Map<string, string>();
 async function scanElsewhere(): Promise<void> {
   const panes = new Set(
     ((await tmux(['list-panes', '-s', '-t', S, '-F', '#{pane_pid}'])) ?? '').split('\n').filter(Boolean),
   );
-  const out = await new Promise<string>((r) => {
-    execFile('ps', ['-axo', 'pid=,ppid='], (e, o) => {
-      r(e ? '' : o);
-    });
-  });
-  const parent = new Map<string, string>();
-  for (const line of out.split('\n')) {
-    const m = /^(\d+)\s+(\d+)$/.exec(line.trim());
-    if (m?.[1] !== undefined && m[2] !== undefined) parent.set(m[1], m[2]);
+  const table = await Procs.procTable();
+  const parent = Procs.parentMap(table);
+  const ps = Procs.psText(table);
+  const inPanel = (pid: string): boolean => Procs.inPanes(pid, panes, parent);
+  const found: Holders = new Map<string, Holder>();
+  const exact = new Map<string, string>();
+  for (const p of Agents.providers()) {
+    if (!p.outside) continue;
+    try {
+      const claimed = new Set(snapshot.sessions.filter((x) => x.agent === p.id && isUuid(x.sid)).map((x) => x.sid));
+      const out = p.outside({ inPanel, parent, panes, claimed, ps });
+      for (const r of out.records) if (!found.has(r.sessionId)) found.set(r.sessionId, { ...r, agent: p.id });
+      for (const [pane, sid] of out.paneSids ?? []) if (!exact.has(pane)) exact.set(pane, sid);
+    } catch {}
   }
-  const inPanel = (pid: string): boolean => {
-    let p: string | undefined = pid;
-    for (let i = 0; i < 30 && p !== undefined && p !== '' && p !== '1'; i++) {
-      if (panes.has(p)) return true;
-      p = parent.get(p);
-    }
-    return false;
-  };
-  const records = readRecords(CLAUDE_SESSIONS);
-  elsewhere = outsideHolders(records, inPanel);
-  paneSid = paneSessions(records, parent, panes);
-  // Codex sessions open outside the panel (a terminal, VS Code): same map, rec.agent = 'codex'
-  try {
-    for (const r of Codex.outsideRecords(inPanel))
-      if (!elsewhere.has(r.sessionId)) elsewhere.set(r.sessionId, { ...r });
-  } catch {
-    /* ps/lsof failed */
-  }
-  // oh-my-pi sessions open outside the panel (a terminal): rec.agent = 'omp'
-  try {
-    // the panel's own omp sessions are never guessed for an outside process
-    const claimed = new Set(snapshot.sessions.filter((x) => x.agent === 'omp' && isUuid(x.sid)).map((x) => x.sid));
-    for (const r of Omp.outsideRecords(inPanel, { claimed }))
-      if (!elsewhere.has(r.sessionId)) elsewhere.set(r.sessionId, { ...r });
-  } catch {
-    /* ps/lsof failed */
-  }
+  elsewhere = found;
+  paneSid = exact;
 }
 
-// Move a conversation that is open outside the panel into window `id` (user decision,
-// 2026-11-09): an interactive process is stopped with SIGTERM (Claude saves the transcript)
-// and the same session is resumed here; a background job is attached instead of stopped.
 async function migrateHere(id: string, sid: string): Promise<boolean> {
-  if (adoptions.has(id)) return true; // the outside session is already moving here by itself (/panel)
+  if (adoptions.has(id)) return true;
   await scanElsewhere();
   const plan = migrationPlan(elsewhere.get(sid));
   if (plan.kind === 'none') return false;
+  const blocked = await folderBlockedText(await windowFolder(id));
+  if (blocked) throw new Error(blocked);
   starting.add(id);
   setTimeout(() => starting.delete(id), 30000);
   if (plan.kind === 'attach') {
@@ -509,28 +546,26 @@ async function migrateHere(id: string, sid: string): Promise<boolean> {
     console.log(`migrate: ${id} attached to background job ${plan.jobId}`);
     return true;
   }
-  try {
-    process.kill(plan.pid, 'SIGTERM');
-  } catch {
-    /* already gone */
-  }
-  for (let i = 0; i < 50 && alive(plan.pid); i++) await sleep(200);
+  const stopped = await Procs.stopProcess(plan.pid);
   const rec = elsewhere.get(sid);
-  if (alive(plan.pid)) {
+  if (!stopped) {
     starting.delete(id);
     throw new Error(
-      `The other ${AGENT_LABEL[agentOf(rec?.agent)]} (pid ${String(plan.pid)}) did not stop; close it there and try again`,
+      `The other ${agentLabel(rec?.agent)} (pid ${String(plan.pid)}) did not stop; close it there and try again`,
     );
   }
   elsewhere.delete(sid);
   await tmux(['send-keys', '-t', id, 'C-l']);
-  await startAgent(id, sid, rec?.agent);
+  const late = await startAgent(id, sid, rec?.agent);
+  if (late) {
+    starting.delete(id);
+    throw new Error(late);
+  }
   console.log(`migrate: ${id} stopped outside pid ${String(plan.pid)} and resumed ${sid.slice(0, 8)} here`);
   return true;
 }
 
 type ScreenOption = MenuOption;
-/** A screen as poll() reads it: parseScreen() / Codex.parseScreen(), or 'stopped' for a pane without an agent. */
 interface ScreenParse {
   state: string;
   last: string;
@@ -538,6 +573,7 @@ interface ScreenParse {
   question: string;
   live?: string;
   selected?: number;
+  background?: boolean;
 }
 interface Session {
   id: string;
@@ -557,11 +593,10 @@ interface Session {
   prompt: string;
   title: string;
   activity: number;
-  ask?: { tool: string; detail: string };
-  /** An idle session that waits for the owner (lib/asks.ts): its last reply asks a question, or its
-   * input box holds text that was never sent. The state stays 'idle' (the router and the delivery
-   * queue may send to it); the panels show it like 'needs', with this text and no option buttons. */
+  ask?: { tool: string; detail: string; question?: true; labels?: string[] };
+  background?: boolean;
   waits?: Waits;
+  folderBlocked?: string;
 }
 type Waits = Asks.Waits;
 interface Snapshot {
@@ -576,26 +611,77 @@ interface Snapshot {
   platform?: string;
 }
 let snapshot: Snapshot = { sessions: [], ts: 0 };
-// the owner's helper computers (lib/peer.ts): their sessions join the state message
 const peerSet = Peer.createPeerSet({
   onChange: () => {
-    // an update of a helper is done when its state shows the new commit (lib/self_update.ts)
-    for (const v of peerSet.views()) updateJobs.follow(v.device, v.build ?? null, v.update ?? null);
+    for (const v of peerSet.views()) updateJobs.follow(v.device, v.build ?? null, v.update ?? null, v.online);
+    if (peerFetch.synced) for (const w of updateJobs.waiting()) if (!peerSet.get(w.device)) updateJobs.forget(w.device);
     linkHelperSessions();
     broadcast();
   },
 });
-// helper updates (lib/self_update.ts). Main Mac: one job per helper; helper: its update.json.
-const updateJobs = SelfUpdate.createJobs(() => {
-  broadcast();
+const tidyJobs = TidyJobs.createTidyJobs(
+  async (signal, keep) => {
+    await poll();
+    const list = snapshot.sessions;
+    if (!list.length) return [];
+    return Tidy.normalize(await Tidy.runTidy(list, { signal }), list, keep);
+  },
+  () => {
+    broadcast();
+  },
+);
+const UPDATE_WAITING_FILE = path.join(INST.home, 'update-waiting.json');
+const updateJobs = UpdateJobs.createJobs({
+  send: (device, job) => sendUpdate(device, job.updateId),
+  isOnline: (device) => peerSet.get(device)?.view().online === true,
+  own: () => OWN_BUILD,
+  buildOf: (device) => peerSet.get(device)?.view().build ?? null,
+  onChange: () => {
+    try {
+      UpdateJobs.writeWaiting(UPDATE_WAITING_FILE, updateJobs.waiting());
+    } catch (e) {
+      console.log(`update: cannot save the waiting updates: ${errMsg(e)}`);
+    }
+    broadcast();
+  },
 });
-// new sessions on a helper computer still preparing (lib/remote_new.ts). Main Mac: the brief and the
-// bundle, until the helper has the request. Helper: the folder, until the session starts.
+const LEGACY_LINK_FILE = path.join(INST.home, 'peer-link-legacy');
+function peerKeyTime(): number {
+  try {
+    return fs.statSync(path.join(INST.home, 'peer-key.json')).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+if (
+  DevicePush.legacyLink({
+    peerToken: fs.existsSync(path.join(INST.home, 'peer-token')),
+    peerKey: fs.existsSync(path.join(INST.home, 'peer-key.json')),
+  })
+)
+  fs.writeFileSync(LEGACY_LINK_FILE, '', { mode: 0o600 });
+const devicePush = DevicePush.createFollower({
+  peerRound: () => {
+    void syncPeers();
+  },
+  onGone: (names) => {
+    const r = DevicePush.rotation(names, deviceIdentity()?.device ?? '', fs.existsSync(LEGACY_LINK_FILE));
+    if (r.rotate) rotatePeerSecret(names, r.phone);
+  },
+  known: DevicePush.readApproved(path.join(INST.home, 'brain-approved.json')),
+  onApproved: (ids) => {
+    DevicePush.writeApproved(path.join(INST.home, 'brain-approved.json'), ids);
+  },
+  self: () => deviceIdentity()?.device ?? '',
+  legacySince: fs.existsSync(LEGACY_LINK_FILE) ? peerKeyTime() : 0,
+  listChanged: () => {
+    broadcast();
+  },
+});
 const newJobs = RemoteNew.createJobs(() => {
   savePendingNew();
   broadcast();
 });
-// "Fetch result" of a helper session (lib/fetch_result.ts). Main Mac: the fetches; helper: the bundles.
 const fetchJobs = Fetch.createFetchJobs(() => {
   broadcast();
 });
@@ -604,27 +690,38 @@ const THOTH_VERSION = ((): string => {
   const v = (Devices.readJson(path.join(ROOT, 'package.json')) as { version?: unknown } | null)?.version;
   return typeof v === 'string' ? v : '';
 })();
-// the commit this copy runs (git, or the BUILD file of a downloaded copy): the main Mac compares its
-// helpers' builds with its own and offers to update an older one (lib/self_update.ts)
 const OWN_BUILD = SelfUpdate.readBuild(ROOT, THOTH_VERSION);
 console.log(`build: ${THOTH_VERSION} ${OWN_BUILD.commit.slice(0, 12) || '(commit not known)'}`);
-// a helper that an update restarted: done when it runs the new commit, else failed (shown on the main Mac)
+setImmediate(() => {
+  if (OWN_BUILD.commit)
+    for (const device of UpdateJobs.readWaiting(UPDATE_WAITING_FILE))
+      updateJobs.start(device, SelfUpdate.newUpdateId(), OWN_BUILD.commit, peerSet.get(device)?.view().online === true);
+});
 {
   const before = SelfUpdate.readStatus(INST.home);
-  const after = SelfUpdate.settleAfterStart(before, OWN_BUILD);
+  const appBuild =
+    process.platform === 'darwin' && (before?.state === 'restarting' || before?.state === 'building')
+      ? AppBuild.appBuildReason(
+          process.platform,
+          AppBuild.readApp(AppBuild.DEFAULT_APP),
+          ROOT,
+          AppBuild.appSource(ROOT),
+        )
+      : '';
+  const after = SelfUpdate.settleAfterStart(before, OWN_BUILD, appBuild);
   if (after && after !== before) {
     SelfUpdate.writeStatus(INST.home, after);
     console.log(`update ${after.id}: ${after.state}${after.error ? ` (${after.error})` : ''}`);
   }
+  if (after?.state === 'building') startAppBuild(after, appBuild);
 }
-// the helper's update status, read again at most once a second (the update script writes it)
+void SelfUpdate.pruneDevLeftovers(ROOT);
 const updateCache = SelfUpdate.statusReader(INST.home);
 const updateStatus = (): SelfUpdate.Status | null => updateCache.get();
 const SOURCES_FILE = path.join(INST.home, 'remote-sources.json');
 const LINKS_FILE = path.join(INST.home, 'remote-session-sources.json');
-let sessionLinks: Record<string, Fetch.Link> | null = null; // LINKS_FILE, read once
-const noSource = new Set<string>(); // request ids with no source here (not read again)
-/** Main panel: the helper rows as fetch_result.ts reads them (id r:<device>:@<n>). */
+let sessionLinks: Record<string, Fetch.Link> | null = null;
+const noSource = new Set<string>();
 function helperRows(): { id: string; folder?: unknown; request?: unknown }[] {
   return peerSet
     .views()
@@ -632,12 +729,9 @@ function helperRows(): { id: string; folder?: unknown; request?: unknown }[] {
       v.sessions.map((s) => ({ id: Peer.remoteId(v.device, s.id), folder: s['folder'], request: s['request'] })),
     );
 }
-/** Main panel: saves which helper session came from which repo here while the helper still names
- * the request id (it forgets it when it restarts); "Fetch result" reads it (lib/fetch_result.ts). */
 function linkHelperSessions(): void {
   sessionLinks ??= Fetch.loadLinks(LINKS_FILE);
   const links = sessionLinks;
-  // only rows not linked yet: the sources file is read only then
   const rows = helperRows().filter(
     (r) => typeof r.request === 'string' && !noSource.has(r.request) && links[r.id]?.folder !== r.folder,
   );
@@ -654,13 +748,11 @@ function linkHelperSessions(): void {
     console.log(`fetch result: the session sources were not saved: ${errMsg(e)}`);
   }
 }
-Fetch.cleanBundles(path.join(INST.home, 'tmp')); // bundles of fetches a restart cut off
+Fetch.cleanBundles(path.join(INST.home, 'tmp'));
 const REQUESTS_FILE = path.join(INST.home, 'remote-requests.json');
-const SAVED_REQUESTS = RemoteNew.loadSaved(REQUESTS_FILE); // helper: the request ids from before a restart
-const newJobDevice = new Map<string, string>(); // main: request id -> the helper it goes to
-const newJobSeen = new Set<string>(); // main: the request ids the helper's state has shown
-// main: these jobs survive a server restart (lib/remote_new.ts loadPending): a preparing row comes
-// back as failed unless the helper's state shows the request
+const SAVED_REQUESTS = RemoteNew.loadSaved(REQUESTS_FILE);
+const newJobDevice = new Map<string, string>();
+const newJobSeen = new Set<string>();
 const NEW_JOBS_FILE = path.join(INST.home, 'remote-new-jobs.json');
 for (const s of RemoteNew.loadPending(NEW_JOBS_FILE)) {
   newJobs.restore(s);
@@ -668,7 +760,6 @@ for (const s of RemoteNew.loadPending(NEW_JOBS_FILE)) {
   if (s.seen) newJobSeen.add(s.requestId);
 }
 let newJobsSaved = '';
-/** Main: saves the jobs for helpers when they changed (a helper's own jobs are not saved). */
 function savePendingNew(): void {
   const list = RemoteNew.pendingList(newJobs, newJobDevice, newJobSeen);
   const text = JSON.stringify(list);
@@ -680,35 +771,68 @@ function savePendingNew(): void {
     console.log(`remote new: the jobs were not saved: ${errMsg(e)}`);
   }
 }
-/** The state message: this Mac's sessions, then each helper's (id r:<device>:<window>, `device`,
- * `offline`), and the preparing rows of new sessions on helpers. */
-function stateOut(): ReturnType<typeof sessionsOut> & { joins: Joins.JoinRequest[] } {
-  return { ...sessionsOut(), joins };
+function stateOut(): ReturnType<typeof sessionsOut> & {
+  joins: Joins.JoinRequest[];
+  confirms: LocalAuth.PendingView[];
+  confirmBlock: string;
+  confirmPrompt: string;
+  confirmPrompting: string;
+  authKeyId: string;
+  termScrollback: number;
+  devicesRev: number;
+} {
+  return {
+    ...sessionsOut(),
+    joins,
+    confirms: confirms.waiting(Date.now()),
+    confirmBlock: confirmBlock(),
+    confirmPrompt: confirmPrompt(),
+    confirmPrompting: helloBusy,
+    authKeyId: LocalAuth.keyId(heldKey()),
+    termScrollback: Backend.termScrollback(INST.mux),
+    devicesRev: devicePush.rev(),
+  };
 }
-function sessionsOut(): Omit<Snapshot, 'sessions'> & { sessions: object[] } & Record<string, unknown> {
-  const views = peerSet.views();
-  // helper: its preparing rows; a session a request started carries the request id (`request`)
+function localSessions(): object[] {
   const own = newJobs
     .rows()
     .filter((j) => !newJobDevice.has(j.requestId))
     .map((j) => RemoteNew.jobRow(j));
-  const local: object[] = [
+  return [
     ...snapshot.sessions.map((x) => {
-      // a session started by a request: also after a restart of this server (an update)
       const request = newJobs.requestOf(x.id) || RemoteNew.savedRequest(SAVED_REQUESTS, x.id, x.folder);
       return request ? { ...x, request } : x;
     }),
     ...own,
   ];
-  // this computer's Thoth build and (a helper) its last update; the main panel's helper list
-  const extra = { build: OWN_BUILD, update: SelfUpdate.statusView(updateStatus()), peers: peersView() };
+}
+function peerStateOut(): { sessions: unknown[]; build: unknown; update: unknown; tidy: unknown } {
+  return {
+    sessions: localSessions(),
+    build: OWN_BUILD,
+    update: SelfUpdate.statusView(updateStatus()),
+    tidy: tidyJobs.list(),
+  };
+}
+function sessionsOut(): Omit<Snapshot, 'sessions'> & { sessions: object[] } & Record<string, unknown> {
+  const views = peerSet.views();
+  const local = localSessions();
+  const tidy = PeerTidy.mergeJobs(tidyJobs.list(), views);
+  const extra = {
+    build: OWN_BUILD,
+    update: SelfUpdate.statusView(updateStatus()),
+    peers: peersView(),
+    ...(tidy.length ? { tidy } : {}),
+  };
   if (!views.length) return { ...snapshot, ...extra, sessions: local };
-  // main: a helper session's newest "Fetch result" (lib/fetch_result.ts) as its `fetch` field
+  sessionLinks ??= Fetch.loadLinks(LINKS_FILE);
+  const links = sessionLinks;
   const merged: object[] = Peer.mergeSessions(local, views).map((x) => {
+    if (x.device === undefined) return x;
     const f = fetchJobs.latest(x.id);
-    return f ? { ...x, fetch: Fetch.fetchView(f) } : x;
+    const fetchable = Fetch.startedHere(links, x);
+    return { ...x, ...(f ? { fetch: Fetch.fetchView(f) } : {}), ...(fetchable ? { fetchable } : {}) };
   });
-  // main: a request the helper's state does not show yet stays as a row of that helper here
   for (const [rid, device] of newJobDevice) {
     const job = newJobs.get(rid);
     if (!job || job.state === 'cancelled') continue;
@@ -731,16 +855,13 @@ function sessionsOut(): Omit<Snapshot, 'sessions'> & { sessions: object[] } & Re
   return { ...snapshot, ...extra, sessions: merged };
 }
 const prevState = new Map<string, string>();
-// window id -> the menu a poll saw (question and labels) and since when (ms): choose waits until an
-// omp menu is old enough to take an Enter (OMP_MENU_GUARD_MS)
 const menuSince = new Map<string, { key: string; at: number }>();
-const OMP_MENU_GUARD_MS = 500;
+const choosing = new Map<string, ReturnType<typeof Choose.start>>();
+const lastArrowAt = new Map<string, number>();
+const lastEnterAt = new Map<string, number>();
 const menuKey = (p: { question: string; options: { label: string }[] }): string =>
   `${p.question}|${p.options.map((o) => o.label).join('|')}`;
 
-// ---------- hook state (lib/hookstate.ts) ----------
-// window id -> { state, at, sid } from the last hook event. Saved in the state folder, so a server
-// restart keeps the state of running sessions (the next event would also fix it).
 type HookRec = NonNullable<ReturnType<typeof HookState.applyHook>>;
 const HOOK_FILE = path.join(INST.home, 'hook-state.json');
 const hookRecs = new Map<string, HookRec>(
@@ -754,12 +875,11 @@ const hookRecs = new Map<string, HookRec>(
     })(),
   ),
 );
-const idleSince = new Map<string, number>(); // window id -> since when the screen has shown 'idle' (ms)
-// window id -> the input box text (plain), its draft (draftText) and since when the box shows it
+const idleSince = new Map<string, number>();
+const bgGoneSince = new Map<string, number>();
 const boxSeen = new Map<string, Asks.BoxSeen>();
-// windows the panel is typing a message into now: their input box text is the panel's, not a draft
 const typingInto = new Set<string>();
-const paneWindow = new Map<string, string>(); // tmux pane id (%N) -> window id, from poll()
+const paneWindow = new Map<string, string>();
 let hookSave: NodeJS.Timeout | undefined;
 function saveHookRecs(): void {
   clearTimeout(hookSave);
@@ -767,14 +887,10 @@ function saveHookRecs(): void {
     try {
       fs.mkdirSync(INST.home, { recursive: true });
       fs.writeFileSync(HOOK_FILE, JSON.stringify(Object.fromEntries(hookRecs)));
-    } catch {
-      /* next change saves again */
-    }
+    } catch {}
   }, 500);
 }
 type HookPayload = HookState.HookEventPayload;
-// A session's tool says a macOS permission is missing: check the real state, then ask the app to
-// show its guide (PermissionGuide.swift), once per permission in 30 min (lib/permneed.ts)
 const permAsked = new Map<string, number>();
 async function onPermNeed(event: string, pane: string, payload: HookPayload): Promise<void> {
   const ids = PermNeed.wanted(event, payload as Parameters<typeof PermNeed.wanted>[1]);
@@ -801,26 +917,27 @@ async function onHook(event: string, pane: string, payload: HookPayload): Promis
   let id = paneWindow.get(pane) ?? '';
   if (!id) id = ((await tmux(['display-message', '-p', '-t', pane, '#{window_id}'])) ?? '').trim();
   if (!/^@\d+$/.test(id)) return;
+  const agent =
+    snapshot.sessions.find((x) => x.id === id)?.agent ??
+    ((await tmux(['show-options', '-wqv', '-t', id, '@agent'])) ?? '').trim();
+  if (agentQuotas.event(Agents.provider(agent), event, payload)) return;
   startGate.hook(id, event);
-  // oh-my-pi's extension names its session file (lib/omp.ts noteFile: no search for it later)
-  if (event === 'SessionStart') Omp.noteFile(asText(payload['session_id']), asText(payload['transcript_path']));
+  if (event === 'SessionStart')
+    for (const p of Agents.providers())
+      p.noteSessionFile?.(asText(payload['session_id']), asText(payload['transcript_path']));
   if (event === 'UserPromptSubmit') {
-    // Claude got the prompt; its prompt hooks run now (the brain's takes seconds)
-    const e = (echoes.get(id) ?? []).find((x) => x.phase === 'sending');
-    if (e) e.phase = env('CC_PANEL_NO_BRAIN') ? 'working' : 'brain';
+    echoes.received(id, asText(payload['prompt']), env('CC_PANEL_NO_BRAIN') ? 'working' : 'brain');
   }
   const rec = HookState.applyHook(hookRecs.get(id) ?? null, event, payload);
   if (!rec || rec === hookRecs.get(id)) return;
   hookRecs.set(id, rec);
   saveHookRecs();
-  // show the change now, not at the next 1.5 s poll (several events in a row: one poll)
   hookPoll ??= setTimeout(() => {
     hookPoll = null;
     void poll();
   }, 50);
 }
 
-/** What poll() shows for a session's last turn: the transcript's (Claude Code) or the record's (Codex). */
 interface TInfo {
   reply: string;
   prompt: string;
@@ -828,40 +945,41 @@ interface TInfo {
   mtime: number;
   lastMsg: number;
   busy?: boolean;
-  /** the reply that ended the last turn, newlines kept (lib/asks.ts finalText); '' when the newest
-   * message is not an assistant text. What it asks is decided by asksJudge in waitsOf. */
   final?: string;
 }
 
-async function poll(): Promise<void> {
+const poll = PollGate.serial(pollOnce, {
+  onStuck: () => {
+    console.log(`poll: a poll has not ended after ${String(PollGate.STUCK_MS / 1000)} s (tmux?): the next one starts`);
+  },
+});
+async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<void> {
   const fmt =
-    '#{window_id}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}\t#{@folder}\t#{@sid}\t#{window_activity}\t#{@label}\t#{pane_pid}\t#{@created}\t#{@agent}\t#{@started}\t#{pane_id}';
+    '#{window_id}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}\t#{@folder}\t#{@sid}\t#{window_activity}\t#{@label}\t#{pane_pid}\t#{@created}\t#{@agent}\t#{@started}\t#{pane_id}\t#{@blocked}';
   const listedAt = Date.now();
-  const out = await tmux(['list-windows', '-t', S, '-F', fmt]);
+  const pollStart = performance.now();
+  const took = { list: 0, capture: 0, info: 0, waits: 0, branch: 0 };
+  const timed = <T>(k: keyof typeof took, t: number, v: T): T => {
+    took[k] += performance.now() - t;
+    return v;
+  };
+  const out = timed('list', performance.now(), await tmux(['list-windows', '-t', S, '-F', fmt]));
+  if (!run.current()) return;
   if (out === null) {
-    // the tmux session is gone while the server runs (tmux crashed or was killed): build the
-    // windows again from windows.json and resume them, as after a Mac restart
     ensureSession();
-    snapshot = { sessions: [], ts: Date.now(), down: true, restoring, computer: COMPUTER, home: HOME };
+    snapshot = { sessions: [], ts: Date.now(), down: true, restoring, computer: thisComputer(), home: HOME };
     broadcast();
     return;
   }
   const sessions: Session[] = [];
   const rows = out.split('\n').filter(Boolean);
-  // Codex session ids already known (a new Codex window must not take another window's record)
-  const codexClaimed = new Set(
-    rows
-      .map((r) => r.split('\t'))
-      .filter((c) => c[11] === 'codex' && isUuid(c[6]))
-      .map((c) => c[6] ?? ''),
-  );
-  // the same for oh-my-pi windows
-  const ompClaimed = new Set(
-    rows
-      .map((r) => r.split('\t'))
-      .filter((c) => c[11] === 'omp' && isUuid(c[6]))
-      .map((c) => c[6] ?? ''),
-  );
+  const claimedBy = new Map<string, Set<string>>();
+  for (const c of rows.map((r) => r.split('\t'))) {
+    const known = c[6] ?? '';
+    if (!isUuid(known)) continue;
+    const a = agentOf(c[11]);
+    claimedBy.set(a, (claimedBy.get(a) ?? new Set<string>()).add(known));
+  }
   for (const row of rows) {
     const [
       id = '',
@@ -878,21 +996,24 @@ async function poll(): Promise<void> {
       agentOpt = '',
       started = '',
       paneId = '',
+      folderBlockedOpt = '',
     ] = row.split('\t');
     let sid = sidOpt;
     let created = createdOpt;
     if (paneId) paneWindow.set(paneId, id);
     const agent = agentOf(agentOpt);
-    // tmux 3.5 has no #{window_created}: the panel records it (first sight for older windows)
+    const prov = Agents.provider(agent);
     if (!created) {
       created = String(Math.floor(Date.now() / 1000));
       void tmux(['set-option', '-w', '-t', id, '@created', created]);
     }
-    if (winName === 'home') continue;
+    if (winName === 'home' || winName.startsWith(Restore.GAP_PREFIX)) continue;
     const name = label || winName;
     const folder = folderOpt || cwd;
     const running = paneRunning(cmd, panePid, paneSid, SHELLS);
-    const screen = (await tmux(['capture-pane', '-p', '-J', '-t', id, '-S', '-200'])) ?? '';
+    const tCap = performance.now();
+    const screen = timed('capture', tCap, (await tmux(['capture-pane', '-p', '-J', '-t', id, '-S', '-200'])) ?? '');
+    if (!run.current()) return;
     const parsed: ScreenParse = running
       ? screenOf(agent).parse(screen)
       : { state: 'stopped', last: '', options: [], question: '' };
@@ -903,115 +1024,92 @@ async function poll(): Promise<void> {
       const m = screen.replace(ANSI, '').match(/⏺\s*(.+)/g);
       if (m) last = (m.at(-1) ?? '').replace(/^⏺\s*/, '');
     }
-    // the session id comes from the Claude process in this pane (exact); it also corrects a wrong id
-    if (agent === 'codex') {
-      // a new Codex window: its SessionStart hook names the session (first message); without
-      // hooks, its record appears with the first message (folder + start time)
+    {
+      const claimed = claimedBy.get(agent) ?? new Set<string>();
       const hr = hookRecs.get(id);
-      if (running && !isUuid(sid) && hr && isUuid(hr.sid) && !codexClaimed.has(hr.sid)) {
-        await tmux(['set-option', '-w', '-t', id, '@sid', hr.sid]);
-        sid = hr.sid;
-        codexClaimed.add(hr.sid);
-      }
-      if (running && !isUuid(sid) && Number(started)) {
-        const found = Codex.discover(folder, Number(started), codexClaimed);
-        if (found) {
-          await tmux(['set-option', '-w', '-t', id, '@sid', found]);
-          sid = found;
-          codexClaimed.add(found);
-        }
-      }
-    } else if (agent === 'omp') {
-      // an omp window: the extension's SessionStart names the session (at start, and again after
-      // /new or /resume inside omp, so the window follows it); without it, the session file that
-      // omp wrote in this folder after the window started
-      const hr = hookRecs.get(id);
-      if (running && hr && isUuid(hr.sid) && hr.sid !== sid && !ompClaimed.has(hr.sid)) {
-        await tmux(['set-option', '-w', '-t', id, '@sid', hr.sid]);
-        ompClaimed.delete(sid);
-        sid = hr.sid;
-        ompClaimed.add(hr.sid);
-      }
-      if (running && !isUuid(sid) && Number(started)) {
-        const found = Omp.discover(folder, Number(started), ompClaimed);
-        if (found) {
-          await tmux(['set-option', '-w', '-t', id, '@sid', found]);
-          sid = found;
-          ompClaimed.add(found);
-        }
-      }
-    } else {
-      // a conversation Claude Code continued in a new transcript (moved to the background): the
-      // pane's process record keeps the old id, the conversation goes on in the new file (lib/continued.ts)
-      const exact = running ? (paneSid.get(panePid) ?? '') : '';
-      const newest = newestSid(path.join(PROJECTS, slugOf(folder)), exact || sid);
-      if (newest && newest !== sid) {
-        await tmux(['set-option', '-w', '-t', id, '@sid', newest]);
-        sid = newest;
+      const found = prov.resolveSid({
+        running,
+        sid,
+        folder,
+        started: Number(started) || 0,
+        hookSid: hr && isUuid(hr.sid) ? hr.sid : '',
+        paneSid: paneSid.get(panePid) ?? '',
+        claimed,
+      });
+      if (found && found !== sid) {
+        await tmux(['set-option', '-w', '-t', id, '@sid', found]);
+        if (!run.current()) return;
+        claimed.delete(sid);
+        sid = found;
+        claimed.add(found);
+        claimedBy.set(agent, claimed);
       }
     }
-    // The state from hooks (Claude Code and Codex), with the screen where hooks are silent (lib/hookstate.ts)
-    if (state === 'idle') {
-      if (!idleSince.has(id)) idleSince.set(id, Date.now());
-    } else idleSince.delete(id);
-    // a window held for its SessionStart hook: "No, exit" at the trust prompt or a lost hook ends it
+    {
+      const since = HookState.screenSince(
+        { idleSince: idleSince.get(id) ?? 0, bgGoneSince: bgGoneSince.get(id) ?? 0 },
+        { state, background: parsed.background },
+        Date.now(),
+      );
+      idleSince.set(id, since.idleSince);
+      bgGoneSince.set(id, since.bgGoneSince);
+    }
     const released = startGate.poll(id, { running, idleSince: idleSince.get(id) ?? 0 });
     if (released) console.log(`delivery: ${id}: typing allowed (${released})`);
-    // the agent ended before it was ready ("No, exit" at the trust prompt): its queued messages fail
-    // here, so the queue does not start it again and again in a folder the user did not trust
     if (released === 'the agent process ended') failPending(id, 'Claude exited before it was ready; not sent');
     let hooked: boolean;
-    let ask: { tool: string; detail: string } | null = null;
+    let ask: { tool: string; detail: string; question?: true; labels?: string[] } | null = null;
+    let background: boolean;
     {
       let rec = hookRecs.get(id) ?? null;
-      // a process that ended takes its record with it (a Claude started by hand has no hooks)
       if (rec && !running) {
         hookRecs.delete(id);
         saveHookRecs();
         rec = null;
       }
-      // another session in this window (a record of the id this conversation was continued from still counts)
-      if (
-        rec &&
-        has(rec.sid) &&
-        isUuid(sid) &&
-        (agent === 'claude' ? !sameConversation(path.join(PROJECTS, slugOf(folder)), rec.sid, sid) : rec.sid !== sid)
-      )
-        rec = null;
+      if (rec && has(rec.sid) && isUuid(sid) && !prov.sameConversation(folder, rec.sid, sid)) rec = null;
       hooked = !!rec && rec.state !== 'stopped';
-      state = HookState.combine({
+      ({ state, background } = HookState.sessionState({
         running,
         screen: { state, options: parsed.options },
         rec,
         idleSince: idleSince.get(id) ?? 0,
-      });
+        bgGoneSince: bgGoneSince.get(id) ?? 0,
+      }));
       if (state !== 'working') live = '';
       else if (!live) live = 'Working';
-      // what the session asks permission for (the tool and its command or file), from the hook:
-      // the screen gives only the question text and the options
-      if (state === 'needs' && rec?.ask) ask = { tool: asText(rec.ask.tool), detail: asText(rec.ask.detail) };
+      if (state === 'needs' && rec?.ask)
+        ask = {
+          tool: asText(rec.ask.tool),
+          detail: asText(rec.ask.detail),
+          ...(rec.ask.question === true ? { question: true as const } : {}),
+          ...(Array.isArray(rec.ask.labels) ? { labels: rec.ask.labels.map((l) => asText(l)) } : {}),
+        };
     }
     const blocked = isBlocked({ running, sid }, elsewhere);
-    const tinfo: TInfo | null =
-      agent === 'codex' ? Codex.info(sid) : agent === 'omp' ? Omp.info(sid) : transcriptInfo(folder, sid);
-    // Codex: a turn that its record says is still running is "working", even when the screen
-    // shows no spinner for a moment (record written in the last 30 minutes, so a crash cannot pin it)
-    // (only without hooks: with hooks, Stop and Interrupt say when the turn ends)
-    if (
-      agent === 'codex' &&
-      !hooked &&
-      running &&
-      state === 'idle' &&
-      tinfo?.busy === true &&
-      Date.now() - tinfo.mtime < 30 * 60000
-    ) {
+    const tinfo: TInfo | null = timed(
+      'info',
+      performance.now(),
+      Perf.during(`poll info ${agent}`, () => prov.info(sid, folder)),
+    );
+    if (!hooked && running && state === 'idle' && tinfo?.busy === true && Date.now() - tinfo.mtime < 30 * 60000) {
       state = 'working';
       live = live || 'Working';
     }
     if (tinfo && (!last || !running)) last = tinfo.reply || last;
     let waits: Waits | null = null;
-    if (state === 'idle' && !blocked && agent === 'claude') waits = await waitsOf(id, screen, tinfo);
-    else boxSeen.delete(id); // a box seen again later starts its SETTLE_MS again
+    if (HookState.takesInput({ state, background }) && !blocked && prov.can.asks)
+      waits = timed('waits', performance.now(), await waitsOf(id, screen, tinfo, run.current));
+    else boxSeen.delete(id);
+    if (running && !prov.can.asks && prov.inputBoxText(screen) !== '') unsentBox.add(id);
+    else unsentBox.delete(id);
+    if (!run.current()) return;
+    const branch = timed(
+      'branch',
+      performance.now(),
+      Perf.during('poll branch', () => gitBranch(folder)),
+    );
+    const folderBlocked = FolderAccess.shownBlock(running, folderBlockedOpt);
     sessions.push({
       id,
       index: Number(index),
@@ -1022,18 +1120,18 @@ async function poll(): Promise<void> {
       agent,
       started: Number(started) || 0,
       state: blocked ? 'elsewhere' : state,
+      ...(background && !blocked ? { background: true } : {}),
       last,
       options: parsed.options,
       question: parsed.question,
       live,
-      branch: gitBranch(folder),
+      branch,
       prompt: tinfo ? tinfo.prompt : '',
       title: tinfo ? tinfo.title : '',
-      // like Claude.ai / ChatGPT: the time of the last message in the conversation, not terminal
-      // output or transcript bookkeeping. Opening or viewing a session must not move it.
       activity: lastMessageTime(tinfo, created),
       ...(ask && !blocked ? { ask } : {}),
       ...(waits ? { waits } : {}),
+      ...(folderBlocked === undefined ? {} : { folderBlocked }),
     });
     prevState.set(id, state);
     if (parsed.options.length) {
@@ -1044,25 +1142,39 @@ async function poll(): Promise<void> {
   startGate.keep(new Set(sessions.map((x) => x.id)), listedAt);
   for (const k of boxSeen.keys()) if (!sessions.some((x) => x.id === k)) boxSeen.delete(k);
   for (const k of menuSince.keys()) if (!sessions.some((x) => x.id === k)) menuSince.delete(k);
+  for (const k of lastArrowAt.keys()) if (!sessions.some((x) => x.id === k)) lastArrowAt.delete(k);
+  for (const k of lastEnterAt.keys()) if (!sessions.some((x) => x.id === k)) lastEnterAt.delete(k);
   snapshot = {
     sessions,
     ts: Date.now(),
     restoring,
     routes: routes.slice(0, 30),
     defaultFolder: defaultFolder(),
-    computer: COMPUTER,
+    computer: thisComputer(),
     home: HOME,
-    // the web panel offers "Choose…" (a macOS folder dialog on the server's screen) only on macOS
     platform: process.platform,
   };
-  if (restored && !restoring) Restore.save(WINDOWS_FILE, Restore.record(sessions, lastRun));
+  if (restored && !restoring) {
+    Restore.save(WINDOWS_FILE, Restore.record(sessions, lastRun));
+    void tccTmuxMove(sessions);
+  }
+  const pollMs = performance.now() - pollStart;
+  perfStats.add('poll', pollMs);
+  for (const [k, v] of Object.entries(took)) perfStats.add(`poll ${k}`, v);
+  if (pollMs > Perf.SLOW.poll)
+    perfLog.add({
+      src: 'server',
+      kind: 'poll',
+      ms: pollMs,
+      n: sessions.length,
+      note: Object.entries(took)
+        .map(([k, v]) => `${k} ${String(Math.round(v))}`)
+        .join(' '),
+    });
   broadcast();
   void flushPending();
 }
 
-/** Does the reply that ended a turn ask the owner something (lib/asks.ts)? A question mark answers at
- * once; else haiku decides in the background, once per reply (answers kept in asks.json), and the
- * session shows the question on the poll after the answer. Only idle sessions ask (waitsOf). */
 const asksJudge = new Asks.AsksJudge(Asks.claudeAsks(path.join(INST.home, 'router')), {
   file: path.join(INST.home, 'asks.json'),
   onAnswer: () => {
@@ -1070,12 +1182,15 @@ const asksJudge = new Asks.AsksJudge(Asks.claudeAsks(path.join(INST.home, 'route
   },
 });
 
-/** What an idle Claude session waits for from the owner (Session.waits), or null (lib/asks.ts). The
- * capture with escape codes runs only when Asks.needsCapture says so. */
-async function waitsOf(id: string, screen: string, tinfo: TInfo | null): Promise<Waits | null> {
+async function waitsOf(
+  id: string,
+  screen: string,
+  tinfo: TInfo | null,
+  current: () => boolean = () => true,
+): Promise<Waits | null> {
   const now = Date.now();
   if (typingInto.has(id)) {
-    boxSeen.delete(id); // a long message can take longer than SETTLE_MS to type and send
+    boxSeen.delete(id);
     return Asks.waitsFrom(undefined, asksJudge.of(tinfo?.final ?? ''), now);
   }
   const box = inputBoxText(screen);
@@ -1083,22 +1198,14 @@ async function waitsOf(id: string, screen: string, tinfo: TInfo | null): Promise
   const draft = Asks.needsCapture(old, box, now)
     ? draftText((await tmux(['capture-pane', '-p', '-e', '-t', id])) ?? '')
     : null;
+  if (!current()) return null;
   const seen = Asks.seeBox(old, box, draft, now);
   boxSeen.set(id, seen);
   return Asks.waitsFrom(seen, asksJudge.of(tinfo?.final ?? ''), now);
 }
 
-// A fresh session gets its transcript id once Claude writes the file.
-
-// ---------- message delivery queue ----------
-// Messages wait here until their session is ready (running and idle).
-interface Pending {
-  text: string;
-  routeId: string | null;
-  typedAt?: number;
-}
-const pending = new Map<string, Pending[]>(); // window id -> [{ text, routeId }]
-/** Drop the queued messages of window `id`: each one's request shows `error`. */
+type Pending = Queue.Queued;
+const pending = new Map<string, Pending[]>();
 function failPending(id: string, error: string): void {
   const queue = pending.get(id);
   if (!queue) return;
@@ -1122,28 +1229,22 @@ async function flushPending(): Promise<void> {
       if (s.state === 'stopped') {
         if (!starting.has(id)) {
           starting.add(id);
-          await startAgent(id, isUuid(s.sid) ? s.sid : '', s.agent);
           setTimeout(() => starting.delete(id), 30000);
+          void startAgent(id, isUuid(s.sid) ? s.sid : '', s.agent).catch((e: unknown) => {
+            console.log(`delivery: ${id}: start failed: ${errMsg(e)}`);
+          });
         }
         continue;
       }
       const q = queue[0];
-      if (s.state !== 'idle' || !q) continue;
-      // typing would clear the owner's unsent text (lib/asks.ts), unless it is this message itself,
-      // typed or pasted before a menu came up: holding for it would stop the queue, and the owner's
-      // Enter plus the queue's retry would send it twice
+      if (!HookState.takesInput(s) || !q) continue;
       if (Asks.holdsDraft(s) && !Paste.stillInBox(s.waits?.text ?? '', q.text)) continue;
-      // a Claude the panel just started (maybe right after the folder-trust prompt) that has not sent
-      // SessionStart yet: keys typed now are lost and can stop the window from reading keys at all
       if (startGate.waiting(id)) continue;
-      if (s.agent === 'codex') {
-        // Codex shows its start-up menus (hook review, MCP) a few seconds after the input box: wait
-        // 8 s after start. A message typed before such a menu is kept by Codex and runs after it, so
-        // before typing again, look in the record: if it arrived, it was sent (a test run:
-        // the first task ran twice).
-        if (s.started && Date.now() - s.started < 8000) continue;
-        if (q.typedAt !== undefined && codexReceived(s.sid, q.text, q.typedAt)) {
-          queue.shift();
+      const prov = Agents.provider(s.agent);
+      if (s.started && Date.now() - s.started < prov.input.settleMs) continue;
+      if (prov.received) {
+        if (q.typedAt !== undefined && prov.received(s, q.text, q.typedAt)) {
+          Queue.drop(queue, q);
           if (!queue.length) pending.delete(id);
           setRoute(q.routeId, { status: 'sent' });
           continue;
@@ -1151,23 +1252,31 @@ async function flushPending(): Promise<void> {
         q.typedAt = q.typedAt ?? Date.now();
       }
       typingInto.add(id);
-      const result = await typeMessage(id, q.text, s.agent).finally(() => typingInto.delete(id));
+      q.typing = true;
+      const result = await typeMessage(id, q.text, s.agent, () => {
+        q.typed = true;
+      }).finally(() => {
+        typingInto.delete(id);
+        q.typing = false;
+      });
       if (result === 'menu') {
-        // a menu came up: leave the message queued; it is typed again once the session is idle
-        // (typeMessage clears any text left in the input box first)
         continue;
       }
-      queue.shift();
+      const sent =
+        result === 'sent' ||
+        (prov.received !== undefined &&
+          q.typedAt !== undefined &&
+          prov.received(snapshot.sessions.find((x) => x.id === id) ?? s, q.text, q.typedAt));
+      Queue.drop(queue, q);
       if (!queue.length) pending.delete(id);
-      if (result !== 'sent' && q.routeId === null)
-        console.log(`delivery: ${id}: a queued message was typed but not taken`);
+      if (!sent && q.routeId === null) console.log(`delivery: ${id}: a queued message was typed but not taken`);
       setRoute(
         q.routeId,
-        result === 'sent'
+        sent
           ? { status: 'sent' }
           : {
               status: 'error',
-              error: `The message was typed but ${AGENT_LABEL[agentOf(s.agent)]} did not take it; press Enter in the session`,
+              error: `The message was typed but ${agentLabel(s.agent)} did not take it; press Enter in the session`,
             },
       );
     }
@@ -1175,45 +1284,27 @@ async function flushPending(): Promise<void> {
     flushing = false;
   }
 }
-/** Did a Codex session's record get this user message at or after `since` (ms)? */
-function codexReceived(sid: string, text: string, since: number): boolean {
-  if (!isUuid(sid)) return false;
-  const want = text.replace(/\s+/g, ' ').trim().slice(0, 200);
-  return Codex.chat(sid).items.some(
-    (it) =>
-      it.role === 'user' &&
-      Date.parse(it.ts ?? '') >= since - 2000 &&
-      it.text.replace(/\s+/g, ' ').trim().slice(0, 200) === want,
-  );
-}
-// Returns 'sent', 'menu' (a menu appeared: nothing was submitted, Enter was NOT pressed on it)
-// or 'stuck'. Never press Enter while a menu shows: on Claude's folder-trust prompt the default
-// is "No, exit" (2026-11-09 e2e: Claude quit when an Enter meant for the task hit that prompt).
-// Screen parser and input-box reader for a session's agent (Claude Code or Codex).
 interface ScreenReader {
   parse: (screen: string) => ScreenParse;
   box: (screen: string) => string;
 }
 const screenOf = (agent: unknown): ScreenReader => {
-  const a = agentOf(agent);
-  if (a === 'codex') return { parse: Codex.parseScreen, box: Codex.inputBoxText };
-  if (a === 'omp') return { parse: Omp.parseScreen, box: Omp.inputBoxText };
-  return { parse: parseScreen, box: inputBoxText };
+  const p = Agents.provider(agent);
+  return { parse: p.parseScreen, box: p.inputBoxText };
 };
-/** After a paste into omp: a very long paste opens omp's "Pasted N lines" question, whose default
- * attaches the text as a block; Esc pastes it inline (the whole text is sent as typed). Waits until
- * the question shows (then Esc) or the box has held text for two looks in a row (at most 2 s). */
-async function ompAfterPaste(id: string, text: string): Promise<void> {
-  if (Paste.inputMethod(text, 'omp') !== 'paste') return;
+async function afterPaste(id: string, text: string, agent: unknown): Promise<void> {
+  const p = Agents.provider(agent);
+  const dialog = p.pasteDialog;
+  if (!dialog || Paste.inputMethod(text, p.input.pasteOver) !== 'paste') return;
   let seen = 0;
   for (const end = Date.now() + 2000; Date.now() < end;) {
     const screen = (await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '';
-    if (Omp.pasteDialog(screen)) {
+    if (dialog(screen)) {
       await tmux(['send-keys', '-t', id, 'Escape']);
       await sleep(250);
       return;
     }
-    seen = Omp.inputBoxText(screen) ? seen + 1 : 0;
+    seen = p.inputBoxText(screen) ? seen + 1 : 0;
     if (seen >= 2) return;
     await sleep(150);
   }
@@ -1221,30 +1312,25 @@ async function ompAfterPaste(id: string, text: string): Promise<void> {
 async function screenState(id: string, agent: unknown): Promise<string> {
   return screenOf(agent).parse((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '').state;
 }
-async function typeMessage(id: string, text: string, agent: Agent = 'claude'): Promise<'sent' | 'menu' | 'stuck'> {
+async function typeMessage(
+  id: string,
+  text: string,
+  agent: Agent = '',
+  onTyped?: () => void,
+): Promise<'sent' | 'menu' | 'stuck'> {
   const { parse, box: boxText } = screenOf(agent);
-  const one = text.replaceAll(/[\r\n]+/g, ' ');
   if ((await screenState(id, agent)) !== 'idle') return 'menu';
-  // clear anything left in the input box (e.g. a copy typed before a menu appeared). For Claude
-  // always: a copy typed while Claude was starting can still be on its way to the box, which then
-  // looks empty here, and the two copies joined ("/context/context" was no command any more;
-  // a test run, 2026-11-17). Keys arrive in order, so the C-u also clears that late copy.
-  // Codex and omp: only when the box has text. omp: Ctrl-C empties the whole box (C-u only its
-  // line); on an empty box it would start omp's "press again to exit".
-  if (agentOf(agent) === 'claude' || boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '')) {
-    await tmux(['send-keys', '-t', id, agentOf(agent) === 'omp' ? 'C-c' : 'C-u']);
+  const prov = Agents.provider(agent);
+  if (prov.input.clearAlways || boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '')) {
+    await tmux(['send-keys', '-t', id, prov.input.clearKey]);
   }
-  await typeText(id, one, agentOf(agent));
-  // A brand-new Claude draws its input box before it reads keys: the typed text shows up
-  // 1–3 s later and an Enter sent before that is lost, while the box still looks empty, so it
-  // looked "sent" (2026-11-10: 2 of 5 new sessions kept the request in the box until the user
-  // pressed Enter). Wait until the box shows the text; an empty box only counts as sent after that.
+  await typeText(id, text, agentOf(agent));
+  onTyped?.();
   const typedAt = Date.now();
   let echoed = false;
   while (Date.now() - typedAt < 10000) {
     const screen = (await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '';
-    // omp asks how to attach a very long paste: Esc pastes it inline (the whole text is sent)
-    if (agentOf(agent) === 'omp' && Omp.pasteDialog(screen)) {
+    if (prov.pasteDialog?.(screen) === true) {
       await tmux(['send-keys', '-t', id, 'Escape']);
       await sleep(200);
       continue;
@@ -1256,16 +1342,8 @@ async function typeMessage(id: string, text: string, agent: Agent = 'claude'): P
     }
     await sleep(100);
   }
-  // A long message is handled like a paste; an Enter sent too soon is swallowed and the
-  // text stays in the input box (found in the real handoff test, 2026-11-09). Wait by
-  // length, press Enter, then check the box is empty and press again if it is not.
-  await sleep(Math.max(0, Math.min(3000, 150 + one.length / 2) - (Date.now() - typedAt)));
-  // Right after a menu (e.g. folder trust) Claude may still be starting and ignore Enter
-  // (found in an end-to-end test, 2026-11-09: 1 run of 6 left the task in the box). Keep
-  // trying for about 15 s with growing waits.
-  // A Claude Code command can open its own dialog (/model, /resume): a menu right after the Enter
-  // is the command's answer. The command was sent; typing it again later would run it twice.
-  const command = agentOf(agent) === 'claude' && Commands.parse(text) !== null;
+  await sleep(Math.max(0, Math.min(3000, 150 + text.length / 2) - (Date.now() - typedAt)));
+  const command = prov.can.commands && Commands.parse(text) !== null;
   let pressed = false;
   for (const wait of [700, 1000, 1500, 2000, 2500, 3000, 3000]) {
     if ((await screenState(id, agent)) === 'needs') return Commands.menuAfterEnter({ command, pressed, echoed });
@@ -1280,11 +1358,16 @@ async function typeMessage(id: string, text: string, agent: Agent = 'claude'): P
       continue;
     }
     echoed = true;
-    if (!Paste.stillInBox(box, one)) return 'sent';
+    if (!Paste.stillInBox(box, text)) return 'sent';
   }
   return 'stuck';
 }
-async function deliver(id: string, text: string, routeId: string | null): Promise<void> {
+async function deliver(
+  id: string,
+  text: string,
+  routeId: string | null,
+  orig?: { sent: string; files: string[] },
+): Promise<string> {
   const s = snapshot.sessions.find((x) => x.id === id);
   if (!s) throw new Error('No such session');
   if (s.state === 'elsewhere') await migrateHere(id, s.sid);
@@ -1293,17 +1376,19 @@ async function deliver(id: string, text: string, routeId: string | null): Promis
     queue = [];
     pending.set(id, queue);
   }
-  queue.push({ text, routeId });
+  const route = routeId === null ? undefined : routes.find((r) => r.id === routeId);
+  const q = Queue.newQueued(text, routeId, Queue.ownerWords(orig, route?.text));
+  queue.push(q);
   setRoute(routeId, {
-    status: s.state === 'idle' && !Asks.holdsDraft(s) ? 'sending' : 'queued',
+    status: HookState.takesInput(s) && !Asks.holdsDraft(s) ? 'sending' : 'queued',
     target: id,
     targetName: s.name,
   });
   void flushPending();
+  return q.qid;
 }
 
-// ---------- adoption (thoth adopt / the /panel command) ----------
-const adoptions = new Map<string, { sid: string; pid: number; until: number; agent: Agent }>(); // window id -> { sid, pid, until }
+const adoptions = new Map<string, { sid: string; pid: number; until: number; agent: Agent }>();
 let adoptTimer: NodeJS.Timeout | null = null;
 function alive(pid: number): boolean {
   try {
@@ -1316,11 +1401,11 @@ function alive(pid: number): boolean {
 async function checkAdoptions(): Promise<void> {
   for (const [id, a] of adoptions) {
     if (alive(a.pid)) {
-      if (Date.now() > a.until) adoptions.delete(id); // still running elsewhere: leave the Resume button
+      if (Date.now() > a.until) adoptions.delete(id);
       continue;
     }
     adoptions.delete(id);
-    if (starting.has(id)) continue; // already started (e.g. by migrateHere)
+    if (starting.has(id)) continue;
     await tmux(['send-keys', '-t', id, 'C-l']);
     await startAgent(id, a.sid, a.agent);
     pollSoon(300);
@@ -1337,7 +1422,6 @@ function watchAdoptions(): void {
   }, 300);
 }
 
-// ---------- router: one entry point for all requests ----------
 type RouterDecision = ReturnType<typeof router.splitTasks>[number];
 interface RouteRecord {
   id: string;
@@ -1360,7 +1444,6 @@ interface RouteRecord {
   sid?: string | undefined;
   busy?: string | undefined;
   briefFrom?: string[] | undefined;
-  /** for a new session: the computer the device rules chose ('' = this Mac) and the rule (lib/device_pick.ts) */
   deviceChoice?: string | undefined;
   deviceRule?: string | undefined;
   handoffId?: string | undefined;
@@ -1372,8 +1455,6 @@ interface RouteRecord {
   command?: boolean | undefined;
 }
 type RoutePatch = Partial<Omit<RouteRecord, 'id' | 'ts'>>;
-// an instance with its own state folder keeps routes.json there; a test server on another port
-// without one keeps its own request list next to the user's
 const ROUTES_FILE = path.join(
   INST.home,
   env('CC_PANEL_HOME') || PORT === 7878 ? 'routes.json' : `routes-${String(PORT)}.json`,
@@ -1384,15 +1465,13 @@ try {
 } catch {
   routes = [];
 }
-const commandLists = Commands.cache(); // the Ask box's command lists by folder (lib/commands.ts)
+const commandLists = Commands.cache();
 let routeSeq = Date.now();
 const nextRouteId = (): string => `r${String(++routeSeq)}`;
 function saveRoutes(): void {
   try {
     fs.writeFileSync(ROUTES_FILE, JSON.stringify(routes.slice(0, 50), null, 1));
-  } catch {
-    /* ignore */
-  }
+  } catch {}
 }
 function setRoute(rid: string | null, patch: RoutePatch): void {
   const r = routes.find((x) => x.id === rid);
@@ -1403,8 +1482,6 @@ function setRoute(rid: string | null, patch: RoutePatch): void {
   broadcast();
 }
 
-// Test scope: while set (by the verify skill), the router only sees these
-// sessions, so test requests can never reach a real session. Expires by itself.
 let testScope: { ids: Set<string>; until: number } | null = null;
 function routable(): Session[] {
   const scope = testScope;
@@ -1413,24 +1490,18 @@ function routable(): Session[] {
   return snapshot.sessions;
 }
 
-// Default folder for new work that fits no session or project (the Ask box never forces a
-// folder choice). Set "defaultFolder" in <state folder>/settings.json or CC_PANEL_DEFAULT_FOLDER.
-// ~/code, not ~/Desktop/...: the Desktop is synced to iCloud (user's decision, 2026-11-09).
 function defaultFolder(): string {
   let f = env('CC_PANEL_DEFAULT_FOLDER');
   if (!f) {
     try {
       f = asText(asObj(JSON.parse(fs.readFileSync(path.join(INST.home, 'settings.json'), 'utf8')))?.['defaultFolder']);
-    } catch {
-      /* none */
-    }
+    } catch {}
   }
   f = (f || path.join(HOME, 'code')).replace(/^~(?=\/|$)/, HOME);
   if (!fs.existsSync(f)) fs.mkdirSync(f, { recursive: true });
   return f;
 }
 
-/** Short session name for a new task: the router's name, else the first words of the request. */
 function taskName(name: string | undefined, text: string): string {
   const n = (name ?? '').trim();
   if (n) return n.slice(0, 30);
@@ -1438,7 +1509,6 @@ function taskName(name: string | undefined, text: string): string {
   return words || 'task';
 }
 
-/** Sort key for Recent: time of the last message in the conversation, else when the window was created. */
 function lastMessageTime(tinfo: TInfo | null, created: string): number {
   if (tinfo && tinfo.lastMsg) return tinfo.lastMsg;
   return Number(created) * 1000 || 0;
@@ -1454,9 +1524,6 @@ function routerSessions(): (Session & { queued: number; topics: string[] })[] {
   }));
 }
 
-// ---------- central brain (cross-device sessions) ----------
-// Where the brain is: <panel home>/brain.json { url, owner_token } for a cloud brain
-// else the local brain/brain.py on 127.0.0.1:7879 (as before).
 const BRAIN_MCP = path.join(ROOT, 'brain', 'mcp_server.py');
 let LOCAL_DEVICE = '';
 interface BrainTarget {
@@ -1465,13 +1532,11 @@ interface BrainTarget {
   token: string;
 }
 function brainTarget(): BrainTarget {
-  const loc = Setup.loadBrainLocation(INST.home);
-  if (loc) return { cloud: true, url: new URL(loc.url), token: loc.owner_token };
-  return { cloud: false, url: new URL(`http://127.0.0.1:${String(BRAIN_PORT)}`), token: brainToken() };
+  return (
+    deviceTarget() ?? { cloud: false, url: new URL(`http://127.0.0.1:${String(BRAIN_PORT)}`), token: brainToken() }
+  );
 }
 type Requester = (opts: http.RequestOptions, cb: (res: http.IncomingMessage) => void) => http.ClientRequest;
-/** Request options for the brain: the cloud brain gets the owner token on every call; the local
- * brain gets its write token on POSTs (reads are open on 127.0.0.1). */
 function brainOptions(
   t: BrainTarget,
   method: string,
@@ -1490,7 +1555,6 @@ interface BrainReply {
   status: number;
   json: unknown;
 }
-/** One brain call -> { status, json }. Rejects on network/certificate errors (err.code kept). */
 function brainRequest(
   method: string,
   apiPath: string,
@@ -1524,7 +1588,6 @@ async function brainCall(method: string, apiPath: string, body?: object): Promis
   if (r.json === undefined) throw new Error('bad brain reply');
   return r.json;
 }
-/** A device in the brain's list (GET /api/devices). */
 interface BrainDevice {
   id?: string;
   name: string;
@@ -1534,49 +1597,32 @@ interface BrainDevice {
   last_seen?: unknown;
   sessions?: unknown;
 }
-/** The brain's device list, or null when the answer is not a list (e.g. the cloud brain refused the owner token). */
 const deviceArray = (v: unknown): BrainDevice[] | null => (Array.isArray(v) ? (v as BrainDevice[]) : null);
-/** The brain's newest device list with the heartbeat fields (for the router's device choice). */
 let brainDevices: DevicePick.Device[] = [];
+const pickDevices = (): DevicePick.Device[] => DevicePick.withPeers(brainDevices, (n) => peerSet.get(n) !== undefined);
 async function brainUp(): Promise<boolean> {
   try {
     const devs = deviceArray(await brainCall('GET', '/api/devices'));
     brainDevices = DevicePick.readDevices(devs);
-    if (!devs) return false; // e.g. the cloud brain refused the owner token
+    if (!devs) return false;
     const cd = cloudDevice();
-    const local = cd ? { name: confDevice(cd) } : devs.find((d) => d.transport === 'local');
-    if (local) LOCAL_DEVICE = local.name;
+    if (cd) LOCAL_DEVICE = confDevice(cd);
+    else {
+      const local = devs.find((d) => d.transport === 'local');
+      if (local) takeBrainName(local.name, false);
+    }
     return true;
   } catch {
-    brainDevices = []; // no brain: no helpers to choose from (not an old list)
+    brainDevices = [];
     return false;
   }
 }
 
-// This computer as a device of the cloud brain: it joins when the owner connects, and pushes its
-// sessions over HTTPS (outbound only) with device/device_agent.py every 5 minutes.
-const CLOUD_DEVICE_FILE = path.join(INST.home, 'cloud-device.json');
-// the device agent's file (device/join.sh); CC_DEVICE_AGENT_FILE moves it in tests
-const AGENT_DEVICE_FILE = env('CC_DEVICE_AGENT_FILE') || path.join(os.homedir(), '.cc-brain', 'device.json');
+const AGENT_DEVICE_FILE = Devices.agentFile();
 const readJson = Devices.readJson;
-/** This computer's identity on the cloud brain (lib/devices.ts pickIdentity), or null. */
-function cloudIdentity(): (NonNullable<ReturnType<typeof Devices.pickIdentity>> & { file: string }) | null {
-  const loc = Setup.loadBrainLocation(INST.home);
-  let agentLogAge = Infinity;
-  try {
-    agentLogAge = Date.now() - fs.statSync(path.join(path.dirname(AGENT_DEVICE_FILE), 'device-agent.log')).mtimeMs;
-  } catch {
-    /* no agent log */
-  }
-  const id = Devices.pickIdentity({
-    own: readJson(CLOUD_DEVICE_FILE) as Devices.DeviceConf | null,
-    agent: readJson(AGENT_DEVICE_FILE) as Devices.DeviceConf | null,
-    hub: loc?.url ?? null,
-    agentLogAge,
-  });
-  return id && { ...id, file: id.which === 'agent' ? AGENT_DEVICE_FILE : CLOUD_DEVICE_FILE };
+function cloudIdentity(): ReturnType<typeof Devices.identityAt> {
+  return Devices.identityAt(INST.home, AGENT_DEVICE_FILE);
 }
-/** The device name in a device file. */
 const confDevice = (c: Devices.DeviceConf | null): string => asText(c?.['device']);
 function cloudDevice(): Devices.DeviceConf | null {
   const id = cloudIdentity();
@@ -1591,45 +1637,32 @@ interface SelfPushResult {
 const selfPush: { running: boolean; last: SelfPushResult | null } = { running: false, last: null };
 function pushSelf(): Promise<SelfPushResult | null> {
   const id = cloudIdentity();
-  // the device agent pushes this computer's sessions on its own schedule: one pusher per computer
   if (selfPush.running || !id || !id.push || env('CC_PANEL_NO_CLOUD_PUSH')) return Promise.resolve(selfPush.last);
   selfPush.running = true;
   return new Promise((resolve) => {
     const hub = id.conf.hub ?? '';
     execFile(
-      'python3',
-      ['-I', path.join(ROOT, 'device', 'device_agent.py'), 'push'],
+      ...pyArgs(['-I', path.join(ROOT, 'device', 'device_agent.py'), 'push']),
       {
         env: { ...process.env, CC_DEVICE_CONF: id.file, CC_DEVICE_NO_REJOIN: '1' },
         timeout: 600000,
         maxBuffer: 4 * 1024 * 1024,
       },
       (err, out, errOut) => {
-        void (async () => {
-          let text = (out || errOut || (err ? err.message : '')).trim().split('\n').pop() ?? '';
-          const m = /the brain has (\d+)/.exec(text);
-          // exit 7: cloud-device.json was copied from another computer (Migration Assistant). The agent
-          // moved it aside; this computer joins with its own name (lib/devices.ts hostName).
-          if (err?.code === 7) {
-            try {
-              const e = await joinCloudSelf(setupState(), hub, Devices.hostName());
-              text =
-                e ??
-                `This computer's device file came from another computer. It joined the cloud brain again as '${confDevice(cloudDevice())}'.`;
-              console.log('cloud push: ' + text);
-            } catch (e) {
-              text = `This computer could not join the cloud brain again: ${errMsg(e)}`;
-            }
-          }
-          selfPush.last = {
-            at: Date.now(),
-            ok: !err,
-            message: text.slice(0, 300),
-            sessions: m ? Number(m[1]) : undefined,
-          };
-          selfPush.running = false;
-          resolve(selfPush.last);
-        })();
+        let text = (out || errOut || (err ? err.message : '')).trim().split('\n').pop() ?? '';
+        const m = /the brain has (\d+)/.exec(text);
+        if (err?.code === 7) {
+          text = `This computer's device file came from another computer and was set aside. Join this computer again: thoth setup --hub ${hub} --name ${Devices.hostName()}, then Approve it on one of your other computers.`;
+          console.log('cloud push: ' + text);
+        }
+        selfPush.last = {
+          at: Date.now(),
+          ok: !err,
+          message: text.slice(0, 300),
+          sessions: m ? Number(m[1]) : undefined,
+        };
+        selfPush.running = false;
+        resolve(selfPush.last);
       },
     );
   });
@@ -1641,41 +1674,20 @@ setTimeout(() => {
   void pushSelf();
 }, 5000).unref();
 
-// Device heartbeat (lib/heartbeat.ts, brain/heartbeat.py): every 30 s this computer tells the brain
-// it is online, its role, power, load, sessions, projects and tools. Outgoing only. The project scan
-// and the claude/codex checks run less often. After a 404 (an older brain) the same brain is asked
-// again in 10 minutes; after 401/403/429 (a refused token) in an hour (Heartbeat.waitAfter).
-// CC_PANEL_NO_BRAIN or CC_PANEL_NO_HEARTBEAT turn it off.
-/** This Linux runs inside WSL on a Windows PC (read once: it does not change while the server runs). */
 const IS_WSL = isWsl();
 const beat = {
   projects: { at: 0, key: '\u0000', list: [] as Heartbeat.Project[] },
-  tools: { at: 0, claude: false, codex: false, omp: false },
   pause: null as Heartbeat.Pause | null,
   lastLog: '',
-  /** WSL: the last Windows power state and when it was read (WslHost.AC_EVERY_MS) */
   winAc: { at: 0, onAc: null as boolean | null },
+  askedName: false,
 };
 function heartbeatTarget(): Heartbeat.Target | null {
   const id = cloudIdentity();
-  const loc = Setup.loadBrainLocation(INST.home);
-  // a test instance uses only its own brain (verify's plan_brain sets CC_BRAIN_PORT), never the user's
   const local =
-    INST.test && !env('CC_BRAIN_PORT')
-      ? null
-      : { url: `http://127.0.0.1:${String(BRAIN_PORT)}`, token: brainToken(), cloud: false };
-  return Heartbeat.target({
-    identity: id ? id.conf : null,
-    agent: readJson(AGENT_DEVICE_FILE) as Heartbeat.DeviceConf | null,
-    brain: loc ? { url: loc.url, token: loc.owner_token, cloud: true } : local,
-    hostName: Devices.hostName(),
-    test: Boolean(INST.test),
-  });
+    INST.test && !env('CC_BRAIN_PORT') ? null : { url: `http://127.0.0.1:${String(BRAIN_PORT)}`, token: brainToken() };
+  return Heartbeat.target({ identity: id ? id.conf : null, local, hostName: Devices.hostName() });
 }
-/** WSL: let Windows programs run from this server, its tmux and the Claude sessions in it
- * (WslHost.applyInteropFix: a systemd service has no WSL_INTEROP and no Windows PATH). Runs at start,
- * before the power check and before tmux makes a session or a window, so a new Claude window gets a
- * live socket. isWsl() here, not IS_WSL: ensureSession can run before that line. */
 function fixWslInterop(): void {
   if (!isWsl()) return;
   WslHost.applyInteropFix({
@@ -1695,41 +1707,64 @@ function fixWslInterop(): void {
   });
 }
 fixWslInterop();
-/** WSL: fix the values now, then `-e` arguments that give a new tmux window or session the server's
- * current WSL_INTEROP and PATH (review of PR #190: tmux's global environment can be stale). */
 function wslWindowEnv(): string[] {
   if (!isWsl()) return [];
   fixWslInterop();
   return WslHost.tmuxEnvArgs(process.env);
 }
-/** The output of a power command, null when it fails or runs too long. */
 function runPower(cmd: string, args: string[], timeout: number): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout }, (e, out) => {
+    execFile(cmd, args, { timeout, windowsHide: true }, (e, out) => {
       resolve(e ? null : out);
     });
   });
 }
-/** On AC power? macOS: pmset; WSL: Windows' Win32_Battery through powershell.exe (lib/wsl_host.ts;
- * no battery = a desktop PC = AC); null when it cannot be told. Every helper the busy rule picks
- * must say true (lib/device_pick.ts). */
 async function onAcPower(): Promise<boolean | null> {
-  if (process.platform === 'darwin') return Heartbeat.onAcPower(await runPower('pmset', ['-g', 'batt'], 5000));
-  if (!IS_WSL) return null;
+  const probe = Heartbeat.acProbe(process.platform, IS_WSL);
+  if (probe === 'pmset') return Heartbeat.onAcPower(await runPower('pmset', ['-g', 'batt'], 5000));
+  if (probe === null) return null;
   const now = Date.now();
   if (now - beat.winAc.at < WslHost.AC_EVERY_MS) return beat.winAc.onAc;
-  fixWslInterop();
-  const [cmd, args] = WslHost.BATTERY_CMD;
+  if (probe === 'wsl') fixWslInterop();
+  const [cmd, args] = WslHost.batteryCmd(probe === 'windows');
   beat.winAc = { at: now, onAc: WslHost.onAcFromBattery(await runPower(cmd, args, WslHost.TIMEOUT_MS)) };
   return beat.winAc.onAc;
 }
-/** Is the codex (or omp) CLI there? Async (never blocks the server, unlike Codex.availability). */
-function cliInstalled(bin: 'codex' | 'omp'): Promise<boolean> {
-  return new Promise((resolve) => {
-    execFile(bin, ['--version'], { timeout: 10_000 }, (e) => {
-      resolve(!e);
-    });
+const agentQuotas = new AgentQuotas(INST.home, { home: HOME, env: process.env, which: findBin });
+const agentReports = new AgentReports(Agents.providers, undefined, (id) => agentQuotas.report(id));
+const AGENT_ORDER_FILE = path.join(INST.home, 'agent-order.json');
+function agentChoice(wanted: string, explicit: boolean, elsewhere: boolean): Failover.Choice | null {
+  const reports = reportsNow();
+  if (!reports.some((r) => r.id === wanted)) return null;
+  return Failover.chooseAgent({
+    wanted,
+    explicit,
+    order: readOrder(AGENT_ORDER_FILE),
+    now: Date.now(),
+    local: { device: LOCAL_DEVICE, reports },
+    others: elsewhere
+      ? pickDevices().map((d) => ({ device: d.name, online: d.online, helper: d.helper, reports: d.reports }))
+      : [],
   });
+}
+function startable(
+  rid: string,
+  agent: string,
+  explicit: boolean,
+  ownApp: boolean,
+): { agent: string; device: string; reason: string } | null {
+  const c = agentChoice(agent, explicit, ownApp);
+  if (c === null) return { agent, device: '', reason: '' };
+  if (!c.ok) {
+    setRoute(rid, { status: 'error', error: c.error, reason: c.error });
+    return null;
+  }
+  return { agent: c.agent, device: c.device, reason: c.switched ? c.reason : '' };
+}
+function reportsNow(): AgentReport[] {
+  const list = agentReports.now();
+  void agentQuotas.refresh(Agents.providers(), list);
+  return list;
 }
 function heartbeatLog(text: string): void {
   if (text === beat.lastLog) return;
@@ -1742,35 +1777,31 @@ async function sendHeartbeat(now: number = Date.now()): Promise<void> {
   if (!t) return;
   const key = `${t.url} ${Devices.hash(t.token)}`;
   if (Heartbeat.paused(beat.pause, key, now)) return;
-  // with the owner token: the brain's own name for this computer (devices.json), when known
-  if (t.device !== undefined && !LOCAL_DEVICE) await brainUp();
+  if (t.device !== undefined && !LOCAL_DEVICE && !beat.askedName) {
+    beat.askedName = true;
+    await brainUp();
+  }
   const device = t.device === undefined ? undefined : Heartbeat.deviceName(LOCAL_DEVICE, t.device);
   const live = snapshot.sessions.filter((x) => x.running);
   const folders = live.map((x) => x.folder);
   const scanKey = Heartbeat.rescan(beat.projects, folders, now);
   if (scanKey !== null)
     beat.projects = { at: now, key: scanKey, list: Heartbeat.findProjects(HOME, [...new Set(folders)]) };
-  if (now - beat.tools.at > 5 * 60_000) {
-    beat.tools = {
-      at: now,
-      claude: Setup.which('claude') !== null,
-      codex: await cliInstalled('codex'),
-      omp: await cliInstalled('omp'),
-    };
-  }
   const hb = Heartbeat.build({
-    role: setupState()['role'],
+    role: setupState()['role'] === 'helper' ? 'helper' : 'main',
     onAc: await onAcPower(),
     load: os.loadavg()[0] ?? 0,
     cpus: os.cpus().length,
     sessionStates: live.map((x) => x.state),
     projects: beat.projects.list,
-    claude: beat.tools.claude,
-    codex: beat.tools.codex,
-    omp: beat.tools.omp,
+    agents: await agentReports.get().then((list) => {
+      void agentQuotas.refresh(Agents.providers(), list);
+      return list;
+    }),
     version: THOTH_VERSION,
     commit: OWN_BUILD.commit,
     os: Setup.thisSystem(IS_WSL),
+    canConfirm: canConfirmHere(),
   });
   const target: BrainTarget = { cloud: true, url: new URL(t.url), token: t.token };
   try {
@@ -1778,6 +1809,7 @@ async function sendHeartbeat(now: number = Date.now()): Promise<void> {
       target,
       timeout: 15000,
     });
+    if (r.status === 200) takeBrainName(asText(asObj(r.json)?.['device']), device === undefined);
     const wait = Heartbeat.waitAfter(r.status);
     beat.pause = wait ? { key, until: now + wait } : null;
     if (r.status === 404)
@@ -1788,6 +1820,28 @@ async function sendHeartbeat(now: number = Date.now()): Promise<void> {
   } catch (error) {
     heartbeatLog(`cannot reach the brain at ${target.url.host}: ${errMsg(error)}`);
   }
+}
+function takeBrainName(name: string, deviceToken: boolean): void {
+  if (!DeviceName.validBrainName(name, deviceToken)) return;
+  const id = deviceToken ? cloudIdentity() : null;
+  const conf = DeviceName.withBrainName(id ? id.conf : null, name);
+  if (id && conf) {
+    try {
+      Setup.writeSecret(id.file, conf);
+    } catch (error) {
+      console.log(`device name: ${id.file} not written: ${errMsg(error)}`);
+    }
+    console.log(`device name: the brain calls this computer '${name}' (was '${confDevice(id.conf)}')`);
+  }
+  try {
+    const s = DeviceName.setupWithName(setupState(), name);
+    if (s) Setup.save(INST.home, s);
+  } catch (error) {
+    console.log(`device name: setup.json not written: ${errMsg(error)}`);
+  }
+  if (LOCAL_DEVICE !== name) console.log(`device name: this computer is '${name}' (the brain's name for it)`);
+  LOCAL_DEVICE = name;
+  nameCache = { at: 0, name: '' };
 }
 let heartbeatRunning = false;
 function heartbeatTick(): void {
@@ -1800,15 +1854,12 @@ function heartbeatTick(): void {
 setInterval(heartbeatTick, Heartbeat.EVERY_MS).unref();
 setTimeout(heartbeatTick, 3000).unref();
 
-/** A handoff in the brain's list (GET /api/handoffs). */
 interface Handoff {
   id: string;
   status: string;
   result?: string;
   target_path?: string;
 }
-/** Router decided "handoff": the brain moves the work here and opens a panel session. When this
- * computer has the newest copy of the session itself (lib/copies.ts), it is resumed here instead. */
 async function handoffRoute(rid: string, device: string, sid: string, text: string): Promise<void> {
   let here: ReturnType<typeof Copies.newestHere> = null;
   try {
@@ -1818,9 +1869,7 @@ async function handoffRoute(rid: string, device: string, sid: string, text: stri
       >[0],
       LOCAL_DEVICE,
     );
-  } catch {
-    /* no brain answer: hand off */
-  }
+  } catch {}
   const hereSid = here?.['sid'];
   const hereCwd = asText(here?.['cwd']);
   if (here && isUuid(hereSid) && isDir(hereCwd)) {
@@ -1864,9 +1913,7 @@ async function handoffRoute(rid: string, device: string, sid: string, text: stri
     let res: { panel_session?: string; result?: string } = {};
     try {
       res = JSON.parse(h.result ?? '{}') as typeof res;
-    } catch {
-      /* keep {} */
-    }
+    } catch {}
     const panelSession = res.panel_session ?? '';
     if (h.status !== 'ran' || !panelSession)
       throw new Error('handoff failed: ' + (res.result ?? h.result ?? '').slice(0, 300));
@@ -1884,23 +1931,15 @@ async function handoffRoute(rid: string, device: string, sid: string, text: stri
   throw new Error('handoff took too long');
 }
 
-/**
- * Messages waiting for a session: the panel's delivery queue, plus Claude Code's own queue
- * (messages typed into the session page while Claude works; read from the transcript).
- */
 function queuedCount(id: string): number {
   const s = snapshot.sessions.find((x) => x.id === id);
   let own = 0;
   if (s && (s.state === 'working' || s.state === 'needs') && isUuid(s.sid)) {
-    own = Brief.claudeQueue(Brief.readTail(path.join(PROJECTS, slugOf(s.folder), s.sid + '.jsonl'), 512 * 1024));
+    own = Agents.provider(s.agent).ownQueue?.(s.sid, s.folder) ?? 0;
   }
   return (pending.get(id) ?? []).length + own;
 }
 
-/**
- * Start a new session for a request and send it the request. When `sources` (sessions) are given,
- * the new session first gets a brief written from their recent conversations (lib/brief.ts).
- */
 async function newWithBrief(
   rid: string,
   {
@@ -1909,11 +1948,12 @@ async function newWithBrief(
     text,
     sources = [],
     patch: patchIn = {},
-    agent = 'claude',
+    agent = Agents.defaultProvider().id,
     named = '',
     sender = { needs: false, why: '' },
     project = folder,
     ownApp = false,
+    check = null,
   }: {
     folder: string;
     name?: string;
@@ -1921,14 +1961,11 @@ async function newWithBrief(
     sources?: Session[];
     patch?: RoutePatch;
     agent?: string;
-    /** the computer the user named (the router's "device") */
     named?: string;
-    /** the router judged that the work needs this Mac (decision "needs_sender", "device_why") */
     sender?: DevicePick.Sender;
-    /** the project folder the router chose (may be a helper's path that is not on this Mac) */
     project?: string;
-    /** the request came from this Mac's own app or page (NewSessionPrefs.ownApp) */
     ownApp?: boolean;
+    check?: { explicit: boolean } | null;
   },
 ): Promise<void> {
   const pick = chooseDevice(named, project, agent, sender);
@@ -1943,13 +1980,12 @@ async function newWithBrief(
       isDir,
       isGit: (f) => gitRemoteOf(f) !== null,
       named: pick.rule === 'named',
-      // the same path on any helper's list (the same remote is the same project)
       helperRemote:
-        brainDevices.flatMap((d) => d.projects).find((p) => p.path === project && p.remote !== '')?.remote ?? '',
+        pickDevices()
+          .flatMap((d) => d.projects)
+          .find((p) => p.path === project && p.remote !== '')?.remote ?? '',
       device: pick.device,
     }),
-    // the helper: the same start as the New Session sheet (a preparing row at once; the brief and the
-    // code are a job)
     remote: (code) => {
       const r = startRemoteNew(
         {
@@ -1966,8 +2002,22 @@ async function newWithBrief(
       return r;
     },
     local: async (fallback) => {
-      const patch = { ...patchIn, ...deviceNote(pick, patchIn.reason, fallback) };
-      const id = await createWindow({ name: sessionName, folder, sid: '', run: true, agent });
+      let here = agent;
+      let why = '';
+      if (check) {
+        const c = agentChoice(agent, check.explicit, false);
+        if (c && !c.ok) {
+          setRoute(rid, { ...patchIn, status: 'error', error: c.error, reason: c.error });
+          return;
+        }
+        if (c?.switched === true) {
+          here = c.agent;
+          why = `${c.reason} `;
+        }
+      }
+      const base = { ...patchIn, ...(here === agent ? {} : { agent: here }) };
+      const patch = { ...base, ...deviceNote(pick, `${why}${patchIn.reason ?? ''}`.trim(), fallback) };
+      const id = await createWindow({ name: sessionName, folder, sid: '', run: true, agent: here });
       await poll();
       if (sources.length && text) setRoute(rid, { ...patch, status: 'briefing', folder });
       const { message, briefFrom } = await withBackground(text, sources);
@@ -1977,8 +2027,6 @@ async function newWithBrief(
   });
 }
 
-/** The computer for a new session (lib/device_pick.ts): the user's named one, the only one with the
- * project, else this Mac unless it is busy. Only when the brain lists helpers. */
 function chooseDevice(named: string, project: string, agent: string, sender: DevicePick.Sender): DevicePick.Pick {
   const local = snapshot.sessions.filter((x) => !Peer.isRemoteId(x.id));
   const cpus = os.cpus().length || 1;
@@ -1991,35 +2039,27 @@ function chooseDevice(named: string, project: string, agent: string, sender: Dev
       local: LOCAL_DEVICE,
       busy: DevicePick.localBusy(local.filter((x) => x.state === 'working').length, (os.loadavg()[0] ?? 0) / cpus),
       agent,
-      devices: brainDevices,
+      devices: pickDevices(),
       needsSender: sender.needs,
       senderWhy: sender.why,
     }),
   );
 }
-/** A folder's git remote on this Mac without credentials ('' = none); null = not a git repository. */
 function gitRemoteOf(folder: string): string | null {
   const config = Heartbeat.gitConfig(folder, Heartbeat.realFiles);
   return config === null ? null : Heartbeat.remoteFromConfig(config);
 }
-/** The route fields for a device choice (lib/device_pick.ts routeNote). */
 function deviceNote(p: DevicePick.Pick, reason: string | undefined, fallback = ''): RoutePatch {
   const n = DevicePick.routeNote(p, reason ?? '', fallback);
   return { deviceChoice: n.device, deviceRule: n.rule, reason: n.reason };
 }
 
-/** The request `text` with a brief written from the recent conversations of `sources` (lib/brief.ts);
- * the text alone when there are none or no brief came. */
 async function withBackground(text: string, sources: Session[]): Promise<{ message: string; briefFrom: string[] }> {
   if (!sources.length || !text) return { message: text, briefFrom: [] };
   const withDialogue = sources.map((s) => ({
     name: s.name,
     folder: s.folder,
-    dialogue: !isUuid(s.sid)
-      ? []
-      : s.agent === 'codex' || s.agent === 'omp'
-        ? cliDialogue(s.agent, s.sid)
-        : Brief.readDialogue(path.join(PROJECTS, slugOf(s.folder), s.sid + '.jsonl')),
+    dialogue: isUuid(s.sid) ? Agents.provider(s.agent).dialogue(s.sid, s.folder) : [],
   }));
   const brief = await Brief.runBrief(text, withDialogue);
   if (!brief) return { message: text, briefFrom: [] };
@@ -2027,34 +2067,11 @@ async function withBackground(text: string, sources: Session[]): Promise<{ messa
   return { message: Brief.withBrief(text, brief, briefFrom), briefFrom };
 }
 
-/** The recent user/assistant turns of a Codex or omp session, for a brief ({role, text}[], like Brief.readDialogue). */
-function cliDialogue(agent: 'codex' | 'omp', sid: string): Brief.Turn[] {
-  return (agent === 'omp' ? Omp.chat(sid, 40) : Codex.chat(sid, 40)).items
-    .map((it) => ({
-      role: it.role,
-      text:
-        it.role === 'user'
-          ? it.text
-          : it.blocks
-              .filter((b) => b.type === 'text')
-              .map((b) => b.text)
-              .join('\n'),
-    }))
-    .filter((t) => t.text && t.text.trim())
-    .map((t) => ({ ...t, text: t.text.slice(0, 1500) }))
-    .slice(-12);
-}
-
 interface NewSessionPrefs {
   folder?: string;
   agent?: string;
-  /** the request came from this Mac's own app or page (not a remote client or the relay): only such a
-   * request may start a session on a helper (RemoteNew.startRouted, the rule of routeNew) */
   ownApp?: boolean;
 }
-/** Carry out one routing decision `d` for the request `text` (route record `rid`).
- * `prefs`: the folder and agent the user chose for a NEW session; a decision that sends the
- * request to an existing session does not use them (lib/router.ts newSessionChoice). */
 async function runDecision(
   rid: string,
   d: RouterDecision,
@@ -2063,53 +2080,76 @@ async function runDecision(
   prefs: NewSessionPrefs = {},
 ): Promise<void> {
   let text = textIn;
-  // the router picks the agent for a new session (Codex or omp only when the request asks for it)
-  let newAgent: string = d.agent === 'codex' || d.agent === 'omp' ? d.agent : 'claude';
-  if (!agentAvailable(newAgent)) newAgent = 'claude';
-  // no agent given for the overflow of a busy session: keep that session's agent
+  let newAgent = agentOf(d.agent);
+  if (!agentAvailable(newAgent)) newAgent = Agents.defaultProvider().id;
   if (!has(d.agent) && d.action === 'new') {
     const busy = (d.context_from ?? [])
       .map((cid) => routable().find((x) => x.id === cid))
       .find(
         (x) => x !== undefined && x.folder === d.folder && router.isBusy(x, queuedCount(x.id), startGate.waiting(x.id)),
       );
-    if (busy && busy.agent !== 'claude' && agentAvailable(busy.agent)) newAgent = busy.agent;
+    if (busy && agentAvailable(busy.agent)) newAgent = busy.agent;
   }
-  // the request without the words that only chose the agent ("用 codex …"): a Codex session
-  // took "用 codex" as "start the Codex CLI" (a test run, 2026-11-10)
   if (
     typeof d.task === 'string' &&
     d.task.trim() &&
     d.task.trim().length >= Math.min(20, text.length * 0.3) &&
     d.task.trim() !== text.trim()
   ) {
-    // the router's words, with the attached files of the request (it may leave their paths out)
     text = Attachments.keepAttachments(text, d.task.trim(), ATTACH_DIR);
     setRoute(rid, { task: text });
   }
-  // a project the router named from a helper's list (lib/device_pick.ts helperProject): its exact path
-  // in the brain's list, or this Mac's own copy of it (same git remote); anything else is not a folder
   if (d.action === 'new' && has(d.folder) && !isDir(d.folder)) {
-    const away = DevicePick.helperProject(d.folder, brainDevices, LOCAL_DEVICE);
+    const away = DevicePick.helperProject(d.folder, pickDevices(), LOCAL_DEVICE);
     d.folder = away
-      ? DevicePick.localCopy(away, brainDevices, localProjectFolders(), gitRemoteOf, isMainCheckout) || away
+      ? DevicePick.localCopy(away, pickDevices(), localProjectFolders(), gitRemoteOf, isMainCheckout) || away
       : '';
   }
-  // the folder the router chose; a project only on a helper is not on this Mac (lib/device_pick.ts)
   let project = d.action === 'new' && has(d.folder) ? d.folder : '';
-  const named = d.action === 'new' || d.action === 'send' || d.action === 'ask' ? (d.device ?? '') : '';
-  // intent first: the router judged whether the work needs this Mac (lib/device_pick.ts rule 1b)
+  let named = d.action === 'new' || d.action === 'send' || d.action === 'ask' ? (d.device ?? '') : '';
   const sender = DevicePick.senderOf(d);
-  // "new" without a usable folder goes to the default folder
   if (d.action === 'new' && (!has(d.folder) || !fs.existsSync(d.folder))) d.folder = defaultFolder();
   if (d.action === 'new') {
     const c = router.newSessionChoice(prefs, d.folder ?? '', newAgent);
-    // the router's reason names the folder it picked: say where the session really starts
     if (c.chosen && c.folder !== d.folder)
       d.reason = `${d.reason ?? ''} It starts in ${path.basename(c.folder)}, the folder you chose.`.trim();
     d.folder = c.folder;
     newAgent = c.agent;
     if (c.chosen || !project) project = c.folder;
+  }
+  let startCheck = { explicit: has(prefs.agent) };
+  {
+    const sendTo = d.action === 'send' ? routable().find((s) => s.id === d.target) : undefined;
+    const ask = failoverAsk({
+      action: d.action ?? '',
+      sendTo: sendTo ? { agent: agentOf(sendTo.agent), remote: Peer.isRemoteId(sendTo.id) } : undefined,
+      newAgent,
+      chosenAgent: prefs.agent ?? '',
+      routerAgent: d.agent ?? '',
+      defaultAgent: Agents.defaultProvider().id,
+    });
+    if (ask) startCheck = { explicit: ask.explicit || has(prefs.agent) };
+    const r = reroute(
+      d,
+      ask ? agentChoice(ask.wanted, ask.explicit, prefs.ownApp === true) : null,
+      { agent: newAgent, device: named },
+      sendTo,
+      (f) => (fs.existsSync(f) ? f : defaultFolder()),
+    );
+    if (!r.ok) {
+      setRoute(
+        rid,
+        dry ? { status: 'dry', error: r.error, reason: r.error } : { status: 'error', error: r.error, reason: r.error },
+      );
+      return;
+    }
+    if (r.switched) {
+      Object.assign(d, r.decision);
+      if (r.decision.target === undefined) delete d.target;
+      newAgent = r.agent;
+      named = r.device;
+      if (sendTo) project = d.folder ?? '';
+    }
   }
   const pool = routable();
   const target = pool.find((s) => s.id === d.target);
@@ -2125,7 +2165,6 @@ async function runDecision(
     newName: d.name ?? '',
     defaultFolder: defaultFolder(),
   };
-  // sessions the router named as background for a new session (never the new session itself)
   const contextFrom = [...new Set(d.context_from ?? [])]
     .map((id) => pool.find((s) => s.id === id))
     .filter((s): s is Session => s !== undefined)
@@ -2161,30 +2200,30 @@ async function runDecision(
     router.isBusy(target, queuedCount(target.id), startGate.waiting(target.id)) &&
     !testScope
   ) {
-    // The user's rule: never make a request wait for a session that is still working or has a
-    // queue. Start a new session in its folder and give it the busy session's background (and any
-    // other session the router named).
     const n = queuedCount(target.id);
     const why =
-      target.state === 'working'
+      target.state === 'working' && target.background !== true
         ? 'is still working'
         : target.state === 'starting'
           ? 'has not started yet'
           : `has ${String(n)} messages waiting`;
-    const { folder, agent } = router.newSessionChoice(
+    const c = router.newSessionChoice(
       prefs,
       fs.existsSync(target.folder) ? target.folder : defaultFolder(),
       target.agent,
     );
+    const folder = c.folder;
+    const agent = c.agent;
     await newWithBrief(rid, {
       folder,
       name: has(d.name) && d.name !== target.name ? d.name : `${target.name} 2`,
       text,
       agent,
-      sources: [target, ...contextFrom.filter((s) => s.id !== target.id)],
+      sources: [target, ...contextFrom.filter((x) => x.id !== target.id)],
       named,
       sender,
       ownApp: prefs.ownApp === true,
+      check: startCheck,
       patch: {
         ...base,
         decided: 'auto-new-busy',
@@ -2214,15 +2253,14 @@ async function runDecision(
       sender,
       project,
       ownApp: prefs.ownApp === true,
+      check: startCheck,
       patch: { ...base, decided: 'auto-new', agent: newAgent },
     });
   } else if (!testScope) {
-    // The router is not sure. The user's rule: do not ask, use the default — a new session in the default folder.
-    // The folder is the project the request most likely belongs to (the router's folder, else its
-    // best-guess session's folder); the default folder only when nothing fits.
-    // A folder the user chose for a new session wins over all of them.
     const guess = router.unsureFolder(d, pool, defaultFolder(), (f) => isDir(f));
-    const { folder, agent, chosen } = router.newSessionChoice(prefs, guess.folder, newAgent);
+    const c = router.newSessionChoice(prefs, guess.folder, newAgent);
+    const { folder, chosen } = c;
+    const agent = c.agent;
     let why = '';
     if (chosen) why = ' (the folder you chose)';
     else if (guess.from !== null && guess.from !== '') why = ` (the project of ${guess.from})`;
@@ -2237,6 +2275,7 @@ async function runDecision(
       sender,
       project: chosen ? folder : project || folder,
       ownApp: prefs.ownApp === true,
+      check: startCheck,
       patch: {
         ...base,
         folder,
@@ -2246,11 +2285,10 @@ async function runDecision(
       },
     });
   } else {
-    setRoute(rid, { ...base, status: 'ask' }); // a test scope cannot start sessions
+    setRoute(rid, { ...base, status: 'ask' });
   }
 }
 
-/** `prefs`: the folder and agent the user chose in case the request starts a NEW session ({} = the server chooses). */
 function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
   const rid = nextRouteId();
   routes.unshift({ id: rid, ts: Date.now(), text, status: 'routing' });
@@ -2258,9 +2296,13 @@ function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
   void (async () => {
     try {
       await poll();
-      if (!routable().length && !testScope) {
-        // nothing to route to yet: start the work in the default folder (or the folder the user chose)
-        const { folder, agent } = router.newSessionChoice(prefs, defaultFolder(), 'claude');
+      const brain = !testScope && (await brainUp());
+      if (!routable().length && !testScope && !brain) {
+        const c = router.newSessionChoice(prefs, defaultFolder(), Agents.defaultProvider().id);
+        const folder = c.folder;
+        const s = startable(rid, c.agent, has(prefs.agent), false);
+        if (!s) return;
+        const agent = s.agent;
         const id = await createWindow({ name: taskName('', text), folder, sid: '', run: true, agent });
         await poll();
         setRoute(rid, {
@@ -2268,12 +2310,11 @@ function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
           decided: 'auto-new',
           folder,
           agent,
-          reason: `No sessions yet, so a new session in ${path.basename(folder)}.`,
+          reason: `${s.reason ? `${s.reason} ` : ''}No sessions yet, so a new session in ${path.basename(folder)}.`,
         });
         await deliver(id, text, rid);
         return;
       }
-      const brain = !testScope && (await brainUp());
       const d = await router.runRouter(
         text,
         routerSessions(),
@@ -2282,9 +2323,10 @@ function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
           brainMcp: brain ? BRAIN_MCP : null,
           localDevice: LOCAL_DEVICE,
           defaultFolder: defaultFolder(),
-          codexOk: Codex.availability().available,
-          ompOk: Omp.availability().available,
-          devices: brain ? DevicePick.promptDevices(LOCAL_DEVICE, brainDevices) : [],
+          unavailable: Agents.providers()
+            .filter((p) => !p.availability().available)
+            .map((p) => p.id),
+          devices: brain ? DevicePick.promptDevices(LOCAL_DEVICE, pickDevices()) : [],
         },
       );
       const plan = router.splitTasks(d, routable());
@@ -2293,8 +2335,6 @@ function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
         await runDecision(rid, only, text, dry, prefs);
         return;
       }
-      // Several jobs: one route record per task, listed right under the request, each delivered
-      // on its own (its own session, its own background), at the same time.
       const n = plan.length;
       const parts: RouteRecord[] = plan.map((t, i) => ({
         id: nextRouteId(),
@@ -2336,151 +2376,33 @@ function route(text: string, dry = false, prefs: NewSessionPrefs = {}): string {
         }),
       );
     } catch (e) {
-      console.error(`route ${rid} failed:`, errStack(e)); // the message alone did not say where (2026-11-10)
+      console.error(`route ${rid} failed:`, errStack(e));
       setRoute(rid, { status: 'error', error: errMsg(e) });
     }
   })();
   return rid;
 }
 
-// ---------- transcript tail (last reply / last prompt) ----------
-/** A line of a Claude Code transcript (.jsonl): only the fields the server reads. */
-interface TranscriptLine {
-  type?: string;
-  cwd?: string;
-  customTitle?: string;
-  aiTitle?: string;
-  lastPrompt?: string;
-  timestamp?: string;
-  message?: { content?: string | ({ type?: string; text?: string } | null)[] };
-}
-/** The text of a message: a string, or the text parts of a list joined with spaces. */
-function messageText(content: NonNullable<TranscriptLine['message']>['content']): unknown {
-  if (Array.isArray(content)) return content.map((x) => (x?.type === 'text' ? x.text : '')).join(' ');
-  return content;
-}
-const tailCache = new Map<string, { mtime: number; v: TInfo }>();
-function transcriptInfo(folder: string, sid: string): TInfo | null {
-  if (!isUuid(sid)) return null;
-  const file = path.join(PROJECTS, slugOf(folder), sid + '.jsonl');
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(file);
-  } catch {
-    return null;
-  }
-  const c = tailCache.get(file);
-  if (c && c.mtime === st.mtimeMs) return c.v;
-  const size = st.size;
-  const len = Math.min(size, 1024 * 1024);
-  const fd = fs.openSync(file, 'r');
-  const buf = Buffer.alloc(len);
-  fs.readSync(fd, buf, 0, len, size - len);
-  fs.closeSync(fd);
-  let reply = '';
-  let prompt = '';
-  let title = '';
-  let lastMsg = 0;
-  const lines = buf.toString('utf8').split('\n');
-  for (let i = lines.length - 1; i >= 0 && (!reply || !prompt || !title); i--) {
-    let j: TranscriptLine;
-    try {
-      j = JSON.parse(lines[i] ?? '') as TranscriptLine;
-    } catch {
-      continue;
-    }
-    if (!title && j.type === 'custom-title' && has(j.customTitle)) title = j.customTitle;
-    if (!title && j.type === 'ai-title' && has(j.aiTitle)) title = j.aiTitle;
-    if (!prompt && j.type === 'last-prompt' && has(j.lastPrompt))
-      prompt = j.lastPrompt.replace(/\s+/g, ' ').slice(0, 200);
-    // time of the newest real message; Claude Code also writes bookkeeping lines (bridge-session,
-    // cost-state, file-history-snapshot, …) that change the file time without a new message
-    if (!lastMsg && (j.type === 'user' || j.type === 'assistant') && has(j.timestamp))
-      lastMsg = Date.parse(j.timestamp) || 0;
-    const m = j.message;
-    if (!m) continue;
-    const raw = messageText(m.content);
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const text = raw.replace(/\s+/g, ' ').trim();
-    if (!reply && j.type === 'assistant') reply = text.slice(0, 300);
-    if (!prompt && j.type === 'user' && !/^<|^\[Request interrupted/.test(text)) prompt = text.slice(0, 200);
-  }
-  const v = { reply, prompt, title, mtime: st.mtimeMs, lastMsg, final: Asks.finalText(lines) };
-  tailCache.set(file, { mtime: st.mtimeMs, v });
-  return v;
-}
-
-function requireCodex(): void {
-  const a = Codex.availability();
-  if (!a.available) throw fail(a.reason ?? '');
-}
-function requireOmp(): void {
-  const a = Omp.availability();
-  if (!a.available) throw fail(a.reason ?? '');
-}
-/** Throws when the agent's CLI is not installed (Claude Code always counts as there). */
 function requireAgent(agent: unknown): void {
-  if (agentOf(agent) === 'codex') requireCodex();
-  if (agentOf(agent) === 'omp') requireOmp();
+  const a = Agents.provider(agent).availability();
+  if (!a.available) throw fail(a.reason ?? '');
 }
-function agentAvailable(agent: unknown): boolean {
-  const a = agentOf(agent);
-  if (a === 'codex') return Codex.availability().available;
-  if (a === 'omp') return Omp.availability().available;
-  return true;
-}
-/** The coding agents this panel can start (GET /api/agents). */
+const agentAvailable = (agent: unknown): boolean => Agents.provider(agent).availability().available;
 function agentsView(): object[] {
-  const view = (id: string, name: string, c: Codex.Availability): object => ({
-    id,
-    name,
-    available: c.available,
-    ...(has(c.reason) ? { reason: c.reason } : {}),
-    ...(has(c.version) ? { version: c.version } : {}),
+  return Agents.providers().map((p) => {
+    const c = p.availability();
+    const d = agentReports.detection(p);
+    return {
+      id: p.id,
+      name: p.name,
+      available: c.available,
+      ...(has(c.reason) ? { reason: c.reason } : {}),
+      ...(has(c.version) ? { version: c.version } : {}),
+      ...(d ? { signedIn: d.loggedIn, plan: d.plan } : {}),
+    };
   });
-  return [
-    { id: 'claude', name: 'Claude Code', available: true },
-    view('codex', 'Codex', Codex.availability()),
-    view('omp', 'oh-my-pi', Omp.availability()),
-  ];
 }
 
-// ---------- history (previous sessions per folder) ----------
-function readHead(file: string, bytes = 64 * 1024): string {
-  const fd = fs.openSync(file, 'r');
-  const buf = Buffer.alloc(bytes);
-  const n = fs.readSync(fd, buf, 0, bytes, 0);
-  fs.closeSync(fd);
-  return buf.subarray(0, n).toString('utf8');
-}
-function summarize(file: string): { title: string; first: string; cwd: string } {
-  let title = '';
-  let first = '';
-  let cwd = '';
-  try {
-    const head = readHead(file);
-    for (const line of head.split('\n')) {
-      if (!line.trim()) continue;
-      let j: TranscriptLine;
-      try {
-        j = JSON.parse(line) as TranscriptLine;
-      } catch {
-        continue;
-      }
-      if (!cwd && has(j.cwd)) cwd = j.cwd;
-      if (j.type === 'custom-title' && has(j.customTitle)) title = j.customTitle;
-      if (!first && j.type === 'user' && j.message) {
-        const c = messageText(j.message.content);
-        if (typeof c === 'string' && !/^<(local-command|command-|system)/.test(c.trim()))
-          first = c.replace(/\s+/g, ' ').slice(0, 140);
-      }
-      if (first && cwd) break;
-    }
-  } catch {
-    /* unreadable */
-  }
-  return { title, first, cwd };
-}
 interface HistoryItem {
   sid: string;
   mtime: number;
@@ -2488,40 +2410,17 @@ interface HistoryItem {
   first: string;
   agent: string;
 }
-/** Claude Code, Codex and omp conversations of a folder, newest first (each item has `agent`). */
 function history(folder: string): HistoryItem[] {
-  let codex: HistoryItem[];
-  try {
-    codex = Codex.history(folder);
-  } catch {
-    codex = [];
+  const all: HistoryItem[] = [];
+  for (const p of Agents.providers()) {
+    try {
+      all.push(
+        ...p.history(folder).map((h) => ({ sid: h.sid, mtime: h.mtime, title: h.title, first: h.first, agent: p.id })),
+      );
+    } catch {}
   }
-  let omp: HistoryItem[];
-  try {
-    omp = Omp.history(folder);
-  } catch {
-    omp = [];
-  }
-  return [...claudeHistory(folder).map((h) => ({ ...h, agent: 'claude' })), ...codex, ...omp]
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, 30);
+  return all.sort((a, b) => b.mtime - a.mtime).slice(0, 30);
 }
-function claudeHistory(folder: string): { sid: string; mtime: number; title: string; first: string; cwd: string }[] {
-  const dir = path.join(PROJECTS, slugOf(folder));
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((f) => f.endsWith('.jsonl'))
-    .map((f) => {
-      const p = path.join(dir, f);
-      return { sid: f.slice(0, -6), mtime: fs.statSync(p).mtimeMs, file: p };
-    })
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, 25)
-    .map(({ sid, mtime, file }) => ({ sid, mtime, ...summarize(file) }))
-    .filter((x) => x.first || x.title);
-}
-/** A main git checkout: its .git is a folder (a worktree's .git is a file). */
 function isMainCheckout(folder: string): boolean {
   try {
     return fs.statSync(path.join(folder, '.git')).isDirectory();
@@ -2530,11 +2429,8 @@ function isMainCheckout(folder: string): boolean {
   }
 }
 
-/** This Mac's project folders for finding its copy of a helper's project: the sessions' folders,
- * recent folders and the heartbeat's project scan (lib/heartbeat.ts findProjects), in that order. */
 function localProjectFolders(): string[] {
   const mine = snapshot.sessions.filter((s) => !s.id.startsWith('r:')).map((s) => s.folder);
-  // no heartbeat scan yet (no brain target): scan now (a few git config reads; only on this rare path)
   const scanned = beat.projects.list.length ? beat.projects.list : Heartbeat.findProjects(HOME, [...new Set(mine)]);
   return DevicePick.localFolders(
     mine,
@@ -2544,42 +2440,27 @@ function localProjectFolders(): string[] {
 }
 
 function recentFolders(): { folder: string; mtime: number }[] {
-  if (!fs.existsSync(PROJECTS)) return [];
   const res = new Map<string, number>();
-  for (const d of fs.readdirSync(PROJECTS)) {
-    const dir = path.join(PROJECTS, d);
-    let files: string[];
-    try {
-      files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
-    } catch {
-      continue;
+  for (const p of Agents.providers())
+    for (const { folder: cwd, mtime } of p.recentFolders?.() ?? []) {
+      if (!cwd || isTempFolder(cwd)) continue;
+      if (INST.test && guardedFolder(cwd)) continue;
+      if (!fs.existsSync(cwd)) continue;
+      const seen = res.get(cwd);
+      if (seen === undefined || seen < mtime) res.set(cwd, mtime);
     }
-    const newest = files.map((f) => ({ f, m: fs.statSync(path.join(dir, f)).mtimeMs })).sort((a, b) => b.m - a.m)[0];
-    if (!newest) continue;
-    const { cwd } = summarize(path.join(dir, newest.f));
-    if (!cwd || cwd.startsWith('/private/tmp') || cwd.startsWith('/tmp')) continue;
-    if (INST.test && guardedFolder(cwd)) continue; // a verify app would ask for Desktop access on every run
-    if (!fs.existsSync(cwd)) continue;
-    const seen = res.get(cwd);
-    if (seen === undefined || seen < newest.m) res.set(cwd, newest.m);
-  }
   return [...res.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 30)
     .map(([folder, mtime]) => ({ folder, mtime }));
 }
 
-// ---------- actions ----------
 async function findSession(id: unknown): Promise<Session | undefined> {
   await poll();
   return snapshot.sessions.find((s) => s.id === id);
 }
 
-// ---------- first-run setup wizard (lib/setup.ts) ----------
-// An install that already has panel data counts as set up (existing users do not see the wizard).
 type SetupState = ReturnType<typeof Setup.load>;
-type BrainLocation = Setup.BrainLocation;
-/** Devices the user put off with "Later": id -> when to ask again (ms). */
 const cloudLater = (s: SetupState): Record<string, number> => (asObj(s['cloudLater']) ?? {}) as Record<string, number>;
 function setupState(): SetupState {
   const s = Setup.load(INST.home);
@@ -2593,11 +2474,14 @@ function setupState(): SetupState {
     s['migrated'] = true;
     Setup.save(INST.home, s);
   }
+  if (Setup.migrateRole(s)) Setup.save(INST.home, s);
+  const id = s['left'] === undefined ? null : deviceIdentity();
+  if (id && Setup.rejoined(s, id.hub, id.token)) Setup.save(INST.home, s);
   return s;
 }
 async function setupView(s = setupState()): Promise<object> {
-  const loc = Setup.loadBrainLocation(INST.home);
-  const cloud = loc ? await cloudSetupView(s, loc) : null;
+  const loc = deviceIdentity();
+  const cloud = loc ? await cloudSetupView(s, loc.hub) : null;
   let brainOk: boolean | null;
   if (cloud) brainOk = cloud.up;
   else if (env('CC_PANEL_NO_BRAIN')) brainOk = null;
@@ -2605,7 +2489,6 @@ async function setupView(s = setupState()): Promise<object> {
   return {
     ...Devices.publicView(s),
     keepOn: { ack: s.keepOn, check: Setup.keepOnCheck() },
-    // macOS permissions are not part of setup: Thoth asks for one only when a session needs it (onPermNeed)
     checks: Setup.checks({
       brainUp: brainOk,
       otherDevices: s.devices.some((d) => d.self !== true),
@@ -2613,26 +2496,30 @@ async function setupView(s = setupState()): Promise<object> {
     }),
     local: s.devices.find((d) => d.self === true)?.name,
     cloud,
+    create: createView(),
+    asking: loc ? null : waitingJoin(),
+    confirmBlock: confirmBlock(),
   };
 }
-/** The cloud brain for the page: host, up, the devices by status (wants to join, connected,
- * ignored), this computer's own pushes, and the join commands. No tokens. */
+function waitingJoin(): { hub: string; device: string; digits: string } | null {
+  const j = joinState(INST.home, AGENT_DEVICE_FILE);
+  return j.state === 'pending' ? { hub: j.hub, device: j.device, digits: j.digits ?? '' } : null;
+}
 async function cloudSetupView(
   s: SetupState,
-  loc: BrainLocation,
+  hub: string,
 ): Promise<{ host: string; up: boolean } & Record<string, unknown>> {
-  const host = new URL(loc.url).host;
+  const host = new URL(hub).host;
   const me = cloudDevice();
   const view = {
     host,
-    url: loc.url,
+    url: hub,
     up: false,
     error: '' as string | undefined,
-    commands: Devices.cloudCommands(loc.url),
+    commands: Devices.cloudCommands(hub),
     self: {
       device: confDevice(me),
       joined: !!me,
-      error: asText(s['cloudSelfError']),
       push: selfPush.last,
       pushing: selfPush.running,
     },
@@ -2646,23 +2533,23 @@ async function cloudSetupView(
       view.up = true;
       if (me) LOCAL_DEVICE = confDevice(me);
       devices = Devices.cloudView(list, { later: cloudLater(s), selfName: confDevice(me) });
+      for (const d of list) if (has(d.id) && has(d.name)) deviceNames.set(d.id, d.name);
       setJoins(Joins.fromLists(devices), at);
     } else
       view.error =
         r.status === 401 || r.status === 403
-          ? Devices.connectError('refused').error
+          ? "The cloud brain refused this computer's key (it may have been removed from the brain)."
           : `The cloud brain answered with an error (${String(r.status)}).`;
   } catch (e) {
     view.error = Devices.connectError(Devices.errorKind(errCode(e)), host).error;
   }
-  return { ...view, ...devices };
+  const rec = view.up ? await recovery.state(hub, recoveryBrain) : 'unknown';
+  const cmd = recovery.command(hub);
+  const recMore = { recoveryId: recovery.id(hub), ...(cmd === undefined ? {} : { recoveryCommand: cmd }) };
+  return { ...view, ...devices, recovery: rec, ...recMore };
 }
-// Join requests for the sidebar (lib/join_requests.ts): the cloud brain's pending devices, pushed by
-// the brain over the event connection (brainEvents below), and from every GET /api/setup.
 let joins: Joins.JoinRequest[] = [];
-// a decision bumps it; a read that started before is dropped (it would bring the decided request back)
 const joinsGen = new Joins.Gen();
-// one `joinNotice` message per request id (the Mac app posts the notification); the ids are saved
 const JOIN_NOTICES_FILE = path.join(INST.home, 'join-notices.json');
 const savedNotices = readJson(JOIN_NOTICES_FILE);
 const joinNotices = new Joins.Notices(
@@ -2670,9 +2557,7 @@ const joinNotices = new Joins.Notices(
   (ids) => {
     try {
       fs.writeFileSync(JOIN_NOTICES_FILE, JSON.stringify(ids));
-    } catch {
-      /* a lost list only repeats a notification */
-    }
+    } catch {}
   },
 );
 function announceJoins(): void {
@@ -2690,21 +2575,24 @@ function setJoins(list: Joins.JoinRequest[], at: number): void {
   }
   announceJoins();
 }
-// the cloud brain pushes its device list over one outbound WebSocket (lib/brain_events.ts); no polling
 const brainEvents = new BrainEvents({
   target: () => {
-    const loc = Setup.loadBrainLocation(INST.home);
-    return loc ? { url: new URL(loc.url), token: loc.owner_token } : null;
+    const t = deviceTarget();
+    return t ? { url: t.url, token: t.token } : null;
+  },
+  onRefused: () => {
+    peerFetch.skipUntil = 0;
+    void syncPeers();
   },
   onDevices: (list) => {
     lastDevices = list;
     showPushedJoins();
+    devicePush.push(list);
   },
   log: (msg) => {
     console.log(`brain events: ${msg}`);
   },
 });
-// the newest pushed device list: a "Later" that runs out shows its request again from it (no network)
 let lastDevices: unknown[] = [];
 let laterTimer: NodeJS.Timeout | null = null;
 function showPushedJoins(): void {
@@ -2719,14 +2607,12 @@ function showPushedJoins(): void {
   laterTimer?.unref();
 }
 let brainEventsKey: string | null = null;
-/** The event connection to the brain in brain.json; opened again only when brain.json changed (the
- * Setup page or `thoth setup --connect` in a terminal). Reads a local file, no network. */
 function ensureBrainEvents(): void {
-  const loc = Setup.loadBrainLocation(INST.home);
-  const key = loc ? `${loc.url}\u0000${loc.owner_token}` : '';
+  const t = deviceTarget();
+  const key = t ? `${t.url.toString()}\u0000${t.token}` : '';
   if (key === brainEventsKey) return;
   brainEventsKey = key;
-  if (!loc) {
+  if (!t) {
     lastDevices = [];
     setJoins([], joinsGen.now());
   }
@@ -2736,64 +2622,98 @@ setTimeout(ensureBrainEvents, 0).unref();
 setInterval(ensureBrainEvents, 30_000).unref();
 type ConnectLink = NonNullable<ReturnType<typeof Setup.parseConnectLink>>;
 type ConnectProblem = ReturnType<typeof Devices.connectError>;
-/** Check a connect link: health (is it a brain?) then an owner call (does it take the key?). */
 async function checkCloudLink(link: unknown): Promise<{ fail: ConnectProblem } | { ok: ConnectLink }> {
   const p = Setup.parseConnectLink(link);
   if (!p) return { fail: Devices.connectError('link') };
-  const target = { cloud: true, url: new URL(p.url), token: p.token };
+  const target = { cloud: true, url: new URL(p.url), token: '' };
   try {
     const h = await brainRequest('GET', '/api/health', null, { target, timeout: 15000 });
     if (h.status !== 200 || asObj(h.json)?.['ok'] !== true) return { fail: Devices.connectError('notbrain', p.host) };
-    const d = await brainRequest('GET', '/api/devices', null, { target, timeout: 15000 });
-    if (d.status === 401 || d.status === 403) return { fail: Devices.connectError('refused', p.host) };
-    if (d.status !== 200 || !Array.isArray(d.json)) return { fail: Devices.connectError('notbrain', p.host) };
   } catch (e) {
     return { fail: Devices.connectError(Devices.errorKind(errCode(e)), p.host) };
   }
   return { ok: p };
 }
-/** The `error` of a brain reply, else its status ("status 500" when `withWord`). */
+function joinWorld(): FirstDevice.JoinWorld {
+  return {
+    home: INST.home,
+    agentFile: AGENT_DEVICE_FILE,
+    post: (url, body) => {
+      const u = new URL(url);
+      return brainRequest('POST', u.pathname, body, { target: { cloud: true, url: new URL(u.origin), token: '' } });
+    },
+    get: (url, token) => {
+      const u = new URL(url);
+      return brainRequest('GET', u.pathname, null, { target: { cloud: true, url: new URL(u.origin), token } });
+    },
+  };
+}
+let machineIdCache: string | null = null;
+function machineIdOnce(): string {
+  machineIdCache ??= MachineId.machineId();
+  return machineIdCache;
+}
+function joinMe(s: SetupState, name?: string): FirstDevice.Me {
+  const self = s.devices.find((d) => d.self === true);
+  const own = self?.name !== undefined && self.name !== '' ? self.name : Devices.hostName();
+  return { name: name ?? own, os: self?.os, host: os.hostname(), machine: machineIdOnce() };
+}
+function createWorld(): CreateBrain.World {
+  return {
+    ...joinWorld(),
+    me: joinMe(setupState()),
+    health: (url) =>
+      brainRequest('GET', '/api/health', null, {
+        target: { cloud: true, url: new URL(url), token: '' },
+        timeout: 5000,
+      }),
+  };
+}
+let createRun: Promise<CreateBrain.View> | null = null;
+let createLast: CreateBrain.View | null = null;
+function checkCreate(): Promise<CreateBrain.View> {
+  if (createRun) return createRun;
+  const p = (async (): Promise<CreateBrain.View> => {
+    const v = await CreateBrain.check(createWorld());
+    createLast = v.state === 'waiting' || v.state === 'refused' ? v : null;
+    if (v.state === 'joined') {
+      const s = setupState();
+      Setup.setCloud(s, v.host ?? '');
+      delete s['cloudSelfError'];
+      Setup.save(INST.home, s);
+      ensureBrainEvents();
+      syncDeviceListener();
+      void pushSelf();
+      const hub = cloudDevice()?.hub;
+      if (hub !== undefined) recovery.start(hub);
+      console.log(`create cloud brain: joined ${v.host ?? ''} as the first device (${v.device ?? ''})`);
+    }
+    return v;
+  })().finally(() => {
+    createRun = null;
+  });
+  createRun = p;
+  return p;
+}
+function createView(): CreateBrain.View {
+  const v = CreateBrain.view(CreateBrain.readPending(INST.home));
+  return v.state !== 'none' && createLast ? { ...v, ...createLast } : v;
+}
+setInterval(() => {
+  if (CreateBrain.readPending(INST.home) && CreateBrain.autoCheck(createLast))
+    void checkCreate().catch(() => undefined);
+}, 10_000).unref();
+const recovery = new CreateBrain.Recovery();
+const recoveryBrain: CreateBrain.RecoveryBrain = {
+  get: async () => {
+    const r = await brainRequest('GET', '/api/recovery-key', null, { timeout: 8000 });
+    const j = asObj(r.json);
+    return r.status === 200 && j ? { set: j['set'] === true, hash: asText(j['hash']) } : null;
+  },
+  post: (hash) => brainRequest('POST', '/api/recovery-key', { hash }),
+};
 const replyError = (r: BrainReply, withWord = false): string =>
   asText(asObj(r.json)?.['error']) || (withWord ? `status ${String(r.status)}` : String(r.status));
-/** This computer joins the cloud brain as the owner's own device: a pre-approved code made with
- * the owner token, then the normal join. The device token goes to cloud-device.json (0600). */
-async function joinCloudSelf(s: SetupState, url: string, name?: string): Promise<string | null> {
-  const self = s.devices.find((d) => d.self === true);
-  const meName = name ?? self?.name ?? '';
-  const old = cloudDevice();
-  if (old && old.hub === url) return null; // already joined (a new link to the same brain)
-  // the name can be taken (for example by an earlier connect of this Mac): then name-2, name-3, ...
-  const code = (i: number): Promise<BrainReply> =>
-    brainRequest('POST', '/api/codes', {
-      device_name: i === 1 ? meName : `${meName.slice(0, 28)}-${String(i)}`,
-    });
-  let c = await code(1);
-  for (let i = 2; i <= 5 && c.status === 409; i++) c = await code(i);
-  const cj = asObj(c.json);
-  const joinCode = asText(cj?.['code']);
-  if (c.status !== 200 || !joinCode) return `The cloud brain did not make a code for this computer (${replyError(c)}).`;
-  const target = { cloud: true, url: new URL(url), token: '' };
-  const j = await brainRequest(
-    'POST',
-    '/api/join',
-    { name: meName, os: self?.os, host: os.hostname(), code: joinCode },
-    { target },
-  );
-  const jj = asObj(j.json);
-  const token = asText(jj?.['token']);
-  if (j.status !== 200 || !token) return `This computer could not join the cloud brain (${replyError(j)}).`;
-  fs.rmSync(path.join(INST.home, 'cloud-device-collector-state.json'), { force: true });
-  Setup.writeSecret(CLOUD_DEVICE_FILE, {
-    hub: url,
-    device: asText(jj?.['device']) || asText(cj?.['device']) || meName,
-    token,
-    mode: 'cloud',
-  });
-  return null;
-}
-// Step 5: what the brain has per device and the Claude sessions running outside the panel
-// (lib/setup_outside.ts). Moving one in reuses actions.new (stops the outside interactive copy and
-// resumes it here; a background job is attached, never stopped).
 const isDir = (f: string): boolean => {
   try {
     return fs.statSync(f).isDirectory();
@@ -2810,7 +2730,6 @@ async function setupOutsideView(): Promise<object> {
     try {
       const list = deviceArray(await brainCall('GET', '/api/devices'));
       if (!list) throw new Error('refused');
-      // a cloud brain also lists devices that only asked to join, or were ignored: not part of the brain
       brain = {
         up: true,
         cloud: t.cloud,
@@ -2830,14 +2749,17 @@ async function setupOutsideView(): Promise<object> {
         : {
             up: false,
             error: 'The brain is not answering on this computer.',
-            fix: 'Start it: python3 brain/brain.py serve',
+            fix: `Start it: ${python().display} brain/brain.py serve`,
           };
     }
   }
   const titleOf = (folder: string, sid: string): string => {
     try {
-      const t = transcriptInfo(folder, sid) ?? Codex.info(sid) ?? Omp.info(sid);
-      return t ? t.title || t.prompt : '';
+      for (const p of Agents.providers()) {
+        const t = p.info(sid, folder);
+        if (t) return t.title || t.prompt;
+      }
+      return '';
     } catch {
       return '';
     }
@@ -2848,10 +2770,6 @@ async function setupOutsideView(): Promise<object> {
     inPanel: snapshot.sessions.length,
   };
 }
-/** The computers of the brain for the All Devices page: the brain's list, plus what the page needs
- * to tell the user about a computer that went silent. A joined computer sends every 5 minutes;
- * `silent` = nothing for 20 minutes (it is off or asleep, or it cannot find the brain).
- * `reconnect` = this panel can make a new join command for it. null = the brain does not answer. */
 async function deviceList(): Promise<object[] | null> {
   let list: BrainDevice[] | null;
   try {
@@ -2860,20 +2778,11 @@ async function deviceList(): Promise<object[] | null> {
     return null;
   }
   if (!list) return null;
-  const s = setupState();
-  const cloud = !!Setup.loadBrainLocation(INST.home);
-  const now = Date.now();
-  return list
-    .filter((d) => !has(d.status) || d.status === 'approved')
-    .map((d) => {
-      const sends = d.transport === 'push' || d.transport === 'cloud';
-      const last = Number(d.last_sync ?? 0) * 1000;
-      return {
-        ...d,
-        silent: sends && now - last > Devices.SILENT_MS,
-        reconnect: !cloud && s.devices.some((x) => x.name === d.name && x.self !== true),
-      };
-    });
+  return Devices.deviceRows(list, {
+    cloud: deviceIdentity() !== null,
+    setupDevices: setupState().devices,
+    now: Date.now(),
+  });
 }
 type Body = Record<string, unknown>;
 function setupChange(fn: (s: SetupState, b: Body) => void): (body: Body) => Promise<object> {
@@ -2889,8 +2798,14 @@ function setupChange(fn: (s: SetupState, b: Body) => void): (body: Body) => Prom
   };
 }
 
-/** Actions that answer only on the local listener (127.0.0.1), never to a remote client. */
 const LOCAL_ONLY = new Set([
+  'setupCreateBrain',
+  'setupCreateBrainCheck',
+  'setupCreateBrainCancel',
+  'setupRecoveryMake',
+  'setupRecoveryKey',
+  'setupRecoverySaved',
+  'setupRecoveryCancel',
   'pairPhone',
   'pairPhoneOff',
   'pairPhoneStatus',
@@ -2898,9 +2813,6 @@ const LOCAL_ONLY = new Set([
   'pairRelayOff',
   'pairRelayOn',
 ]);
-/** "Away from home" for pairing: the relay's URL, its live state and why it is not
- * connected (lib/relay_client.ts status; the reason is one of the relay's keys), and whether the
- * user turned it off. */
 function relayView(): object {
   const st = relayClient.status;
   const c = RelayConfig.readConfig(INST.home);
@@ -2915,9 +2827,8 @@ function relayView(): object {
     canTurnOn: !c && !!(RelayConfig.isOff(INST.home) || RelayConfig.defaultUrl()),
   };
 }
-/** The answer of pairPhone (and of pairRelayOn, which makes a new link). */
 async function pairView(): Promise<object> {
-  const p = Pairing.pairing(INST.home, { port: Number(env('CC_PANEL_REMOTE_PORT') || PORT) });
+  const p = Pairing.pairing(INST.home, { port: Number(env('CC_PANEL_REMOTE_PORT') || PORT), name: thisComputer() });
   syncRemote();
   return {
     on: true,
@@ -2933,13 +2844,12 @@ async function pairView(): Promise<object> {
     relayState: relayClient.status.state,
     relayInfo: relayView(),
     phoneSeen: remote.phoneSeen,
-    firewall: Pairing.firewallView(await Firewall.blocksNode({ maxAge: 0 }), p), // the sheet opens: ask now
+    firewall: Pairing.firewallView(await Firewall.blocksNode({ maxAge: 0 }), p),
     ...(p.reachable
       ? {}
-      : { message: `${Pairing.NO_NETWORK} ${Pairing.NO_NETWORK_FIX}, then choose pairing again.` }),
+      : { message: `${Pairing.NO_NETWORK} ${Pairing.NO_NETWORK_FIX}, then try again.` }),
   };
 }
-// a pre-approved one-time code: the device joins at once, without "wants to join"
 async function setupCloudCode(nameIn: unknown): Promise<{
   code: string;
   device: string;
@@ -2947,8 +2857,8 @@ async function setupCloudCode(nameIn: unknown): Promise<{
   hub: string;
   commands: ReturnType<typeof Devices.cloudCommands>;
 }> {
-  const loc = Setup.loadBrainLocation(INST.home);
-  if (!loc) throw new Error('This panel is not connected to a cloud brain');
+  const loc = deviceIdentity();
+  if (!loc) throw new Error('This computer has not joined a cloud brain');
   const name = asText(nameIn).trim().toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name))
     throw new Error(`Computer name "${name}" is not allowed: use small letters, digits and "-" (up to 31)`);
@@ -2961,12 +2871,10 @@ async function setupCloudCode(nameIn: unknown): Promise<{
     code,
     device: name,
     expires: expires < 1e12 ? expires * 1000 : expires,
-    hub: loc.url,
-    commands: Devices.cloudCommands(loc.url, code, name),
+    hub: loc.hub,
+    commands: Devices.cloudCommands(loc.hub, code, name),
   };
 }
-/** A new panel session (POST /api/new): a folder, optionally a session to resume, its agent. */
-/** The fields of POST /api/new, as sent (checked here). */
 interface NewSessionArgs {
   folder?: unknown;
   sid?: unknown;
@@ -2981,41 +2889,35 @@ async function newSession({
   mcp,
   agent,
 }: NewSessionArgs): Promise<{ id: string; already?: boolean }> {
-  if (typeof folder !== 'string' || !folder || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory())
-    throw new Error('Folder not found');
+  if (typeof folder !== 'string' || !folder) throw new Error('Folder not found');
+  const blocked = await folderBlockedText(folder);
+  if (blocked) throw new Error(blocked);
+  if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error('Folder not found');
   if (truthy(sid) && !isUuid(sid)) throw new Error('Bad session id');
   const sidText = isUuid(sid) ? sid : '';
-  if (agent !== undefined && agent !== null && agent !== '' && !AGENTS.has(asText(agent)))
-    throw new Error('Unknown agent');
+  if (!Agents.validChoice(agent)) throw new Error('Unknown agent');
   const label = (asText(name) || path.basename(folder)).slice(0, 30);
   const cli = agentOf(agent);
-  if (cli !== 'claude') {
-    // a Codex / omp conversation already open in the panel: show that window instead of a second copy
+  if (!Agents.provider(cli).can.migrate) {
     requireAgent(cli);
     if (sidText) {
       await poll();
       const open = snapshot.sessions.find((x) => x.sid === sidText && x.agent === cli && x.running);
       if (open) return { id: open.id, already: true };
-      // the conversation is open outside the panel: stop it there first, then resume it here
       await scanElsewhere();
       const out = elsewhere.get(sidText);
       if (out?.agent === cli) {
-        try {
-          process.kill(out.pid, 'SIGTERM');
-        } catch {
-          /* gone */
-        }
-        for (let i = 0; i < 50 && alive(out.pid); i++) await sleep(200);
-        if (alive(out.pid))
+        if (!(await Procs.stopProcess(out.pid)))
           throw new Error(
-            `The other ${AGENT_LABEL[cli]} (pid ${String(out.pid)}) did not stop; close it there and try again`,
+            `The other ${agentLabel(cli)} (pid ${String(out.pid)}) did not stop; close it there and try again`,
           );
         elsewhere.delete(sidText);
       }
       const stopped = snapshot.sessions.find((x) => x.sid === sidText && x.agent === cli);
       if (stopped) {
         await tmux(['send-keys', '-t', stopped.id, 'C-l']);
-        await startAgent(stopped.id, sidText, cli);
+        const blocked = await startAgent(stopped.id, sidText, cli);
+        if (blocked) throw new Error(blocked);
         return { id: stopped.id };
       }
     }
@@ -3025,14 +2927,7 @@ async function newSession({
   if (sidText) await scanElsewhere();
   const plan = sidText ? migrationPlan(elsewhere.get(sidText)) : { kind: 'none' as const };
   if (plan.kind === 'stop') {
-    // the conversation is open outside the panel: stop it there first, then resume it here
-    try {
-      process.kill(plan.pid, 'SIGTERM');
-    } catch {
-      /* gone */
-    }
-    for (let i = 0; i < 50 && alive(plan.pid); i++) await sleep(200);
-    if (alive(plan.pid))
+    if (!(await Procs.stopProcess(plan.pid)))
       throw new Error(`The other Claude (pid ${String(plan.pid)}) did not stop; close it there and try again`);
   }
   if (plan.kind === 'attach') {
@@ -3051,36 +2946,25 @@ async function newSession({
 }
 type Action = (body: Body) => unknown;
 const actions: Record<string, Action> = {
-  /** "pairing" in the Mac app: turns remote access on and
-   * returns the pairing link for the QR code. The same function as the pairing command (lib/pairing.ts);
-   * it never makes a new token or certificate. Local only (LOCAL_ONLY, checked where actions run). */
   pairPhone() {
+    const s = setupState();
+    if (Setup.phonePaired(s)) Setup.save(INST.home, s);
     return pairView();
   },
-  /** "Away from home" off: the relay leaves the pairing link, the
-   * client disconnects and the open relay tunnels end. Remembered: the default relay is not set up
-   * again. The answer is the new link (Wi-Fi only). Local only. */
   pairRelayOff() {
     RelayConfig.turnOff(INST.home);
     return pairView();
   },
-  /** "Away from home" on again: a new relay credential for the phone, so it must scan the new code.
-   * Local only. */
   pairRelayOn() {
     if (!RelayConfig.turnOn(INST.home))
       throw fail('No relay to use: this Thoth has no default relay (CC_PANEL_RELAY_DEFAULT is empty).');
     return pairView();
   },
-  /** "Turn off remote access" (as the pairing command's `--off`): the remote listeners close now, and the
-   * phones that are connected are dropped. The token stays: turning it on again needs no new pairing. */
   pairPhoneOff() {
     Pairing.turnOff(INST.home);
     syncRemote();
-    return { on: Remote.enabled(INST.home) }; // still on only when CC_PANEL_REMOTE=1 forces it
+    return { on: Remote.enabled(INST.home) };
   },
-  /** For the open "pairing: is remote access on, when did a paired phone last make a
-   * request (ms; 0 = not since the server started), and does the macOS firewall block the phone
-   * (lib/firewall.ts: the answer is kept for 5 s and read without blocking). It changes nothing. */
   async pairPhoneStatus() {
     return {
       on: Remote.enabled(INST.home),
@@ -3089,9 +2973,6 @@ const actions: Record<string, Action> = {
       firewall: Pairing.firewallView(await Firewall.blocksNode(), Pairing.ways(INST.home)),
     };
   },
-  /** The pairing command after it changed something (--rotate, --new-cert, --off, the relay): read the
-   * files now, not at the next 30 s check. A new token or certificate ends the open remote
-   * connections (`changed`: true). It makes nothing new and returns no secret. Local only. */
   pairPhoneReload() {
     const r = syncRemote();
     return { on: Remote.enabled(INST.home), changed: r.changed, closed: r.closed };
@@ -3103,50 +2984,131 @@ const actions: Record<string, Action> = {
     Setup.setStep(s, b['step']);
   }),
   setupBrain: setupChange((s, b) => {
+    const stays = Setup.cloudStays(AGENT_DEVICE_FILE);
+    if (stays !== null) throw new Error(stays);
     Setup.setBrain(s, asText(b['device']));
-    Setup.clearBrainLocation(INST.home); // a computer is the brain again: forget the cloud brain
+    Setup.forgetCloud(INST.home);
     syncDeviceListener();
     ensureBrainEvents();
   }),
-  // step 3, cloud: paste the connect link; the panel checks it, keeps { url, owner_token } (0600),
-  // and this computer joins the cloud brain and starts pushing its sessions
+  settingsAction({ id }) {
+    const a = orderAction(asText(id));
+    if (!a) throw new Error('Unknown setting');
+    return { order: writeOrder(AGENT_ORDER_FILE, moved(readOrder(AGENT_ORDER_FILE), a.agent, a.dir)) };
+  },
+  async leaveBrain() {
+    const id = deviceIdentity();
+    const which = cloudIdentity()?.which;
+    if (!id || which === undefined) throw fail('This computer is not in a cloud brain');
+    const host = new URL(id.hub).host;
+    const agentHub = asText((Devices.readJson(AGENT_DEVICE_FILE) as Devices.DeviceConf | null)?.hub);
+    const agent = Leave.agentOnLeave(which, agentHub, id.hub, AGENT_DEVICE_FILE);
+    if (agent.refuse !== '') throw fail(agent.refuse, 409);
+    const told = await Leave.tellBrain(
+      {
+        list: async () => {
+          const r = await brainRequest('GET', '/api/devices', null, { timeout: Leave.LEAVE_TIMEOUT_MS });
+          return { status: r.status, json: r.json };
+        },
+        revoke: async (did) =>
+          (
+            await brainRequest(
+              'POST',
+              `/api/devices/${encodeURIComponent(did)}/revoke`,
+              {},
+              {
+                timeout: Leave.LEAVE_TIMEOUT_MS,
+              },
+            )
+          ).status,
+      },
+      id.device,
+    );
+    leaveLocally(host, 'left', agent.removeAgent);
+    return { ok: true, told, note: Leave.leaveNote(told, id.device, host) };
+  },
   async setupCloudConnect({ link }) {
-    const r = await checkCloudLink(link);
+    const p = Setup.joinLink(link, leftHub());
+    const r = await checkCloudLink(p ? `ccbrain://${p.host}/#code=${p.code}` : link);
     if ('fail' in r) throw fail(r.fail.error ?? '', 400, r.fail);
-    Setup.saveBrainLocation(INST.home, { url: r.ok.url, owner_token: r.ok.token });
-    ensureBrainEvents();
     const s = setupState();
-    Setup.setCloud(s, r.ok.host);
+    let joined: ConnectProblem | null;
     try {
-      s['cloudSelfError'] = (await joinCloudSelf(s, r.ok.url)) ?? '';
+      joined = await FirstDevice.joinWithLink(joinWorld(), r.ok, cloudDevice(), joinMe(s));
     } catch (e) {
-      s['cloudSelfError'] = `This computer could not join the cloud brain: ${errMsg(e)}`;
+      joined = Devices.connectError(Devices.errorKind(errCode(e)), r.ok.host);
     }
-    if (!truthy(s['cloudSelfError'])) delete s['cloudSelfError'];
+    if (joined) throw fail(joined.error ?? '', 400, joined);
+    Setup.setCloud(s, r.ok.host);
+    delete s['cloudSelfError'];
     Setup.save(INST.home, s);
+    ensureBrainEvents();
     syncDeviceListener();
     void pushSelf();
     return setupView(s);
   },
-  // a device of the cloud brain: approve / ignore / unignore / revoke (the brain decides), or later (ask again)
-  async setupCloudDevice({ id: idIn, decision: decisionIn }) {
+  async setupCreateBrain({ address }) {
+    const joined = cloudDevice();
+    if (joined) throw fail(`This computer has already joined the cloud brain at ${joined.hub ?? ''}.`);
+    const v = CreateBrain.start(INST.home, address);
+    if ('error' in v) throw fail(v.error);
+    createLast = null;
+    return setupView();
+  },
+  async setupCreateBrainCheck({ auto }) {
+    if (auto !== true || CreateBrain.autoCheck(createLast)) await checkCreate();
+    return setupView();
+  },
+  async setupCreateBrainCancel() {
+    CreateBrain.cancel(INST.home);
+    createLast = null;
+    return setupView();
+  },
+  async setupRecoveryMake({ replace }) {
+    const hub = cloudDevice()?.hub;
+    if (hub === undefined) throw fail('This computer has not joined a cloud brain');
+    await recovery.make(hub, recoveryBrain, { replace: replace === true }).catch((e: unknown) => {
+      throw fail(errMsg(e));
+    });
+    return setupView();
+  },
+  setupRecoveryKey() {
+    const hub = cloudDevice()?.hub;
+    return { key: hub === undefined ? '' : recovery.key(hub), id: hub === undefined ? '' : recovery.id(hub) };
+  },
+  setupRecoveryCancel() {
+    const hub = cloudDevice()?.hub;
+    if (hub !== undefined) recovery.cancel(hub);
+    return setupView();
+  },
+  async setupRecoverySaved() {
+    const hub = cloudDevice()?.hub;
+    if (hub === undefined) throw fail('This computer has not joined a cloud brain');
+    await recovery.saved(hub, recoveryBrain).catch((e: unknown) => {
+      throw fail(errMsg(e));
+    });
+    return setupView();
+  },
+  async setupCloudDevice({ id: idIn, decision: decisionIn, digits }) {
     const id = asText(idIn);
     const decision = asText(decisionIn);
     if (!id || id.length > 100) throw new Error('No device given');
-    if (!Setup.loadBrainLocation(INST.home)) throw new Error('This panel is not connected to a cloud brain');
+    const target = deviceTarget();
+    if (!target) throw new Error('This computer has not joined a cloud brain');
     const s = setupState();
     if (decision === 'later') {
       s['cloudLater'] = { ...cloudLater(s), [id]: Date.now() + Devices.LATER_MS };
     } else if (['approve', 'ignore', 'unignore', 'revoke'].includes(decision)) {
-      const r = await brainRequest('POST', `/api/devices/${encodeURIComponent(id)}/${decision}`, {});
+      const body = decision === 'approve' ? { digits: asText(digits).replaceAll(' ', '') } : {};
+      const r = await brainRequest('POST', `/api/devices/${encodeURIComponent(id)}/${decision}`, body, { target });
       if (r.status !== 200)
         throw new Error(`The cloud brain did not ${decision} this computer: ${replyError(r, true)}`);
       if (truthy(s['cloudLater']))
         s['cloudLater'] = Object.fromEntries(Object.entries(cloudLater(s)).filter(([k]) => k !== id));
     } else throw new Error('Choose Approve, Ignore, Later, Unignore or Disconnect');
     Setup.save(INST.home, s);
-    joinsGen.bump(); // reads that started before this decision are dropped; setupView reads anew
-    if (decision === 'later') showPushedJoins(); // and the timer for when this Later runs out
+    joinsGen.bump();
+    if (decision === 'later') showPushedJoins();
     return setupView(s);
   },
   setupCloudCode({ name }) {
@@ -3179,9 +3141,6 @@ const actions: Record<string, Action> = {
   setupRevoke: setupChange((s, b) => {
     Devices.revoke(s, asText(b['device']));
   }),
-  // ---- All Devices page: add or remove a computer at any time (lib/devices.ts) ----
-  // Add: a one-time code and one command to run on the new computer. Works for a brain on this
-  // computer (the computer joins this panel's device listener) and for a cloud brain.
   async deviceAdd({ name: nameIn, os: osIn }) {
     const name = asText(nameIn).trim().toLowerCase();
     const dos = asText(osIn).trim().toLowerCase();
@@ -3191,7 +3150,7 @@ const actions: Record<string, Action> = {
       throw fail(errMsg(e));
     }
     const pick = (c: { windows: string; posix: string }): string => (dos === 'windows' ? c.windows : c.posix);
-    if (Setup.loadBrainLocation(INST.home)) {
+    if (deviceIdentity()) {
       let r: Awaited<ReturnType<typeof setupCloudCode>>;
       try {
         r = await setupCloudCode(name);
@@ -3205,8 +3164,6 @@ const actions: Record<string, Action> = {
         code: r.code,
         expires: r.expires,
         command: pick(r.commands),
-        // the new computer can instead paste one prompt into Claude Code there (lib/setup_prompt.ts): it installs,
-        // joins with this code, keeps the computer on and checks the result
         prompt: SetupPrompt.panelPrompt(r),
         firewall: null,
       };
@@ -3221,9 +3178,7 @@ const actions: Record<string, Action> = {
     try {
       const list = deviceArray(await brainCall('GET', '/api/devices'));
       if (list) taken = list.map((d) => d.name);
-    } catch {
-      /* the brain is down: the list in setup.json decides */
-    }
+    } catch {}
     const s = setupState();
     let p: ReturnType<typeof Devices.addDevice>;
     try {
@@ -3244,10 +3199,19 @@ const actions: Record<string, Action> = {
       firewall: fw ? { cause: fw.cause, fix: fw.fix } : null,
     };
   },
-  // Has the computer joined, and has the brain got its sessions? (the Add sheet asks every 2 s)
+  deviceCancelCode({ name: nameIn }) {
+    if (deviceIdentity()) throw fail('Your brain is in the cloud: remove the computer from All Devices');
+    const s = setupState();
+    const out = LocalAuth.cancelCode(s.devices, asText(nameIn).trim());
+    if (typeof out === 'string') throw fail(out, 409);
+    s.devices = out;
+    Setup.save(INST.home, s);
+    syncDeviceListener();
+    return { ok: true };
+  },
   async deviceStatus({ name: nameIn }) {
     const name = asText(nameIn);
-    if (Setup.loadBrainLocation(INST.home)) {
+    if (deviceIdentity()) {
       const list = await brainCall('GET', '/api/devices').catch(() => []);
       const d = (deviceArray(list) ?? []).find(
         (x) => x.name === name && ((x.status ?? '') || 'approved') === 'approved',
@@ -3267,12 +3231,9 @@ const actions: Record<string, Action> = {
       waiting: !!(d?.pair && d.pair.expires > Date.now()),
     };
   },
-  // A computer that stopped sending (it cannot find this computer, or it was set up again): a new
-  // one-time command for it. Its sessions in the brain stay. Only for a brain on this computer; a
-  // cloud brain has a fixed address, so its computers do not lose it.
   deviceReconnect({ name: nameIn }) {
     const name = asText(nameIn).trim();
-    if (Setup.loadBrainLocation(INST.home))
+    if (deviceIdentity())
       throw fail(
         'Your brain is in the cloud. Its address does not change; check that the other computer is on and online',
       );
@@ -3305,9 +3266,7 @@ const actions: Record<string, Action> = {
       firewall: fw ? { cause: fw.cause, fix: fw.fix } : null,
     };
   },
-  // Remove: the computer can no longer send data (token gone), and the brain deletes its sessions
-  // and memory files. Nothing on the removed computer itself changes.
-  async deviceRemove({ name: nameIn }) {
+  async deviceRemove({ name: nameIn, keep: keepIn }) {
     const name = asText(nameIn).trim();
     if (!name || name.length > 100) throw fail('No computer given');
     const s = setupState();
@@ -3318,10 +3277,10 @@ const actions: Record<string, Action> = {
       name === LOCAL_DEVICE
     )
       throw fail('This computer cannot be removed from its own panel');
-    const cloud = !!Setup.loadBrainLocation(INST.home);
-    // a test instance (verify) that talks to the user's own brain must never delete from it
+    const cloud = deviceIdentity() !== null;
     if (INST.test && !cloud && !env('CC_BRAIN_PORT'))
       throw fail('A test instance cannot remove a computer from your real brain');
+    if (keepIn === true) return removeKeepingData(s, name, cloud);
     const before = JSON.stringify(s.devices);
     let listed: ReturnType<typeof Devices.removeDevice>;
     try {
@@ -3349,6 +3308,7 @@ const actions: Record<string, Action> = {
     const msg = replyError(r, true);
     if (r.status === 200) {
       keep();
+      updateJobs.forget(name);
       const rj = asObj(r.json);
       return {
         ok: true,
@@ -3360,10 +3320,9 @@ const actions: Record<string, Action> = {
     if (r.status === 404 && /no device called/.test(msg)) {
       if (!listed) throw fail(`There is no computer called "${name}"`, 404);
       keep();
-      return { ok: true, device: name, sessions: 0, memories: 0 }; // listed, but it never sent anything
+      return { ok: true, device: name, sessions: 0, memories: 0 };
     }
     if (r.status === 404) {
-      // a brain from before this feature: it can disconnect, not delete
       if (cloud) {
         const list = await brainCall('GET', '/api/devices').catch(() => []);
         const d = (deviceArray(list) ?? []).find((x) => x.name === name && has(x.id));
@@ -3383,10 +3342,9 @@ const actions: Record<string, Action> = {
     }
     throw fail(`The brain did not remove "${name}": ${msg}`, r.status === 409 ? 400 : 502);
   },
-  // guided fixes (lib/setup_fix.ts): open System Settings, a password prompt, or Terminal, on THIS Mac
   async setupFix({ id }) {
     const r = await SetupFix.runFix(asText(id), { app: Permissions.lastApp() });
-    Firewall.forget(); // a fix may have changed the firewall: the next check asks again
+    Firewall.forget();
     return r;
   },
   async setupMoveIn({ sid }) {
@@ -3397,11 +3355,9 @@ const actions: Record<string, Action> = {
     return { id, sid, name: args.name };
   },
   upload({ name, data }) {
-    // web panel and remote client: base64 image or document -> a file in the attachments folder
     const { path: file } = Attachments.saveUpload(ATTACH_DIR, { name, data } as Attachments.Upload);
     return { path: file };
   },
-  // web panel crash restore: the attached files of a saved draft that are still there
   attachmentsExist({ paths }) {
     return { paths: Attachments.existingAttachments(paths, ATTACH_DIR) };
   },
@@ -3409,21 +3365,15 @@ const actions: Record<string, Action> = {
     if (typeof code !== 'string' || code.length > 200000) throw new Error('Bad code');
     return { html: await highlight(code, asText(lang)) };
   },
-  // Take over a Claude Code or Codex session that runs in another terminal (VS Code etc.).
-  // The panel prepares a window and resumes the conversation as soon as the
-  // outside process has exited, so one conversation never runs in two places.
   async adopt({ sid, folder, pid, name, agent: agentIn }) {
     if (!isUuid(sid)) throw new Error('Bad session id');
-    if (agentIn !== undefined && agentIn !== null && agentIn !== '' && !AGENTS.has(asText(agentIn)))
-      throw new Error('Unknown agent');
+    if (!Agents.validChoice(agentIn)) throw new Error('Unknown agent');
     const agent = agentOf(agentIn);
-    if (agent === 'codex') {
-      requireCodex();
-      if (!has(Codex.rolloutFile(sid))) throw new Error(`No Codex conversation ${sid} in ~/.codex/sessions`);
-    }
-    if (agent === 'omp') {
-      requireOmp();
-      if (!has(Omp.sessionFile(sid))) throw new Error(`No oh-my-pi conversation ${sid} in ~/.omp/agent/sessions`);
+    const prov = Agents.provider(agent);
+    if (!prov.can.migrate) {
+      requireAgent(agent);
+      if (!has(prov.sessionFile(sid, asText(folder))))
+        throw new Error(`No ${prov.name} conversation ${sid} in ${prov.recordsDir}`);
     }
     if (typeof folder !== 'string' || !folder || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory())
       throw new Error('Folder not found');
@@ -3434,7 +3384,7 @@ const actions: Record<string, Action> = {
     if (s?.running === true) return { id: s.id, already: true };
     let id = s?.id;
     if (!has(id)) {
-      const info = agent === 'codex' ? Codex.info(sid) : agent === 'omp' ? Omp.info(sid) : transcriptInfo(folder, sid);
+      const info = prov.info(sid, folder);
       const label = (asText(name) || (info ? info.title : '') || path.basename(folder)).slice(0, 30);
       id = await createWindow({ name: label, folder, sid, run: false, agent });
     }
@@ -3453,8 +3403,6 @@ const actions: Record<string, Action> = {
     };
     return { scope: [...testScope.ids], until: testScope.until };
   },
-  // `folder`, `agent`: what the user chose for a NEW session (the phone's New task sheet). Used only
-  // when the request starts a new session; a request that goes to an existing session ignores them.
   route(args) {
     const { text: textIn, dry, attachments, folder, agent } = args;
     const text = withAttachments(textOrNull(textIn), attachments);
@@ -3465,7 +3413,7 @@ const actions: Record<string, Action> = {
       prefs.folder = folder;
     }
     if (agent !== undefined && agent !== null && agent !== '') {
-      if (typeof agent !== 'string' || !AGENTS.has(agent)) throw new Error('Unknown agent');
+      if (!Agents.isAgent(agent)) throw new Error('Unknown agent');
       requireAgent(agent);
       prefs.agent = agent;
     }
@@ -3476,7 +3424,7 @@ const actions: Record<string, Action> = {
     if (!r) throw new Error('Request not found');
     let id = asText(target);
     if (!id) {
-      const folder = asText(folderIn) || defaultFolder(); // "New session" without a folder choice
+      const folder = asText(folderIn) || defaultFolder();
       if (!fs.existsSync(folder)) throw new Error('Folder not found');
       requireAgent(agent);
       id = await createWindow({
@@ -3493,11 +3441,8 @@ const actions: Record<string, Action> = {
     await deliver(id, r.task ?? r.text, r.id);
     return { id };
   },
-  // A Claude Code command from the Ask box ("/compact", "/code-review high"). The user chose where it
-  // runs: `target` (a session) or a new session in `folder` (none = the default folder). It never
-  // goes through the router and gets no background text: the session must get the command as typed.
   async command({ text: textIn, target, folder: folderIn, attachments }) {
-    const text = withAttachments(textOrNull(textIn), attachments); // files become arguments of the command
+    const text = withAttachments(textOrNull(textIn), attachments);
     const keys = Commands.typed(text);
     const cmd = Commands.parse(text);
     if (keys === null || cmd === null) throw new Error('Not a command. A command starts with /name');
@@ -3508,13 +3453,14 @@ const actions: Record<string, Action> = {
     if (id) {
       const s = snapshot.sessions.find((x) => x.id === id);
       if (!s) throw new Error('No such session');
-      if (agentOf(s.agent) !== 'claude')
-        throw new Error(`Claude Code commands do not run in a ${AGENT_LABEL[agentOf(s.agent)]} session`);
+      if (!Agents.provider(s.agent).can.commands)
+        throw new Error(`Claude Code commands do not run in a ${agentLabel(s.agent)} session`);
       name = s.name;
     } else {
       folder = asText(folderIn) || defaultFolder();
       if (!isDir(folder)) throw new Error('Folder not found');
-      id = await createWindow({ name: taskName('', `/${cmd.name}`), folder, sid: '', run: true, agent: 'claude' });
+      const agent = Agents.providers().find((p) => p.can.commands)?.id ?? Agents.defaultProvider().id;
+      id = await createWindow({ name: taskName('', `/${cmd.name}`), folder, sid: '', run: true, agent });
       await poll();
     }
     const rid = nextRouteId();
@@ -3523,15 +3469,26 @@ const actions: Record<string, Action> = {
     await deliver(id, keys, rid);
     return { routeId: rid, id };
   },
-  // Queue a message for a session: sent when Claude there is ready (e.g. after the
-  // folder-trust prompt). Used by cross-device handoff (brain/handoff.py --run panel).
-  // `attachments`: files a remote client uploaded first (only files in the attachments folder).
   async queue({ id, text: textIn, attachments }) {
     const text = withAttachments(textOrNull(textIn), attachments, { onlyIn: ATTACH_DIR });
     if (!text) throw new Error('Empty message');
     await poll();
-    await deliver(asText(id), text, null);
-    return {};
+    const files = Attachments.attachmentPaths(attachments, { onlyIn: ATTACH_DIR });
+    const qid = await deliver(asText(id), text, null, { sent: asText(textIn), files });
+    return { qid };
+  },
+  unqueue({ id: idIn, qid }) {
+    const id = asText(idIn);
+    const queue = pending.get(id) ?? [];
+    const q = Queue.unqueue(queue, asText(qid), typingInto.has(id));
+    if (!queue.length) pending.delete(id);
+    if (q.routeId !== null) {
+      routes = routes.filter((x) => x.id !== q.routeId);
+      saveRoutes();
+      snapshot.routes = routes.slice(0, 30);
+      broadcast();
+    }
+    return { text: q.sent ?? q.text, attachments: q.files ?? [] };
   },
   dismissRoute({ routeId }) {
     routes = routes.filter((x) => x.id !== routeId);
@@ -3541,7 +3498,6 @@ const actions: Record<string, Action> = {
     return {};
   },
   new(body) {
-    // a session on a helper computer is started by the request router (routeNew), which knows who asks
     const device = asText(body['device']);
     if (device && device !== LOCAL_DEVICE)
       throw new Error('A session on another computer can be started only from this Mac’s own Thoth');
@@ -3553,7 +3509,8 @@ const actions: Record<string, Action> = {
     if (s.running) return {};
     if (s.state === 'elsewhere' && (await migrateHere(s.id, s.sid))) return {};
     await tmux(['send-keys', '-t', s.id, 'C-l']);
-    await startAgent(s.id, isUuid(s.sid) ? s.sid : '', s.agent);
+    const blocked = await startAgent(s.id, isUuid(s.sid) ? s.sid : '', s.agent);
+    if (blocked) throw new Error(blocked);
     return {};
   },
   async interrupt({ id }) {
@@ -3563,90 +3520,119 @@ const actions: Record<string, Action> = {
   async choose({ id, n }) {
     const s = await findSession(id);
     if (!s || !s.options.length) throw new Error('No choice is waiting');
-    const screen = (await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? '';
-    const cur = screenOf(s.agent).parse(screen).selected ?? 0;
     const target = Number(n);
     if (!s.options.some((o) => o.n === target)) throw new Error('Bad option');
-    // positions in the list (Codex numbers its options; Claude's are 1..n already)
-    const pos = (k: number): number => s.options.findIndex((o) => o.n === k) + 1;
-    const delta = pos(target) - (cur > 0 ? Math.max(1, pos(cur)) : 1);
-    const key = delta > 0 ? 'Down' : 'Up';
-    for (let i = 0; i < Math.abs(delta); i++) {
-      await tmux(['send-keys', '-t', s.id, key]);
-      await sleep(40);
-    }
-    // omp ignores an Enter that comes right after its menu appears (under 0.3 s, so a typed-ahead
-    // Enter cannot approve a tool; arrows are not held back): wait until the menu a poll first saw
-    // is old enough. One Enter only: a second one could approve a new, unseen menu that looks the same.
-    if (agentOf(s.agent) === 'omp') {
-      const seen = menuSince.get(s.id);
-      const age = seen?.key === menuKey(s) ? Date.now() - seen.at : 0;
-      await sleep(Math.max(0, OMP_MENU_GUARD_MS - age));
-    }
-    await tmux(['send-keys', '-t', s.id, 'Enter']);
-    // the next menu gets its full wait even when it looks the same as this one
-    menuSince.delete(s.id);
-    pollSoon(300);
+    if (Choose.tooSoonAfterEnter(lastEnterAt.get(s.id), Date.now()))
+      throw new Error('A choice was just sent to this session. Look at its menu again, then choose.');
+    const { parse } = screenOf(s.agent);
+    const readMenu = async (): Promise<Choose.MenuRead | null> => {
+      const p = parse((await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? '');
+      return p.options.length ? { selected: p.selected ?? -1, menu: menuKey(p), ns: p.options.map((o) => o.n) } : null;
+    };
+    const first = await readMenu();
+    if (!first) throw new Error('No choice is waiting');
+    const seen = menuSince.get(s.id);
+    const guard = Agents.provider(s.agent).input.menuGuardMs;
+    const enterAt = guard > 0 ? (seen?.key === first.menu ? seen.at : Date.now()) + guard : 0;
+    if (Choose.tooSoonAfterEnter(lastEnterAt.get(s.id), Date.now()))
+      throw new Error('A choice was just sent to this session. Look at its menu again, then choose.');
+    choosing.get(s.id)?.cancel();
+    const startedAt = Date.now();
+    const lastArrow = lastArrowAt.get(s.id) ?? -Infinity;
+    const recentArrow = Date.now() - lastArrow < 2000 ? lastArrow : -Infinity;
+    const job = Choose.start(
+      {
+        read: readMenu,
+        send: async (key, count, alive) => {
+          for (let i = 0; i < count && alive(); i++) {
+            if (i > 0) await sleep(40);
+            if (!alive()) break;
+            const mark = key === 'Enter' ? lastEnterAt : lastArrowAt;
+            mark.set(s.id, Date.now());
+            await tmux(['send-keys', '-t', s.id, key]);
+            mark.set(s.id, Date.now());
+          }
+        },
+        now: () => Date.now(),
+        later: (fn, ms) => {
+          setTimeout(() => void fn(), ms);
+        },
+        enterTaken: () => (lastEnterAt.get(s.id) ?? -Infinity) >= startedAt,
+      },
+      Choose.newJob(target, first, Date.now(), enterAt, recentArrow),
+      (r) => {
+        if (choosing.get(s.id) === job) choosing.delete(s.id);
+        if (r.chosen) {
+          menuSince.delete(s.id);
+          pollSoon(300);
+        } else if (r.why !== 'cancelled') console.log(`choose ${s.id} option ${String(target)}: ${r.why}`);
+      },
+    );
+    choosing.set(s.id, job);
+    await job.first;
     return {};
   },
   async send({ id: idIn, text, attachments }) {
     const id = asText(idIn);
     const full = withAttachments(textOrNull(text), attachments);
     if (!full) throw new Error('Empty message');
-    // the chat shows the message now, not when Claude writes it to the transcript (after its prompt hooks)
     const shown =
       asText(text).trim() ||
       (Array.isArray(attachments) ? attachments : []).map((p) => path.basename(asText(p))).join(' ');
-    // Claude is still starting (no SessionStart yet, e.g. right after the folder-trust prompt): keys
-    // typed now are lost, so the message waits in the queue and is typed once Claude is ready
     const target = snapshot.sessions.find((x) => x.id === id);
     const mode = HookState.sendMode(startGate, id, target?.state ?? '');
     if (mode === 'queue') {
-      await deliver(id, full, null);
-      return { queued: true };
+      const files = (Array.isArray(attachments) ? attachments : []).map((p) => asText(p));
+      const qid = await deliver(id, full, null, { sent: asText(text), files });
+      return { queued: true, qid };
     }
     if (mode === 'refuse')
       throw new Error('Claude has not started in this window yet (no input box). Try again when it shows Ready.');
-    const echo: Echo = { text: shown, at: Date.now(), phase: 'sending' };
-    echoes.set(id, [...(echoes.get(id) ?? []), echo]);
-    // the box holds unsent text ("Not sent: …" in the panels): the owner's message replaces it
-    // (the owner's answer, PR #158)
+    const echo = echoes.add(id, {
+      text: shown,
+      at: Date.now(),
+      sent: asText(text),
+      files: (Array.isArray(attachments) ? attachments : []).map((p) => asText(p)),
+    });
     if (target && Asks.holdsDraft(target)) await tmux(['send-keys', '-t', id, 'C-u']);
     typingInto.add(id);
-    const typed = await typeText(id, full.replace(/\r?\n/g, ' '), agentOf(target?.agent)).finally(() =>
-      typingInto.delete(id),
-    );
-    if (typed === null)
-      echoes.set(
-        id,
-        (echoes.get(id) ?? []).filter((x) => x !== echo),
-      );
+    const typed = await echoes
+      .typing(id, echo, () => typeText(id, full, agentOf(target?.agent)))
+      .finally(() => typingInto.delete(id));
     HookState.checkTyped(typed);
-    if (agentOf(target?.agent) === 'omp') await ompAfterPaste(id, full);
+    await afterPaste(id, full, target?.agent);
     await sleep(80);
     await tmux(['send-keys', '-t', id, 'Enter']);
+    return {};
+  },
+  async resend({ id: idIn, echo }) {
+    const id = asText(idIn);
+    await echoes.resend(id, asText(echo), (text, files) =>
+      Promise.resolve(actions['send']?.({ id, text, attachments: files })),
+    );
+    return {};
+  },
+  discardEcho({ id, echo }) {
+    echoes.discard(asText(id), asText(echo));
     return {};
   },
   async rename({ id: idIn, name }) {
     const id = asText(idIn);
     if (typeof name !== 'string' || !name.trim()) throw new Error('Empty name');
-    const n = name.trim().slice(0, 30);
-    // @label is the user's name; it survives programs that rename tmux windows
+    const n = Array.from(name.trim()).slice(0, 30).join('');
     await tmux(['set-option', '-w', '-t', id, '@label', n]);
     await tmux(['rename-window', '-t', id, n]);
     return {};
   },
-  // AI tidy (lib/tidy.ts): which sessions to close. Only a suggestion; the app ticks them in select mode.
-  async tidy({ keep }) {
-    await poll();
-    const list = snapshot.sessions;
-    if (!list.length) return { sessions: [] };
-    const answer = await Tidy.runTidy(list);
-    return { sessions: Tidy.normalize(answer, list, Array.isArray(keep) ? keep.map((k) => asText(k)) : []) };
+  tidyStart({ keep }) {
+    const keepIds = Array.isArray(keep) ? keep.map((k) => asText(k)) : [];
+    return { id: tidyJobs.start(keepIds) };
+  },
+  tidyCancel({ id }) {
+    return { cancelled: tidyJobs.cancel(asText(id)) };
   },
   async close({ id: idIn }) {
     const id = asText(idIn);
-    // a preparing row of a new session from the main panel (lib/remote_new.ts): cancel it
     const request = RemoteNew.requestOfRow(id);
     if (request) {
       newJobs.cancel(request);
@@ -3656,8 +3642,7 @@ const actions: Record<string, Action> = {
     if (s?.running === true) {
       await tmux(['send-keys', '-t', id, 'Escape']);
       await sleep(150);
-      await tmux(['send-keys', '-t', id, '-l', '--', s.agent === 'codex' ? '/quit' : '/exit']);
-      // Codex opens its command list first; an Enter sent at once is lost (a test run)
+      await tmux(['send-keys', '-t', id, '-l', '--', Agents.provider(s.agent).input.exitCommand]);
       await sleep(600);
       await tmux(['send-keys', '-t', id, 'Enter']);
       for (let i = 0; i < 25; i++) {
@@ -3666,8 +3651,6 @@ const actions: Record<string, Action> = {
         if (SHELLS.has(cmd)) break;
       }
     }
-    // the last window: keep the session with a 'home' shell, so closing every session does not
-    // end the tmux session (a missing session is rebuilt from windows.json as after a crash)
     if (Restore.isLastWindow(await tmux(['list-windows', '-t', S, '-F', '#{window_id}']), id)) {
       await tmux(['new-window', '-d', '-t', `${S}:`, '-n', 'home', '-c', HOME]);
     }
@@ -3675,30 +3658,24 @@ const actions: Record<string, Action> = {
     return {};
   },
   async pickFolder() {
+    const cmd = Desktop.pickFolderCommand();
+    if (cmd === null) return { folder: '' };
     const out = await new Promise<string>((r) => {
-      execFile(
-        'osascript',
-        ['-e', 'POSIX path of (choose folder with prompt "Choose a project folder for Claude Code")'],
-        (e, o) => {
-          r(e ? '' : o);
-        },
-      );
+      execFile(cmd[0], cmd[1], { encoding: 'utf8', windowsHide: true }, (e, o) => {
+        r(e ? '' : o);
+      });
     });
-    return { folder: out.trim().replace(/\/$/, '') };
+    return { folder: Desktop.pickedFolder(out) };
   },
   reveal({ folder, app }) {
     if (typeof folder !== 'string' || !fs.existsSync(folder)) throw new Error('Folder not found');
-    // only a folder of a session on this Mac: `open` launches an app or script it is given, and a
-    // helper computer's session (lib/peer.ts) names folders of another computer
     if (!snapshot.sessions.some((s) => s.folder === folder) || !fs.statSync(folder).isDirectory())
-      throw new Error('Not a folder of a session on this Mac');
-    const args = app === 'code' ? ['-a', 'Visual Studio Code', folder] : [folder];
-    execFile('open', args);
+      throw new Error('Not a folder of a session on this computer');
+    Desktop.launch(Desktop.revealCommand(folder, app));
     return {};
   },
 };
 
-// ---------- http ----------
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript',
@@ -3722,10 +3699,8 @@ const STATIC: Record<string, string> = {
   '/vendor/mermaid.js': 'node_modules/mermaid/dist/mermaid.min.js',
 };
 const STATIC_DIRS: Record<string, string> = { '/vendor/fonts/': 'node_modules/katex/dist/fonts/' };
+const staticTags = new StaticCache.Tags();
 
-// The web UI is TypeScript (public/*.ts). A request for /x.js gets public/x.ts with its types
-// stripped (node:module stripTypeScriptTypes, the same stripping Node does for the server's own
-// files): no build step and no build output. Cached until the file changes.
 const browserCode = new Map<string, { mtime: number; code: string }>();
 function browserScript(tsFile: string): string {
   const mtime = fs.statSync(tsFile).mtimeMs;
@@ -3736,36 +3711,37 @@ function browserScript(tsFile: string): string {
   return code;
 }
 
-// chat items for one session, read from its transcript
-type Chat = ReturnType<typeof Codex.chat>;
-type ChatFile = InstanceType<typeof TranscriptFile> & { out?: Chat };
-const chatCache = new Map<string, ChatFile>();
+type Chat = SessionChat;
+const transcriptReads = new TranscriptReads(2);
+async function sendRead(res: http.ServerResponse, read: Promise<unknown> | null): Promise<void> {
+  if (read === null) {
+    sendJson(res, 503, { error: 'Busy reading other transcripts; try again' });
+    return;
+  }
+  let v: unknown;
+  try {
+    v = await read;
+  } catch {
+    sendJson(res, 500, { error: 'Could not read the transcript' });
+    return;
+  }
+  sendJson(res, 200, v);
+}
+
+function transcriptFileOf(win: string): string | null {
+  const s = snapshot.sessions.find((x) => x.id === win);
+  if (!s || !isUuid(s.sid)) return null;
+  const p = Agents.provider(s.agent);
+  return p.can.transcript ? p.sessionFile(s.sid, s.folder) : null;
+}
+
 function chatFor(win: string): Chat | null {
   const s = snapshot.sessions.find((x) => x.id === win);
   if (!s) return null;
   if (!isUuid(s.sid)) return { sid: '', mtime: 0, items: [] };
-  if (s.agent === 'codex') return Codex.chat(s.sid);
-  if (s.agent === 'omp') return Omp.chat(s.sid);
-  const file = path.join(PROJECTS, slugOf(s.folder), s.sid + '.jsonl');
-  // the file is read as it grows: a change costs the new lines only (lib/chat.ts TranscriptFile)
-  let t = chatCache.get(file);
-  if (!t) {
-    t = new TranscriptFile(file, { limit: 300 });
-    chatCache.set(file, t);
-  }
-  let r: ReturnType<ChatFile['read']>;
-  try {
-    r = t.read();
-  } catch {
-    chatCache.delete(file);
-    return { sid: s.sid, mtime: 0, items: [] };
-  }
-  if (t.out?.items !== r.items) t.out = { sid: s.sid, mtime: r.mtime, items: r.items };
-  return t.out;
+  return Agents.provider(s.agent).chat(s.sid, s.folder);
 }
 
-// the phone's chat revisions per transcript (GET /api/chat?media=1&rev=); the 50 used last
-/** A chat item as the phone gets it (lib/media.ts phoneView): every item keeps its id. */
 type PhoneItem = Record<string, unknown> & { id: string };
 const chatRevisions = new Map<string, ChatRevisions<PhoneItem>>();
 function revisionsFor(sid: string): ChatRevisions<PhoneItem> {
@@ -3780,9 +3756,9 @@ function revisionsFor(sid: string): ChatRevisions<PhoneItem> {
   return r;
 }
 
-// the phone's view of a chat (lib/media.ts): images by id, file cards, tool details; cached per items array
 type PhoneView = ReturnType<typeof Media.phoneView>;
 const phoneViews = new WeakMap<object, PhoneView>();
+const olderPages = new PhonePages.OlderPages();
 function phoneViewFor(c: Chat): PhoneView {
   let v = phoneViews.get(c.items);
   if (!v) {
@@ -3791,15 +3767,12 @@ function phoneViewFor(c: Chat): PhoneView {
   }
   return v;
 }
-// headers for a served file or image: never run as a page on this server's origin (an HTML or SVG
-// file that Claude wrote could otherwise call the panel's actions)
 const SAFE_FILE_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Content-Security-Policy': "sandbox; default-src 'none'",
 };
 const SAFE_IMAGE_MIME = /^image\/(png|jpeg|gif|webp|heic|heif)$/;
 
-/** Copies the open file `fd` to a private temp file and calls fn(copy); the copy is removed after. */
 async function withCopy<T>(fd: number, ext: string, fn: (copy: string) => Promise<T>): Promise<T> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccfile-'));
   const copy = path.join(dir, 'f.' + ext);
@@ -3841,23 +3814,167 @@ function sendEmpty(res: http.ServerResponse, code: number): void {
   res.writeHead(code);
   res.end();
 }
-/** The JSON error answer of a failed action. */
 function errorReply(e: unknown): { error: string; problem?: unknown } {
   const extra = e instanceof Error && 'extra' in e ? e.extra : undefined;
   return { error: errMsg(e), ...(extra !== undefined && extra !== null ? { problem: extra } : {}) };
 }
 const LOCAL_ADDRESS = /^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/;
 const fromThisMac = (req: http.IncomingMessage): boolean => LOCAL_ADDRESS.test(req.socket.remoteAddress ?? '');
-/** Requests that came in through a remote listener or the relay (a remote client). */
 const viaRemote = new WeakSet<http.IncomingMessage>();
-/** The args of an action request from this Mac's own app or page (not through the relay): the
- * router may start a session on a helper only for these (NewSessionPrefs.ownApp). */
 const ownAppArgs = new WeakSet<object>();
 
+const confirms = new LocalAuth.Confirmations();
+let authKey = LocalAuth.adopt(INST.home, '', process.platform);
+function heldKey(): string {
+  authKey = LocalAuth.adopt(INST.home, authKey, process.platform);
+  return authKey;
+}
+const appSockets = new Set<WebSocket>();
+const localPages = new Set<WebSocket>();
+let helloReady: boolean | null = process.platform === 'win32' ? null : false;
+let helloBusy = '';
+let helloMisses = 0;
+let helloKey = '';
+const PAGE_KEY = crypto.randomBytes(16).toString('hex');
+if (process.platform === 'win32') {
+  const check = (): void => {
+    void WinHello.helloSupported().then((ok) => {
+      const s = WinHello.checkStep(helloReady, helloMisses, ok);
+      helloMisses = s.misses;
+      setTimeout(check, s.nextMs).unref();
+      if (s.ready === helloReady) return;
+      helloReady = s.ready;
+      broadcast();
+    });
+  };
+  check();
+}
+const confirmPrompt = (): string => (process.platform === 'win32' && helloReady === true ? LocalAuth.PROMPT_HELLO : '');
+const appOpen = (): boolean => (process.platform === 'win32' ? localPages.size > 0 : appSockets.size > 0);
+const deviceNames = new Map<string, string>();
+const canConfirmHere = (): boolean => LocalAuth.canConfirm(process.platform, heldKey(), helloReady);
+const confirmBlock = (): string => LocalAuth.blockText(process.platform, heldKey(), helloReady);
+const askedBy = (req: http.IncomingMessage): LocalAuth.Pending['from'] =>
+  req.headers['x-thoth-client'] === 'app' ? 'app' : 'api';
+function whoOf(name: string, args: Record<string, unknown>): string {
+  if (name !== 'setupCloudDevice') return '';
+  const id = asText(args['id']);
+  return joins.find((j) => j.id === id)?.name ?? deviceNames.get(id) ?? '';
+}
+function holdGuarded(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  name: string,
+  args: Record<string, unknown>,
+): boolean {
+  const g = guardFor(name, args);
+  if (!g) return false;
+  const r = LocalAuth.hold(confirms, name, args, g, {
+    block: confirmBlock(),
+    appOpen: appOpen(),
+    from: askedBy(req),
+    now: Date.now(),
+    prompt: confirmPrompt(),
+  });
+  if (!r) return false;
+  if (r.held) {
+    broadcast();
+    setTimeout(broadcast, LocalAuth.PENDING_MS + 1000).unref();
+  }
+  sendJson(res, r.status, r.json);
+  return true;
+}
+function guardFor(name: string, args: Record<string, unknown>): LocalAuth.Guard | null {
+  if (name === 'setupDevices') return LocalAuth.devicesGuard(setupState().devices, args['devices']);
+  if (name === 'setupCloudConnect') {
+    const p = Setup.joinLink(args['link'], leftHub());
+    return LocalAuth.guardOf(name, p ? { link: `ccbrain://${p.host}/#code=${p.code}` } : args);
+  }
+  if (name === 'leaveBrain') return { label: `leave the cloud brain at “${cloudDevice()?.hub ?? ''}”` };
+  if (name === 'setupBrain' && cloudDevice())
+    return { label: `disconnect this computer from the cloud brain at “${cloudDevice()?.hub ?? ''}”` };
+  return LocalAuth.guardOf(name, args, whoOf(name, args));
+}
+async function localAuthCall(name: string, args: Record<string, unknown>): Promise<LocalAuth.Reply> {
+  const now = Date.now();
+  const id = asText(args['id']);
+  if (name === 'localAuthStatus') return { status: 200, json: confirms.status(id, asText(args['token']), now) };
+  if (name === 'localAuthCancel') {
+    const ok = confirms.cancel(id, now);
+    if (ok) broadcast();
+    return { status: 200, json: { ok } };
+  }
+  if (name === 'localAuthPrompt') return await helloPrompt(id, asText(args['token']), asText(args['pageKey']));
+  const refused = LocalAuth.signedConfirmBlock(process.platform);
+  if (refused) return { status: 403, json: { error: refused } };
+  return await confirmSigned(id, heldKey(), asText(args['signature']), now);
+}
+async function confirmSigned(id: string, key: string, signature: string, now: number): Promise<LocalAuth.Reply> {
+  const run = async (p: LocalAuth.Pending): Promise<unknown> => {
+    const action = Object.hasOwn(actions, p.name) ? actions[p.name] : undefined;
+    if (!action) throw fail('Unknown action');
+    if (p.name === 'setupDevices' && guardFor(p.name, p.args)?.label !== p.label)
+      throw fail('The list of computers changed since you confirmed. Try again', 409);
+    broadcast();
+    return await action(p.args);
+  };
+  try {
+    return await LocalAuth.confirm(confirms, key, id, signature, run, now);
+  } finally {
+    pollSoon(200);
+    broadcast();
+  }
+}
+async function helloPrompt(id: string, token: string, pageKey: string): Promise<LocalAuth.Reply> {
+  return await WinHello.helloPrompt(id, token, {
+    block:
+      confirmPrompt() === LocalAuth.PROMPT_HELLO
+        ? ''
+        : LocalAuth.blockText(process.platform, heldKey(), helloReady) || 'Only on Windows',
+    fromPage: pageKey.length === PAGE_KEY.length && crypto.timingSafeEqual(Buffer.from(pageKey), Buffer.from(PAGE_KEY)),
+    held: () => helloKey,
+    pin: (k) => {
+      helloKey ||= k;
+    },
+    now: Date.now,
+    waiting: (x) => confirms.get(x, Date.now()),
+    busy: () => helloBusy,
+    setBusy: (x) => {
+      helloBusy = x;
+      broadcast();
+    },
+    sign: (p) =>
+      WinHello.helloSign({
+        account: WinHello.helloAccount(INST.home),
+        message: LocalAuth.signedText(p.id, p.name),
+        label: p.label,
+        timeoutMs: p.expires - Date.now(),
+      }),
+    cancel: (x) => {
+      confirms.cancel(x, Date.now());
+    },
+    confirm: (x, key, signature) => confirmSigned(x, key, signature, Date.now()),
+  });
+}
+
 async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  const url = new URL(req.url ?? '/', `http://${HOST}:${String(PORT)}`);
-  // Central brain (brain.json's cloud URL, else brain/brain.py on 127.0.0.1:7879): sessions from every device.
-  // Read-only proxy so the app talks to one port. GET /api/brain/<x> -> /api/<x>; POST /api/brain/sync.
+  Perf.traceRequest(req, res, { stats: perfStats, log: perfLog }, viaRemote.has(req) ? 'remote' : 'local');
+  const served = serveRequest(req, res).catch((error: unknown) => {
+    console.log(
+      `request failed: ${req.method ?? ''} ${Perf.endpointName(req.method ?? 'GET', requestPath(req))}: ${errMsg(error)}`,
+    );
+    answerFailure(res, 500);
+  });
+  Perf.unmark();
+  await served;
+}
+const requestPath = (req: http.IncomingMessage): string => requestUrl(req.url, 'http://x')?.pathname ?? '(bad-url)';
+async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const url = requestUrl(req.url, `http://${HOST}:${String(PORT)}`);
+  if (url === null) {
+    answerFailure(res, 400);
+    return;
+  }
   if (url.pathname.startsWith('/api/brain/')) {
     const origin = req.headers.origin;
     if (req.method === 'POST' && has(origin) && !ORIGINS.has(origin)) {
@@ -3874,8 +3991,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       sendJson(res, 405, { error: 'Method not allowed' });
       return;
     }
-    // the brain's tokens stay on this machine; the server adds them for the app (local brain: the
-    // write token on POSTs; cloud brain: the owner token on every call, see brainOptions)
     const target = brainTarget();
     const { request, opts } = brainOptions(target, req.method ?? 'GET', `/api/${sub}${url.search}`, 60000);
     const preq = request(opts, (pres) => {
@@ -3886,7 +4001,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       sendJson(res, 503, {
         error: target.cloud
           ? `Your cloud brain at ${target.url.host} does not answer.`
-          : 'Central brain is not running. Start it: python3 brain/brain.py serve',
+          : `Central brain is not running. Start it: ${python().display} brain/brain.py serve`,
       });
     });
     preq.on('timeout', () => preq.destroy());
@@ -3898,7 +4013,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       });
       req.on('end', () => {
         if (sub === 'handoff') {
-          // tell the brain which panel to open the session in (this server)
           try {
             const j = asObj(JSON.parse(body || '{}')) ?? {};
             j['panel_url'] = `http://${HOST}:${String(PORT)}`;
@@ -3914,7 +4028,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     preq.end();
     return;
   }
-  // Claude Code hooks of the panel's sessions (lib/claude_args.ts stateHooks): only from this Mac
   if (req.method === 'POST' && url.pathname === '/api/hook') {
     if (!fromThisMac(req) || has(req.headers.origin)) {
       sendJson(res, 403, { error: 'Local hooks only' });
@@ -3940,7 +4053,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     });
     return;
   }
-  // a new session from the owner's main panel (lib/remote_new.ts): its own size limit and checks
   if (req.method === 'POST' && url.pathname === '/api/peerNew') {
     await handlePeerNew(req, res);
     return;
@@ -3949,12 +4061,10 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     await handlePeerCancel(req, res);
     return;
   }
-  // an update of this helper from the owner's main panel (lib/self_update.ts)
   if (req.method === 'POST' && url.pathname === '/api/peerUpdate') {
     await handlePeerUpdate(req, res);
     return;
   }
-  // a helper session's result for the owner's main panel (lib/fetch_result.ts)
   if (url.pathname.startsWith('/api/peerFetch')) {
     await handlePeerFetch(req, res, url);
     return;
@@ -3966,7 +4076,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       return;
     }
     let body = '';
-    // an upload carries a file (base64, up to 20 MB); every other action is small
     const max = url.pathname === '/api/upload' ? Attachments.MAX_UPLOAD_BODY + 4096 : 1e6;
     let tooLarge = false;
     req.on('data', (c: Buffer) => {
@@ -3985,12 +4094,33 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       void (async () => {
         if (tooLarge) return;
         const name = url.pathname.slice(5);
-        // "Fetch result" of a helper session: only from this Mac's own app or page
-        // "Update <device>": only from this Mac's own app or page (lib/self_update.ts)
-        if (name === 'updateHelper') {
+        if (name === 'updateHelper' || name === 'updateAll') {
           try {
             const args = asObj(body ? JSON.parse(body) : {}) ?? {};
-            sendJson(res, 200, updateAction(args, req));
+            sendJson(res, 200, name === 'updateAll' ? updateAllAction(req) : updateAction(args, req));
+          } catch (e) {
+            sendJson(res, 400, errorReply(e));
+          }
+          return;
+        }
+        if (LocalAuth.CALLS.has(name)) {
+          if (viaRemote.has(req) || !fromThisMac(req)) {
+            sendJson(res, 403, { error: 'This runs only on the computer itself' });
+            return;
+          }
+          try {
+            const r = await localAuthCall(name, asObj(body ? JSON.parse(body) : {}) ?? {});
+            sendJson(res, r.status, r.json);
+          } catch (e) {
+            sendJson(res, 400, errorReply(e));
+          }
+          return;
+        }
+        if (name === 'perfReport') {
+          try {
+            sendJson(res, 200, {
+              taken: Perf.takeReport(body ? JSON.parse(body) : {}, { stats: clientStats, log: perfLog }),
+            });
           } catch (e) {
             sendJson(res, 400, errorReply(e));
           }
@@ -4010,22 +4140,23 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           sendJson(res, 404, { error: 'Unknown action' });
           return;
         }
-        // fixes act on this Mac's screen (System Settings, password prompt): only for a request from this Mac
         if (name === 'setupFix' && !fromThisMac(req)) {
           sendJson(res, 403, { error: 'Fixes run only from this computer' });
           return;
         }
-        // the pairing secrets and the remote access switch are only for this Mac's own app or page:
-        // never for a request that came in through a remote listener or the relay (viaRemote)
         if (LOCAL_ONLY.has(name) && (viaRemote.has(req) || !fromThisMac(req))) {
           sendJson(res, 403, { error: 'Pairing runs only on this computer' });
+          return;
+        }
+        if (RemoteNew.ownerOnlyAction(name) && viaRemote.has(req)) {
+          sendJson(res, 403, { error: 'This runs only on the computer itself' });
           return;
         }
         try {
           const parsed: unknown = body ? JSON.parse(body) : {};
           const args = asObj(parsed) ?? {};
           if (fromThisMac(req) && !viaRemote.has(req)) ownAppArgs.add(args);
-          // a new session on a helper computer: only from this Mac's own app or page (routeNew)
+          if (holdGuarded(req, res, name, args)) return;
           if (name === 'new') {
             const device = asText(args['device']);
             const where = RemoteNew.routeNew({
@@ -4039,20 +4170,51 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
               sendJson(res, 200, startRemoteNew(args));
               return;
             }
+            const result = await Once.newRequest(newOnce, args, async (a) => (await action(a)) ?? {});
+            pollSoon(200);
+            sendJson(res, 200, Once.newReply(result));
+            return;
           }
-          // closing a preparing row the helper does not have yet: cancelled here
+          const tidyRoute = PeerTidy.route(name, args, {
+            localDevice: LOCAL_DEVICE,
+            fromOwnComputer: () => fromOwnComputer(req),
+          });
+          if (!tidyRoute.here) {
+            const r =
+              'forward' in tidyRoute
+                ? await forwardToPeer(tidyRoute.forward)
+                : { status: tidyRoute.status, json: { error: tidyRoute.error } };
+            sendJson(res, r.status, r.json);
+            return;
+          }
+          if (Peer.isRemoteId(args['id']) && fromOwnComputer(req)) {
+            sendJson(res, 400, { error: 'No such session' });
+            return;
+          }
           if (name === 'close' && cancelRemoteNew(asText(args['id']))) {
             sendJson(res, 200, {});
             return;
           }
-          // a session on a helper computer (lib/peer.ts): the action goes to that computer
           if (Peer.isRemoteId(args['id'])) {
             const r = await peerAction(name, args);
             sendJson(res, r.status, r.json);
             return;
           }
-          const result = await action(args);
-          pollSoon(200);
+          const refused = await WindowTarget.checkTarget(
+            name,
+            args['id'],
+            () => new Set(snapshot.sessions.map((x) => x.id)),
+            poll,
+          );
+          if (refused !== null) {
+            sendJson(res, 400, { error: refused });
+            return;
+          }
+          const result =
+            name === 'queue'
+              ? await Once.queueRequest(queueOnce, args, async (a) => (await action(a)) ?? {})
+              : await action(args);
+          if (PollGate.pollAfterAction(name)) pollSoon(200);
           sendJson(res, 200, result ?? {});
         } catch (e) {
           sendJson(res, 400, errorReply(e));
@@ -4065,6 +4227,15 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     sendJson(res, 200, history(url.searchParams.get('folder') ?? ''));
     return;
   }
+  if (url.pathname === '/api/peerLinks') {
+    if (!Peer.mayListLinks({ viaRemote: viaRemote.has(req) })) {
+      sendJson(res, 403, { error: 'Only a paired phone can read the links of your other computers' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    sendJson(res, 200, Peer.linksAnswer(peerSet.links(), peerFetch.synced));
+    return;
+  }
   if (url.pathname === '/api/folders') {
     sendJson(res, 200, recentFolders());
     return;
@@ -4073,11 +4244,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     sendJson(res, 200, agentsView());
     return;
   }
-  // the Ask box's command list: Claude Code's commands for a new session (the default folder) and
-  // for the folders of the open Claude sessions (lib/commands.ts)
   if (url.pathname === '/api/commands') {
     const folders = snapshot.sessions
-      .filter((s) => agentOf(s.agent) === 'claude' && isDir(s.folder))
+      .filter((s) => Agents.provider(s.agent).can.commands && isDir(s.folder))
       .map((s) => s.folder);
     try {
       sendJson(res, 200, { commands: await commandLists.list(defaultFolder(), folders) });
@@ -4087,15 +4256,38 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (url.pathname === '/api/state') {
-    sendJson(res, 200, stateOut());
+    sendJson(res, 200, fromOwnComputer(req) ? peerStateOut() : stateOut());
     return;
   }
   if (url.pathname === '/api/peers') {
     sendJson(res, 200, { peers: peersView() });
     return;
   }
+  if (url.pathname === '/api/perf') {
+    sendJson(res, 200, {
+      since: perfSince,
+      pushes: { total: pushWatch.total, same: pushWatch.same },
+      stats: perfStats.view(),
+      clients: clientStats.view(),
+      recent: perfLog.recent(Number(url.searchParams.get('limit') ?? '200') || 200),
+    });
+    return;
+  }
   if (url.pathname === '/api/setup') {
     sendJson(res, 200, await setupView());
+    return;
+  }
+  if (url.pathname === '/api/settings') {
+    const computerAgents = new Map(brainDevices.map((d) => [d.name, d.reports]));
+    sendJson(
+      res,
+      200,
+      SettingsView.settingsView(await setupView(), {
+        agents: reportsNow(),
+        computerAgents,
+        order: readOrder(AGENT_ORDER_FILE),
+      }),
+    );
     return;
   }
   if (url.pathname === '/api/deviceList') {
@@ -4106,7 +4298,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     sendJson(res, 200, await setupOutsideView());
     return;
   }
-  // the app's permission guide checks the state here (PermissionGuide.swift)
   if (url.pathname === '/api/permissions') {
     sendJson(res, 200, { checks: Permissions.checks(await Permissions.state({ tmuxArgs: INST.tmuxArgs })) });
     return;
@@ -4123,6 +4314,19 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (Peer.READS.has(url.pathname) && Peer.isRemoteId(url.searchParams.get('win'))) {
+    if (fromOwnComputer(req)) {
+      sendJson(res, 404, { error: 'No such session' });
+      return;
+    }
+    const own = PeerMux.localPage({
+      viaRemote: viaRemote.has(req),
+      fromThisMac: fromThisMac(req),
+      headersOk: Changes.requestAllowed(req.headers, PORT),
+    });
+    if (Peer.LOCAL_READS.has(url.pathname) && !own) {
+      sendJson(res, 403, { error: 'Bad origin' });
+      return;
+    }
     await peerRead(url, res);
     return;
   }
@@ -4130,43 +4334,73 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     const win = url.searchParams.get('win') ?? '';
     const c = chatFor(win);
     if (!c) {
-      sendJson(res, 404, { error: 'No such session' });
+      const code = missingChatStatus(snapshot, restoring);
+      sendJson(res, code, { error: code === 404 ? 'No such session' : 'Sessions are loading' });
       return;
     }
-    const waiting = echoesFor(win, c.items);
+    const before = url.searchParams.get('before');
+    if (before !== null) {
+      if (crossSite(req.headers)) {
+        sendJson(res, 403, { error: 'Cross-site request' });
+        return;
+      }
+      if (!isUuid(before)) {
+        sendJson(res, 400, { error: 'before must be an item id' });
+        return;
+      }
+      const file = transcriptFileOf(win);
+      if (file === null) {
+        sendJson(res, 200, { items: [], more: false });
+        return;
+      }
+      const asked = PhonePages.pageLimit(url.searchParams.get('limit'));
+      const count = asked ?? 200;
+      if (asked !== undefined && url.searchParams.get('media') === '1') {
+        const hit = PhonePages.windowBefore(c.items, before, count, c.more === true);
+        if (hit !== null) {
+          sendJson(res, 200, olderPages.add(c.sid, before, hit, { home: os.homedir(), allowDirs: [ATTACH_DIR] }));
+          return;
+        }
+      }
+      const read = transcriptReads.run(`before:${file}:${before}:${String(count)}`, () =>
+        itemsBefore(file, before, { count }),
+      );
+      if (url.searchParams.get('media') === '1' && read !== null) {
+        let page: Awaited<ReturnType<typeof itemsBefore>>;
+        try {
+          page = await read;
+        } catch {
+          sendJson(res, 500, { error: 'Could not read the transcript' });
+          return;
+        }
+        sendJson(res, 200, olderPages.add(c.sid, before, page, { home: os.homedir(), allowDirs: [ATTACH_DIR] }));
+        return;
+      }
+      await sendRead(res, read);
+      return;
+    }
+    const st = snapshot.sessions.find((x) => x.id === win)?.state ?? '';
+    const waiting = echoes.forChat(win, c.items, Date.now(), hookRecs.has(win) || st !== 'working');
+    const queued = Queue.queuedView(pending.get(win), typingInto.has(win));
     if (Number(url.searchParams.get('since')) === c.mtime && c.mtime) {
-      sendJson(res, 200, { unchanged: true, mtime: c.mtime, pending: waiting });
+      sendJson(res, 200, { unchanged: true, mtime: c.mtime, pending: waiting, queued });
       return;
     }
-    // media=1 (a remote client): base64 images replaced by ids, file cards and tool details (lib/media.ts)
     if (url.searchParams.get('media') === '1') {
-      // rev=<token of the client's last answer>: only the items changed since then (lib/chat.ts ChatRevisions)
       const items = phoneViewFor(c).items as PhoneItem[];
       const revs = revisionsFor(c.sid).update(items);
       const rev = url.searchParams.get('rev');
-      const changed = rev === null ? null : revs.since(rev);
-      if (changed) {
-        sendJson(res, 200, {
-          sid: c.sid,
-          mtime: c.mtime,
-          rev: revs.token,
-          delta: true,
-          first: items[0]?.id ?? '',
-          items: changed,
-          pending: waiting,
-        });
-        return;
-      }
-      sendJson(res, 200, { sid: c.sid, mtime: c.mtime, rev: revs.token, items, pending: waiting });
+      const paged = PhonePages.pagedQuery(url.searchParams);
+      sendJson(res, 200, { ...PhonePages.phoneChatAnswer(c, items, revs, rev, waiting, paged), queued });
       return;
     }
-    sendJson(res, 200, { ...c, pending: waiting });
+    sendJson(res, 200, { ...c, pending: waiting, queued });
     return;
   }
   if (url.pathname === '/api/media') {
-    // an image of this session's transcript by its content id (GET /api/chat?media=1); size=thumb: small JPEG
     const c = chatFor(url.searchParams.get('win') ?? '');
-    const m = c ? phoneViewFor(c).media.get(url.searchParams.get('id') ?? '') : undefined;
+    const mid = url.searchParams.get('id') ?? '';
+    const m = c ? olderPages.media(c.sid, phoneViewFor(c).media, mid) : undefined;
     if (!m) {
       sendJson(res, 404, { error: 'No such image in this session' });
       return;
@@ -4185,7 +4419,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     };
     const px = url.searchParams.get('size') === 'thumb' ? Number(url.searchParams.get('px')) || 480 : 0;
     const dim = Media.imageSize(data);
-    if (!px || data.length < 48 * 1024 || (dim && Math.max(dim.w, dim.h) <= px)) {
+    if (!px || !Thumb.canPreview() || data.length < 48 * 1024 || (dim && Math.max(dim.w, dim.h) <= px)) {
       full();
       return;
     }
@@ -4205,15 +4439,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (url.pathname === '/api/file') {
-    // a file this session's transcript names (attached, sent, written, read, or a path in Claude's text),
-    // of an allowed type, not hidden or secret, a regular file (lib/media.ts checkFile)
     const c = chatFor(url.searchParams.get('win') ?? '');
     if (!c) {
       sendJson(res, 404, { error: 'No such session' });
       return;
     }
-    // check=1 (the Mac app, before it opens a file Claude sent): only a sent file; its real path and
-    // whether to open it or show it in Finder, no content (lib/media.ts checkOpen)
     if (url.searchParams.get('check') === '1') {
       const k = Media.checkOpen(
         url.searchParams.get('path') ?? '',
@@ -4225,7 +4455,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       else sendJson(res, 200, k);
       return;
     }
-    const r = Media.checkFile(url.searchParams.get('path') ?? '', phoneViewFor(c).named, {
+    const named = olderPages.named(c.sid, phoneViewFor(c).named);
+    const r = Media.checkFile(url.searchParams.get('path') ?? '', named, {
       home: os.homedir(),
       allowDirs: [ATTACH_DIR],
     });
@@ -4244,7 +4475,11 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         sendThumb(res, hit);
         return;
       }
-      // the preview is made from a private copy of the opened file, never from the path again
+      if (!Thumb.canPreview()) {
+        fs.close(r.fd, () => undefined);
+        sendJson(res, 404, { error: 'No preview' });
+        return;
+      }
       withCopy(r.fd, ext, (copy) =>
         (image ? Thumb.imageThumb(copy, thumbPx, id) : Thumb.thumbnail(copy, thumbPx, id)).then((out) => {
           sendThumb(res, out);
@@ -4258,7 +4493,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         });
       return;
     }
-    // HTML, SVG and XML go out as plain text: the phone shows them by the file's name, a browser never runs them
     const mime = /^(text\/html|image\/svg|text\/xml)/.test(r.mime) ? 'text/plain; charset=utf-8' : r.mime;
     res.writeHead(200, {
       'Content-Type': mime,
@@ -4267,16 +4501,76 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(r.real))}`,
       ...SAFE_FILE_HEADERS,
     });
-    // with an fd, the path argument is not used
     fs.createReadStream('', { fd: r.fd, autoClose: true }).pipe(res);
     return;
   }
+  if (url.pathname === '/api/changes') {
+    const allowed = PeerMux.changesAllowed({
+      viaRemote: viaRemote.has(req),
+      fromThisMac: fromThisMac(req),
+      headersOk: Changes.requestAllowed(req.headers, PORT),
+      header: req.headers[Peer.PEER_HEADER],
+      secret: viaRemote.has(req) ? RemoteNew.loadSecret(INST.home) : '',
+    });
+    if (!allowed) {
+      sendJson(res, 403, { error: 'Bad origin' });
+      return;
+    }
+    const s = snapshot.sessions.find((x) => x.id === (url.searchParams.get('win') ?? ''));
+    if (!s) {
+      sendJson(res, 404, { error: 'No such session' });
+      return;
+    }
+    const p = url.searchParams.get('path');
+    try {
+      if (p === null) sendJson(res, 200, { folder: s.folder, ...(await Changes.listChanges(s.folder)) });
+      else {
+        const r = await Changes.fileSides(s.folder, p);
+        if ('error' in r) sendJson(res, r.code, { error: r.error });
+        else if (r.old === null && r.new === null) sendJson(res, 200, r);
+        else {
+          const { old, new: now, ...meta } = r;
+          const wantColors = url.searchParams.get('colors') === '1';
+          const job = wantColors
+            ? DiffView.colorsInWorker(old ?? '', now ?? '', path.extname(r.path).slice(1), s.id)
+            : DiffView.diffInWorker(old ?? '', now ?? '', s.id);
+          res.on('close', job.cancel);
+          try {
+            const out = await job.done;
+            sendJson(res, 200, wantColors ? { colors: out } : { ...meta, ...(out as DiffView.FileDiff) });
+          } catch (error) {
+            sendJson(res, error instanceof DiffView.QueueFull ? 503 : 500, { error: errMsg(error) });
+          }
+        }
+      }
+    } catch (error) {
+      sendJson(res, 500, { error: errMsg(error) });
+    }
+    return;
+  }
   if (url.pathname === '/api/toolResult') {
-    // the whole result (and written text, diff) of one tool call, for the phone's "Show all"
     const c = chatFor(url.searchParams.get('win') ?? '');
     const id = url.searchParams.get('id') ?? '';
     let t: ToolBlock | null = null;
     for (const it of c?.items ?? []) for (const b of blocksOf(it)) if (b.type === 'tool' && b.id === id) t = b;
+    const file = transcriptFileOf(url.searchParams.get('win') ?? '');
+    if (!t && file !== null && isToolId(id)) {
+      if (crossSite(req.headers)) {
+        sendJson(res, 403, { error: 'Cross-site request' });
+        return;
+      }
+      const read = transcriptReads.run(`tool:${file}:${id}`, () => toolInTranscript(file, id));
+      if (read === null) {
+        sendJson(res, 503, { error: 'Busy reading other transcripts; try again' });
+        return;
+      }
+      try {
+        t = await read;
+      } catch {
+        sendJson(res, 500, { error: 'Could not read the transcript' });
+        return;
+      }
+    }
     if (!t) {
       sendJson(res, 404, { error: 'No such tool call' });
       return;
@@ -4298,7 +4592,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (url.pathname === '/api/thumb') {
-    // first-page preview of an attached document (attachments folder only)
     const p = path.resolve(url.searchParams.get('path') ?? '');
     if (!p.startsWith(ATTACH_DIR + path.sep) || !ATTACH_EXT.test(p)) {
       sendEmpty(res, 403);
@@ -4316,7 +4609,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (url.pathname === '/api/sent') {
-    // an image that the session's Claude sent with SendUserFile; no other path is served
     const c = chatFor(url.searchParams.get('win') ?? '');
     const p = path.resolve(url.searchParams.get('path') ?? '');
     if (!c || !IMAGE_EXT.test(p) || !wasSent(c.items, p)) {
@@ -4337,8 +4629,6 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
   if (url.pathname === '/api/attachment') {
-    // only files in the attachments folder (also after links), of an attachment type; a type that
-    // could run code goes out as plain text (lib/attachments.ts attachmentFile)
     void Attachments.attachmentFile(url.searchParams.get('path') ?? '', ATTACH_DIR).then((r) => {
       if ('code' in r) {
         sendEmpty(res, r.code);
@@ -4367,40 +4657,55 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     sendEmpty(res, 403);
     return;
   }
-  // a browser script of the web UI: public/<name>.ts, served as JavaScript
   const tsFile = file.endsWith('.js') && file.startsWith(PUBLIC + path.sep) ? file.slice(0, -3) + '.ts' : '';
   if (tsFile && fs.existsSync(tsFile)) {
     let code: string;
     try {
       code = browserScript(tsFile);
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', ...FRAME_HEADERS });
       res.end(`cannot serve ${path.basename(tsFile)}: ${errMsg(e)}`);
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' });
+    res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store', ...FRAME_HEADERS });
     res.end(code);
     return;
   }
-  fs.readFile(file, (err, data) => {
-    if (err) {
-      res.writeHead(404);
-      res.end('not found');
+  const vendor = dirPath !== undefined || staticPath !== undefined;
+  fs.stat(file, (statErr, st) => {
+    const req0 = { vendor, file, st: statErr ? null : st, ifNoneMatch: req.headers['if-none-match'] };
+    const early = StaticCache.before(req0, staticTags);
+    if (early !== null) {
+      res.writeHead(early.status, { ...early.headers, ...FRAME_HEADERS });
+      res.end();
       return;
     }
-    res.writeHead(200, {
-      'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
-      'Cache-Control': 'no-store',
+    fs.readFile(file, (err, data) => {
+      if (err) {
+        res.writeHead(404, FRAME_HEADERS);
+        res.end('not found');
+        return;
+      }
+      const a = StaticCache.after(req0, data, staticTags);
+      if (a.status === 304) {
+        res.writeHead(304, { ...a.headers, ...FRAME_HEADERS });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
+        ...a.headers,
+        ...FRAME_HEADERS,
+      });
+      res.end(data);
     });
-    res.end(data);
   });
 }
 type ChatItem = Chat['items'][number];
-/** A tool call of an assistant message, with the fields /api/toolResult reads. */
 interface ToolBlock {
   type: string;
-  id?: string;
-  name?: string;
+  id?: string | undefined;
+  name?: string | undefined;
   result?: unknown;
   fullResult?: unknown;
   input?: unknown;
@@ -4411,17 +4716,75 @@ interface PatchHunk {
   newStart?: number;
   lines?: string[];
 }
-/** The blocks of a chat item (assistant messages have them; user messages do not). */
-const blocksOf = (it: ChatItem): ToolBlock[] => ('blocks' in it ? (it.blocks as ToolBlock[]) : []);
+const blocksOf = (it: ChatItem): ToolBlock[] => ('blocks' in it ? it.blocks : []);
 const server = http.createServer((req, res) => {
   void handleRequest(req, res);
 });
 
-// ---------- websockets ----------
 const stateClients = new Set<WebSocket>();
+const pushGate = new PollGate.PushGate();
 function broadcast(): void {
-  const msg = JSON.stringify({ type: 'state', ...stateOut() });
-  for (const ws of stateClients) if (ws.readyState === 1) ws.send(msg);
+  const t0 = performance.now();
+  const { key, msg } = Perf.during('push', () => Perf.stateMessage(stateOut()));
+  const send = pushGate.send(key, Date.now());
+  let n = 0;
+  if (send)
+    for (const ws of stateClients)
+      if (ws.readyState === 1) {
+        ws.send(msg);
+        n++;
+      }
+  const ms = performance.now() - t0;
+  const same = pushWatch.note(key);
+  const bytes = Buffer.byteLength(msg);
+  perfStats.add(send ? (same ? 'push (keep-alive)' : 'push (changed)') : 'push (skipped, same content)', ms, bytes);
+  if (ms > Perf.SLOW.push) perfLog.add({ src: 'server', kind: 'push', ms, bytes, n });
+  for (const c of peerConns) c.push();
+}
+
+const peerConns = new Set<PeerMux.Served>();
+const peerWss = new WebSocketServer({ noServer: true, maxPayload: PeerMux.LIMITS.frame, perMessageDeflate: false });
+const peerHttp = http.createServer((req, res) => {
+  viaRemote.add(req);
+  logRemote('peer connection', req);
+  void handleRequest(req, res);
+});
+const peerTermCount = { n: 0 };
+const secretCache = { value: '', at: 0 };
+const peerTokenCache = { value: '', at: 0 };
+function peerToken(): string {
+  const now = Date.now();
+  if (now - peerTokenCache.at > 1000) {
+    peerTokenCache.value = RemoteNew.loadSecret(INST.home, 'peer-token');
+    peerTokenCache.at = now;
+  }
+  return peerTokenCache.value;
+}
+function peerSecret(): string {
+  const now = Date.now();
+  if (now - secretCache.at > 1000) {
+    secretCache.value = RemoteNew.loadSecret(INST.home);
+    secretCache.at = now;
+  }
+  return secretCache.value;
+}
+function servePeerConn(ws: WebSocket, auth: { secret: string; token: string }): void {
+  const conn = PeerMux.servePeer(ws, {
+    state: peerStateOut,
+    valid: () => (auth.token === remote.token || auth.token === peerToken()) && peerSecret() === auth.secret,
+    termCount: peerTermCount,
+    openTerm: (win, size, onData, onEnd) => attachTerm(win, size, onData, onEnd, { scoped: true }),
+    request: (method, apiPath, body, signal) =>
+      PeerMux.memoryRequest(peerHttp, {
+        method,
+        path: apiPath,
+        headers: { [Peer.PEER_HEADER]: auth.secret },
+        body,
+        signal,
+      }),
+  });
+  peerConns.add(conn);
+  ws.on('close', () => peerConns.delete(conn));
 }
 
 const wss = new WebSocketServer({ noServer: true });
@@ -4434,7 +4797,6 @@ server.on('upgrade', (req: http.IncomingMessage, socket: Duplex, head: Buffer) =
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
-/** A WebSocket message as text. */
 const messageString = (raw: Buffer | ArrayBuffer | Buffer[]): string => {
   if (Buffer.isBuffer(raw)) return raw.toString();
   if (Array.isArray(raw)) return Buffer.concat(raw).toString();
@@ -4442,118 +4804,140 @@ const messageString = (raw: Buffer | ArrayBuffer | Buffer[]): string => {
 };
 
 let viewSeq = 0;
+function attachTerm(
+  win: string,
+  size: { cols: number; rows: number },
+  onData: (d: string) => void,
+  onEnd: (error: string) => void,
+  { scoped = false } = {},
+): PeerMux.Term {
+  if (BACKEND.attach) {
+    const view = BACKEND.attach(win, size, onData, onEnd);
+    return {
+      write: (msg) => {
+        Backend.termMessage(msg, view);
+      },
+      close: () => {
+        view.close();
+      },
+    };
+  }
+  if (scoped && (BACKEND.runSync(['display-message', '-p', '-t', win, '#{window_id}']) ?? '').trim() !== win) {
+    onEnd('no such window');
+    return { write: () => undefined, close: () => undefined };
+  }
+  const view = `ccview-${String(process.pid)}-${String(++viewSeq)}`;
+  const term = pty.spawn('tmux', [...INST.tmuxArgs, ...Backend.tmuxViewArgs(S, view, win, scoped)], {
+    name: 'xterm-256color',
+    cols: size.cols,
+    rows: size.rows,
+    cwd: HOME,
+    env: { ...process.env, TERM: 'xterm-256color', LANG: env('LANG') || 'en_US.UTF-8' },
+  });
+  let closed = false;
+  term.onData(onData);
+  term.onExit(() => {
+    if (!closed) onEnd('');
+  });
+  return {
+    write: (msg) => {
+      Backend.termMessage(msg, term);
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      try {
+        term.kill();
+      } catch {}
+      void tmux(['kill-session', '-t', view]);
+    },
+  };
+}
+
+const remoteTerms = PeerMux.createRemoteTerms((device) => peerSet.get(device));
+
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
-  const url = new URL(req.url ?? '/', `http://${HOST}:${String(PORT)}`);
+  const url = requestUrl(req.url, `http://${HOST}:${String(PORT)}`);
+  if (url === null) {
+    ws.close(1008, 'bad url');
+    return;
+  }
   if (url.pathname === '/ws/state') {
     stateClients.add(ws);
+    if (url.searchParams.get('app') === '1' && !viaRemote.has(req)) {
+      appSockets.add(ws);
+      ws.on('close', () => appSockets.delete(ws));
+    }
+    if (url.searchParams.get('page') === '1' && !viaRemote.has(req) && fromThisMac(req)) {
+      localPages.add(ws);
+      ws.on('close', () => localPages.delete(ws));
+      if (process.platform === 'win32') ws.send(JSON.stringify({ type: 'pageKey', key: PAGE_KEY }));
+    }
     ws.send(JSON.stringify({ type: 'state', ...stateOut() }));
     ws.on('close', () => stateClients.delete(ws));
-    announceJoins(); // a join request that came while no panel listened
+    announceJoins();
+    return;
+  }
+  if (url.pathname === PeerMux.PATH) {
+    ws.close(1008, 'refused');
     return;
   }
   if (url.pathname === '/ws/term') {
-    // the raw terminal is for this Mac's own page only: never for a remote client (a remote client
-    // has no terminal view; the remote upgrade handler refuses it before this point)
     if (viaRemote.has(req)) {
       ws.close(1008, 'local only');
       return;
     }
     const win = url.searchParams.get('win') ?? '';
+    const size = PeerMux.termSize(url.searchParams.get('cols'), url.searchParams.get('rows'));
+    const toPage = (d: string): void => {
+      if (ws.readyState === 1) ws.send(d);
+    };
+    const closePage = (): void => {
+      try {
+        ws.close();
+      } catch {}
+    };
+    const rid = Peer.parseRemoteId(win);
+    if (rid && /^@\d+$/.test(rid.id)) {
+      remoteTerms.open(
+        {
+          write: toPage,
+          close: closePage,
+          onMessage: (fn) => {
+            ws.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+              fn(messageString(raw));
+            });
+          },
+          onClose: (fn) => {
+            ws.on('close', fn);
+          },
+        },
+        rid.device,
+        rid.id,
+        size,
+      );
+      return;
+    }
     if (!/^@\d+$/.test(win)) {
       ws.close();
       return;
     }
-    const cols = Math.max(20, Math.min(500, Number(url.searchParams.get('cols')) || 120));
-    const rows = Math.max(5, Math.min(200, Number(url.searchParams.get('rows')) || 40));
-    // A grouped session gives this view its own current window without moving other viewers.
-    const view = `ccview-${String(process.pid)}-${String(++viewSeq)}`;
-    const term = pty.spawn(
-      'tmux',
-      [
-        ...INST.tmuxArgs,
-        'new-session',
-        '-t',
-        S,
-        '-s',
-        view,
-        ';',
-        'set-option',
-        '-t',
-        view,
-        'destroy-unattached',
-        'on',
-        ';',
-        'set-option',
-        '-t',
-        view,
-        'status',
-        'off',
-        ';',
-        'set-option',
-        '-t',
-        view,
-        'mouse',
-        'on',
-        ';',
-        'set-option',
-        '-t',
-        view,
-        'history-limit',
-        '50000',
-        ';',
-        'select-window',
-        '-t',
-        `${view}:${win}`,
-      ],
-      {
-        name: 'xterm-256color',
-        cols,
-        rows,
-        cwd: HOME,
-        env: { ...process.env, TERM: 'xterm-256color', LANG: env('LANG') || 'en_US.UTF-8' },
-      },
-    );
-    term.onData((d) => {
-      if (ws.readyState === 1) ws.send(d);
-    });
-    term.onExit(() => {
-      try {
-        ws.close();
-      } catch {
-        /* closed */
-      }
-    });
+    const term = attachTerm(win, size, toPage, closePage);
     ws.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
-      const msg = messageString(raw);
-      if (msg.startsWith('\x00resize:')) {
-        const [c, r] = msg.slice(8).split(',').map(Number);
-        if (c !== undefined && r !== undefined && c > 0 && r > 0) term.resize(Math.min(c, 500), Math.min(r, 200));
-        return;
-      }
-      term.write(msg);
+      term.write(messageString(raw));
     });
     ws.on('close', () => {
-      try {
-        term.kill();
-      } catch {
-        /* gone */
-      }
-      void tmux(['kill-session', '-t', view]);
+      term.close();
     });
     return;
   }
   ws.close();
 });
 
-// ---------- main ----------
 ensureSession();
-// Clean up view sessions left by processes that are gone. View sessions carry their
-// owner's pid (ccview-<pid>-<n> from a server, ccview-native-<pid> from the app);
-// several servers and apps can run at once (e.g. a worktree's dev copy), so only
-// kill views whose owner is dead.
 void (async () => {
+  if (INST.mux) return;
   const out = (await tmux(['list-sessions', '-F', '#{session_name}'])) ?? '';
-  // only views of servers that are gone: another server may share this tmux server
   for (const s of out.split('\n')) {
     const m = /^ccview-(?:native-)?(\d+)/.exec(s);
     if (m && !alive(Number(m[1]))) await tmux(['kill-session', '-t', s]);
@@ -4564,23 +4948,115 @@ setInterval(() => {
   void poll();
 }, 1500);
 setInterval(() => {
+  broadcast();
+}, PollGate.KEEPALIVE_MS);
+setInterval(() => {
   void scanElsewhere();
 }, 5000);
+{
+  const error = Desktop.protectDirs([INST.home, BRAIN_DIR], { create: [INST.home] });
+  if (error) console.log(`private folders: ${error}`);
+}
 void scanElsewhere().then(poll);
 server.listen(PORT, HOST, () => {
   console.log(`thoth on http://${HOST}:${String(PORT)}`);
 });
 
-// ---------- remote access for a remote client ----------
-// Off by default. When on, extra listeners bind ONLY to private LAN addresses (TLS only, with this
-// install's self-signed certificate that the phone pins) and Tailscale addresses (TLS or plain), and
-// every request / WebSocket needs the pairing token (the pairing command prints the pairing link).
+const MOVE_FILE = path.join(INST.home, 'launcher-move.json');
+void (async () => {
+  if (process.platform !== 'darwin') return;
+  if (launchedByThoth) console.log('tcc move: started by Thoth.app (sessions get its macOS permissions)');
+  if (launchedByThoth || process.ppid !== 1 || !TccMove.isServerJob(process.env)) return;
+  let last = 0;
+  try {
+    last = (JSON.parse(fs.readFileSync(MOVE_FILE, 'utf8')) as { at?: number }).at ?? 0;
+  } catch {}
+  if (Date.now() - last < 3_600_000) return;
+  const svc = path.join(ROOT, 'scripts', 'services.sh');
+  const wants = await new Promise<boolean>((resolve) => {
+    execFile('/bin/bash', [svc, 'wants-launcher'], (e) => {
+      resolve(e === null);
+    });
+  });
+  if (!wants) return;
+  fs.writeFileSync(MOVE_FILE, JSON.stringify({ at: Date.now() }));
+  console.log('tcc move: the server job starts plain node; writing it again to start through Thoth.app');
+  const log = fs.openSync(path.join(INST.home, 'launcher-move.log'), 'a');
+  spawn('/bin/bash', [svc, 'install-server'], { detached: true, stdio: ['ignore', log, log] }).unref();
+  fs.closeSync(log);
+})();
+
+async function tccTmuxMove(sessions: Session[]): Promise<void> {
+  if (!launchedByThoth || tmuxMoving || tmuxMoveDone) return;
+  tmuxMoving = true;
+  try {
+    const markOut = await tmux(['show-options', '-gqv', TccMove.OPTION]);
+    if (markOut === null) {
+      tmuxMoveIdlePolls = 0;
+      return;
+    }
+    const mark = markOut.trim();
+    if (mark === TccMove.MARK) {
+      tmuxMoveDone = true;
+      return;
+    }
+    const names = await tmux(['list-sessions', '-F', '#{session_name}']);
+    const clients = await tmux(['list-clients', '-F', '#{client_activity}']);
+    if (names === null || clients === null) {
+      tmuxMoveIdlePolls = 0;
+      return;
+    }
+    const others = TccMove.otherSessions(names, S);
+    const now = Date.now();
+    const recent = now - 600_000;
+    const busyRoute = new Set(['split', 'routing', 'sending', 'handing-off', 'briefing', 'queued']);
+    const idle = TccMove.idleForMove({
+      sessions: sessions.filter((x) => !Peer.isRemoteId(x.id)),
+      queued: [...pending.values()].reduce((n, q) => n + q.length, 0),
+      routing: routes.filter((r) => r.ts > recent && busyRoute.has(r.status ?? '')).length,
+      starting: starting.size,
+      typing: typingInto.size,
+      unsent: sessions.filter((x) => unsentBox.has(x.id)).length,
+    });
+    tmuxMoveIdlePolls = idle ? tmuxMoveIdlePolls + 1 : 0;
+    const d = TccMove.tmuxMove({
+      launched: true,
+      mark,
+      restored: restored && !restoring,
+      idle,
+      others,
+      idlePolls: tmuxMoveIdlePolls,
+      quietMs: now - TccMove.lastInput(lastKeysAt, clients),
+    });
+    if ((d === 'wait' || d === 'shared') && tmuxMoveWaitLogged !== d) {
+      tmuxMoveWaitLogged = d;
+      console.log(
+        d === 'wait'
+          ? 'tcc move: the tmux server is from before Thoth.app started the server; restarting it once when no session works'
+          : `tcc move: the tmux server also holds ${String(others)} session(s) that are not Thoth's; it is restarted only when they have ended`,
+      );
+    }
+    if (d !== 'restart') return;
+    console.log('tcc move: restarting the tmux server once (no session works); the restore keeps the windows and ids');
+    tmuxMoveDone = true;
+    await tmux(['kill-server']);
+    pollSoon(0);
+  } finally {
+    tmuxMoving = false;
+  }
+}
+
 const remote = { token: '', pin: '', phoneSeen: 0 };
+function logRemote(via: string, req: http.IncomingMessage): void {
+  if (env('CC_PANEL_LOG_REMOTE') !== '1') return;
+  console.log(`remote request (${via}): ${req.method ?? ''} ${requestPath(req)}`);
+}
 function remoteGate(req: http.IncomingMessage): boolean {
-  if (!Remote.authorized(req, remote.token)) return false;
-  remote.phoneSeen = Date.now(); // pairing shows that a phone connected
-  // never pass the token on (e.g. to the brain proxy, which forwards the query string)
-  const u = new URL(req.url ?? '/', 'http://x');
+  const phone = Remote.authorized(req, remote.token);
+  if (!phone && !Remote.authorized(req, peerToken())) return false;
+  if (phone) remote.phoneSeen = Date.now();
+  const u = requestUrl(req.url, 'http://x');
+  if (u === null) return false;
   u.searchParams.delete('token');
   req.url = u.pathname + (u.search || '');
   return true;
@@ -4592,18 +5068,34 @@ const remoteListeners = createRemoteListeners({
       return;
     }
     viaRemote.add(req);
+    logRemote('http', req);
     void handleRequest(req, res);
   },
   upgrade: (req, socket, head) => {
+    logRemote('upgrade', req);
     if (!remoteGate(req)) {
       socket.destroy();
       return;
     }
     viaRemote.add(req);
-    // no raw terminal for a remote client (LAN TLS, Tailscale, relay), with the token too: the
-    // phone works through the actions (queue, send, choose, interrupt), not a shell on the Mac
-    if (new URL(req.url ?? '/', 'http://x').pathname === '/ws/term') {
-      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    const pathname = requestPath(req);
+    const secret = pathname === PeerMux.PATH ? RemoteNew.loadSecret(INST.home) : '';
+    const decision = PeerMux.remoteUpgrade({
+      pathname,
+      header: req.headers[Peer.PEER_HEADER],
+      secret,
+      open: peerConns.size,
+    });
+    if (decision === 'refuse' || decision === 'busy') {
+      const status = decision === 'refuse' ? '403 Forbidden' : '503 Service Unavailable';
+      socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      return;
+    }
+    if (decision === 'peer') {
+      const auth = { secret, token: Remote.requestToken(req) };
+      peerWss.handleUpgrade(req, socket, head, (ws) => {
+        servePeerConn(ws, auth);
+      });
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
@@ -4612,27 +5104,20 @@ const remoteListeners = createRemoteListeners({
     console.log(m);
   },
 });
-// away from home: an outbound connection to the user's relay (lib/relay_client.ts, <home>/relay.json);
-// relay tunnels go into the same TLS server, token required as on the LAN
 const relayClient = RelayConfig.createRelayClient({
   connect: (stream) => remoteListeners.connect(stream),
   log: (m) => {
     console.log(m);
   },
 });
-/** Match the listeners, the token, the certificate and the relay to the files in the panel home.
- * A token or a certificate that is not the one of the last check (`pair.ts --rotate`, `--new-cert`)
- * ends every open remote connection: a WebSocket that was authorized with the old token must not
- * stay open (a lost phone). The listeners stay. Returns { changed, closed }. */
+const peerFetch = { skipUntil: 0, synced: false, mesh: false, known: false, postedKey: '' };
 function syncRemote(): { changed: boolean; closed: number } {
-  // a helper computer (setup role "helper", lib/peer.ts): reachable through the relay only, always
-  const helper = isHelper();
-  if (helper) {
+  if (relayWanted()) {
     try {
       Pairing.turnOn(INST.home);
       RelayConfig.ensureDefault(INST.home);
     } catch (e) {
-      console.log(`helper: cannot set up the relay: ${errMsg(e)}`);
+      console.log(`peers: cannot set up the relay: ${errMsg(e)}`);
     }
   }
   if (!Remote.enabled(INST.home)) {
@@ -4658,13 +5143,13 @@ function syncRemote(): { changed: boolean; closed: number } {
   if (changed) {
     closed = remoteListeners.dropConnections();
     relayClient.dropTunnels();
+    for (const c of peerConns) c.close();
     console.log(`remote access: new pairing token or certificate; closed ${String(closed)} open connection(s)`);
   }
   const port = Number(env('CC_PANEL_REMOTE_PORT') || PORT);
-  // a helper opens no listener on any address: devices reach each other only through the cloud
   void remoteListeners.sync(
     Peer.listenPlanFor(
-      helper,
+      Setup.lanListeners(setupState()),
       Remote.listenPlan(os.networkInterfaces(), {
         testHost: process.env['CC_PANEL_REMOTE_TEST_HOST'],
         testLanHost: process.env['CC_PANEL_REMOTE_TEST_LAN_HOST'],
@@ -4678,118 +5163,265 @@ function syncRemote(): { changed: boolean; closed: number } {
 syncRemote();
 setInterval(syncRemote, 30000);
 
-// ---------- remote panel (lib/peer.ts, brain/peers.py; multi-device plan PR 4) ----------
-// A helper computer seals its pairing link to the main panel's key and leaves it on the brain; the
-// main panel (the one with the owner token) opens it and reaches the helper through the relay, TLS
-// pinned, like a remote client. No LAN address, no open port, no SSH.
-function isHelper(): boolean {
-  return setupState()['role'] === 'helper';
+async function removeKeepingData(s: SetupState, name: string, cloud: boolean): Promise<object> {
+  let sessions: number;
+  if (cloud) {
+    const r = await Leave.revokeByName(
+      {
+        list: async () => {
+          const x = await brainRequest('GET', '/api/devices', null);
+          return { status: x.status, json: x.json };
+        },
+        revoke: async (id) => (await brainRequest('POST', `/api/devices/${encodeURIComponent(id)}/revoke`, {})).status,
+      },
+      name,
+    );
+    if (!r.ok) throw fail(r.error, r.status);
+    sessions = r.sessions;
+  } else {
+    const list = deviceArray(await brainCall('GET', '/api/devices').catch(() => null)) ?? [];
+    const r = Devices.keepLocal(s, name, list);
+    if (!r.ok) throw fail(r.error);
+    sessions = r.sessions;
+    Setup.save(INST.home, s);
+    syncDeviceListener();
+  }
+  updateJobs.forget(name);
+  return { ok: true, device: name, kept: true, sessions };
 }
-/** This computer as a cloud device: the panel's own device file, else the device agent's. */
-function helperIdentity(): { hub: string; token: string } | null {
-  const own = cloudIdentity();
-  const c = own ? own.conf : (readJson(AGENT_DEVICE_FILE) as Devices.DeviceConf | null);
-  const hub = asText(c?.hub),
-    token = asText(c?.token);
-  return c?.mode === 'cloud' && /^https?:\/\//.test(hub) && token ? { hub, token } : null;
+
+function removedHere(host: string): void {
+  const which = cloudIdentity()?.which;
+  if (which === undefined) return;
+  const id = deviceIdentity();
+  const agentHub = asText((Devices.readJson(AGENT_DEVICE_FILE) as Devices.DeviceConf | null)?.hub);
+  const agent = Leave.agentOnLeave(which, agentHub, id?.hub ?? '', AGENT_DEVICE_FILE);
+  leaveLocally(host, 'removed', agent.removeAgent);
+}
+function rotatePeerSecret(gone: string[], phone: boolean): void {
+  fs.rmSync(path.join(INST.home, 'peer-secret'), { force: true });
+  fs.rmSync(path.join(INST.home, 'peer-token'), { force: true });
+  secretCache.at = 0;
+  peerTokenCache.at = 0;
+  peerSecret();
+  peerToken();
+  published.key = '';
+  if (phone) {
+    Remote.loadToken(INST.home, true);
+    fs.rmSync(LEGACY_LINK_FILE, { force: true });
+    syncRemote();
+    console.log('remote access: a new pairing token (a removed computer may hold the old one): pair the phone again');
+  } else {
+    remoteListeners.dropConnections();
+    relayClient.dropTunnels();
+    for (const c of peerConns) c.close();
+  }
+  console.log(`peers: ${gone.join(', ')} left the brain: a new peer token and secret, the links go out again`);
+  void syncPeers();
+}
+function leftHub(): string {
+  const l = asObj(setupState()['left']);
+  return asText(l?.['hub']);
+}
+function leaveLocally(host: string, why: 'left' | 'removed', removeAgent = false): void {
+  const token = deviceIdentity()?.token ?? '';
+  Setup.forgetCloud(INST.home, removeAgent ? AGENT_DEVICE_FILE : undefined);
+  const s = setupState();
+  Setup.leave(s, host, why, Date.now(), token);
+  Setup.save(INST.home, s);
+  peerSet.sync([]);
+  for (const w of updateJobs.waiting()) updateJobs.forget(w.device);
+  published.key = '';
+  lastDevices = [];
+  setJoins([], joinsGen.now());
+  syncDeviceListener();
+  ensureBrainEvents();
+  console.log(`brain: ${why === 'left' ? 'left' : 'removed from'} the cloud brain at ${host}`);
+  broadcast();
+}
+
+function deviceIdentity(): { hub: string; token: string; device: string } | null {
+  const c = Devices.cloudBrain(INST.home, AGENT_DEVICE_FILE);
+  return c ? { hub: c.url, token: c.token, device: c.device } : null;
+}
+function deviceTarget(): BrainTarget | null {
+  const id = deviceIdentity();
+  return id ? { cloud: true, url: new URL(id.hub), token: id.token } : null;
+}
+function relayWanted(): boolean {
+  const s = setupState();
+  const r = Setup.relayNow(
+    {
+      known: peerFetch.known,
+      mesh: peerFetch.mesh,
+      joined: deviceIdentity() !== null,
+      remoteOn: Remote.enabled(INST.home),
+    },
+    s,
+  );
+  if (r.changed) Setup.save(INST.home, s);
+  return r.turnOn;
 }
 const peerLog = { last: '' };
 function peerNote(text: string): void {
   if (text === peerLog.last) return;
   peerLog.last = text;
-  console.log('remote panel: ' + text);
+  console.log('peers: ' + text);
 }
-const published = { key: '', at: 0, skipUntil: 0 };
-/** Helper: put this computer's link, sealed to each main panel's key, on the brain (when it changed,
- * and every 10 minutes). */
-async function publishPeerLink(now = Date.now()): Promise<void> {
-  if (!isHelper() || env('CC_PANEL_NO_BRAIN') || now < published.skipUntil) return;
-  const id = helperIdentity();
+const published = { key: '', at: 0 };
+async function publishPeerLink(
+  target: BrainTarget,
+  keys: { id?: unknown; key?: unknown }[],
+  own: string,
+  now: number,
+): Promise<void> {
   const relay = RelayConfig.pairingInfo(INST.home);
-  if (!id || !relay || !remote.token || !remote.pin) return;
-  const target: BrainTarget = { cloud: true, url: new URL(id.hub), token: id.token };
-  try {
-    const k = await brainRequest('GET', '/api/peer/keys', null, { target, timeout: 15000 });
-    if (k.status === 404) {
-      published.skipUntil = now + 10 * 60_000;
-      peerNote(`the brain at ${target.url.host} has no remote panel API (an older brain)`);
-      return;
-    }
-    const keys = asObj(k.json)?.['keys'];
-    if (k.status !== 200 || !Array.isArray(keys)) throw new Error(`the brain answered ${String(k.status)}`);
-    // the peer secret lets only a main panel (not a remote client's pairing link) start sessions here
-    const link = RemoteNew.withSecret(
-      Remote.pairingLink({ hosts: [], port: PORT, pin: remote.pin, token: remote.token, relay, name: COMPUTER }),
-      RemoteNew.loadSecret(INST.home),
-    );
-    const key = crypto
-      .createHash('sha256')
-      .update(link + Peer.keysFingerprint(keys as { id?: unknown }[]))
-      .digest('hex');
-    if (key === published.key && now - published.at < 10 * 60_000) return;
-    const sealed = Peer.sealFor(keys as { id?: unknown; key?: unknown }[], link);
-    const r = await brainRequest('POST', '/api/peer/link', { sealed }, { target, timeout: 15000 });
-    if (r.status !== 200) throw new Error(`the brain answered ${String(r.status)}`);
-    published.key = key;
-    published.at = now;
-    peerNote(`link for ${String(Object.keys(sealed).length)} main panel(s) on ${target.url.host}`);
-  } catch (e) {
-    peerNote(`cannot publish the link: ${errMsg(e)}`);
-  }
+  if (!relay || !remote.token || !remote.pin) return;
+  const link = RemoteNew.withSecret(
+    Remote.pairingLink({ hosts: [], port: PORT, pin: remote.pin, token: peerToken(), relay, name: thisComputer() }),
+    RemoteNew.loadSecret(INST.home),
+  );
+  const key = crypto
+    .createHash('sha256')
+    .update(link + Peer.keysFingerprint(keys) + own)
+    .digest('hex');
+  if (key === published.key && now - published.at < 10 * 60_000) return;
+  const sealed = Peer.sealFor(keys, link, own);
+  const r = await brainRequest('POST', '/api/peer/link', { sealed, rev: key }, { target, timeout: 15000 });
+  if (r.status !== 200) throw new Error(`the brain answered ${String(r.status)}`);
+  if (deviceTarget()?.token !== target.token) return;
+  published.key = key;
+  published.at = now;
 }
-const peerFetch = { skipUntil: 0 };
-/** Main panel: post this panel's public key, read the helpers' sealed links, connect to each. */
-async function syncPeers(now = Date.now()): Promise<void> {
-  const loc = Setup.loadBrainLocation(INST.home);
-  if (!loc || env('CC_PANEL_NO_BRAIN') || isHelper()) {
+async function postPeerKey(target: BrainTarget): Promise<Peer.KeyPair> {
+  let kp = Peer.loadKeyPair(INST.home);
+  let k = await brainRequest('POST', '/api/peer/key', { key: kp.pub }, { target, timeout: 15000 });
+  if (k.status === 409) {
+    kp = Peer.loadKeyPair(INST.home, true);
+    peerNote('the brain keeps this key for another device; this computer made a new key');
+    k = await brainRequest('POST', '/api/peer/key', { key: kp.pub }, { target, timeout: 15000 });
+  }
+  if (k.status !== 200) throw new Error(`the brain answered ${String(k.status)} to the key: ${replyError(k)}`);
+  return kp;
+}
+async function readPeerLinks(target: BrainTarget, kp: Peer.KeyPair): Promise<{ device: string; link: string }[]> {
+  const r = await brainRequest('GET', `/api/peer/links?key=${Peer.keyId(kp.pub)}`, null, { target, timeout: 15000 });
+  const links = asObj(r.json)?.['links'];
+  if (r.status !== 200 || !Array.isArray(links)) throw new Error(`the brain answered ${String(r.status)}`);
+  const self = deviceIdentity()?.device ?? '';
+  const list: { device: string; link: string }[] = [];
+  for (const x of links) {
+    const o = asObj(x);
+    const device = asText(o?.['device']);
+    const link = Peer.open(kp, asText(o?.['blob']));
+    if (device && device !== self && link !== null && Peer.parseLink(link)) list.push({ device, link });
+  }
+  return list;
+}
+const newOnce = Once.createOnce<unknown>({ ttlMs: 10 * 60_000, max: 200 });
+const queueOnce = Once.createOnce<unknown>({ ttlMs: 10 * 60_000, max: 200 });
+const syncPeers = Peer.oneAtATime(syncPeersOnce);
+async function syncPeersOnce(): Promise<void> {
+  const now = Date.now();
+  const devTarget = deviceTarget();
+  if (!devTarget || env('CC_PANEL_NO_BRAIN')) {
     peerSet.sync([]);
+    peerFetch.synced = true;
     return;
   }
   if (now < peerFetch.skipUntil) return;
   try {
-    const kp = Peer.loadKeyPair(INST.home);
-    // the key on every round: the brain drops keys that were not posted for a while (and the 8th
-    // newest), so a panel that was away gets its key back at once
-    const k = await brainRequest('POST', '/api/peer/key', { key: kp.pub }, { timeout: 15000 });
-    if (k.status === 404) {
-      peerFetch.skipUntil = now + 10 * 60_000;
-      peerNote(`the brain has no remote panel API (an older brain)`);
+    const k = await brainRequest('GET', '/api/peer/keys', null, { target: devTarget, timeout: 15000 });
+    if (Leave.refusedByBrain(k.status, k.json)) {
+      if (deviceTarget()?.token === devTarget.token) removedHere(devTarget.url.host);
       return;
     }
-    if (k.status !== 200) throw new Error(`the brain answered ${String(k.status)}`);
-    const r = await brainRequest('GET', `/api/peer/links?key=${Peer.keyId(kp.pub)}`, null, { timeout: 15000 });
-    const links = asObj(r.json)?.['links'];
-    if (r.status !== 200 || !Array.isArray(links)) throw new Error(`the brain answered ${String(r.status)}`);
-    const self = confDevice(cloudDevice());
-    const list: { device: string; link: string }[] = [];
-    for (const x of links) {
-      const o = asObj(x);
-      const device = asText(o?.['device']);
-      const link = Peer.open(kp, asText(o?.['blob']));
-      if (device && device !== self && link !== null && Peer.parseLink(link)) list.push({ device, link });
+    if (k.status === 404) {
+      peerFetch.skipUntil = now + 10 * 60_000;
+      peerFetch.known = true;
+      peerFetch.synced = true;
+      peerSet.sync([]);
+      peerNote(`the brain at ${devTarget.url.host} has no peer API (an older brain)`);
+      return;
     }
-    peerSet.sync(list);
-    peerNote(`${String(list.length)} helper computer(s)`);
+    const kj = asObj(k.json);
+    const keys = kj?.['keys'];
+    if (k.status !== 200 || !Array.isArray(keys)) throw new Error(`the brain answered ${String(k.status)}`);
+    const wasKnown = peerFetch.known;
+    peerFetch.mesh = kj?.['mesh'] === true;
+    peerFetch.known = true;
+    if (!wasKnown) syncRemote();
+    const plan = Peer.peerPlan({ mesh: peerFetch.mesh, device: true });
+    const self = deviceIdentity()?.device ?? '';
+    const before = Peer.roundResult({
+      prev: [],
+      read: null,
+      keys: keys as Peer.KeyRow[],
+      self,
+      ownId: Peer.keyId(Peer.loadKeyPair(INST.home).pub),
+      postedKey: peerFetch.postedKey,
+    });
+    if (before.foreign.length > 0)
+      peerNote(
+        `another Thoth server posts a peer key as '${self}' (key ${before.foreign.join(', ')}); it replaces this computer's key: stop it or give it its own state folder`,
+      );
+    const kp = plan.read ? await postPeerKey(devTarget) : Peer.loadKeyPair(INST.home);
+    if (plan.read) peerFetch.postedKey = Peer.keyId(kp.pub);
+    const own = Peer.keyId(kp.pub);
+    if (plan.publish) await publishPeerLink(devTarget, keys as { id?: unknown; key?: unknown }[], own, now);
+    if (plan.read) {
+      const list = await readPeerLinks(devTarget, kp);
+      if (deviceTarget()?.token !== devTarget.token) return;
+      const next = Peer.roundResult({
+        prev: peerSet.links(),
+        read: list,
+        keys: keys as Peer.KeyRow[],
+        self,
+        ownId: own,
+        postedKey: peerFetch.postedKey,
+      });
+      const nextList = next.list ?? list;
+      peerSet.sync(nextList);
+      peerNote(
+        `${String(nextList.length)} other computer(s)` +
+          (next.kept.length > 0 ? ` (the brain had no new link of ${next.kept.join(', ')}: the last one stays)` : ''),
+      );
+    } else {
+      peerSet.sync([]);
+      peerNote(`link published (an older brain: this computer does not read links)`);
+    }
+    peerFetch.synced = true;
   } catch (e) {
-    peerNote(`cannot read the helpers: ${errMsg(e)}`);
+    peerNote(`cannot sync with the brain: ${errMsg(e)}`);
   }
 }
 const PEER_EVERY = Number(env('CC_PANEL_PEER_EVERY_MS')) || 60_000;
 setInterval(() => {
-  void publishPeerLink();
   void syncPeers();
 }, PEER_EVERY).unref();
 setTimeout(() => {
-  void publishPeerLink();
   void syncPeers();
 }, 2500).unref();
+setTimeout(() => {
+  const log = (line: string): void => {
+    console.log('brain: ' + line);
+  };
+  Setup.dropShadowedDeviceFile(INST.home, AGENT_DEVICE_FILE, log);
+  Setup.dropOldBrainFile(INST.home, AGENT_DEVICE_FILE, log);
+}, 1000).unref();
 
-/** An action for a helper's session: sent to that helper with its own window id. */
 async function peerAction(name: string, args: Json): Promise<{ status: number; json: unknown }> {
   const d = Peer.decideAction(name, args);
   if (!d.forward) return { status: d.status, json: { error: d.error } };
+  return forwardToPeer(d);
+}
+async function forwardToPeer(d: {
+  device: string;
+  path: string;
+  body: Record<string, unknown>;
+}): Promise<{ status: number; json: unknown }> {
   const p = peerSet.get(d.device);
-  if (!p) return { status: 400, json: { error: `${d.device} is not one of your helper computers` } };
+  if (!p) return { status: 400, json: { error: `${d.device} is not one of your other computers` } };
   try {
     const r = await p.request('POST', d.path, d.body);
     p.pollNow();
@@ -4806,24 +5438,20 @@ async function peerAction(name: string, args: Json): Promise<{ status: number; j
     return { status: 502, json: { error: `${d.device} does not answer: ${errMsg(e)}` } };
   }
 }
-/** A chat read for a helper's session (GET /api/chat, /api/media, /api/toolResult): from that helper. */
 async function peerRead(url: URL, res: http.ServerResponse): Promise<void> {
   const rid = Peer.parseRemoteId(url.searchParams.get('win'));
   const p = rid ? peerSet.get(rid.device) : undefined;
-  // a preparing row has no chat yet
   if (!rid || !p || rid.id.startsWith('p-')) {
     sendJson(res, 404, { error: 'No such session' });
     return;
   }
   const pathQ = Peer.readPath(url.pathname, url.searchParams, rid.id);
   if (pathQ === null) {
-    // /api/file?check=1 answers a path to open: a path on the helper is never opened on this Mac
     sendJson(res, 403, { error: `This file is on ${rid.device}` });
     return;
   }
   try {
     const r = await p.request('GET', pathQ);
-    // a fixed content type, sandboxed: nothing of the helper runs as a page on this Mac's origin
     res.writeHead(Peer.readStatus(r.status), Peer.readHeaders(r.type));
     res.end(r.body);
   } catch (e) {
@@ -4831,33 +5459,35 @@ async function peerRead(url: URL, res: http.ServerResponse): Promise<void> {
   }
 }
 
-// ---------- a new session on a helper computer (lib/remote_new.ts; multi-device plan PR 5) ----------
-/** The helpers this panel knows, for the new-session sheet's "Computer" choice (GET /api/peers). */
-function peersView(): { device: string; online: boolean; update: string; error: string; commit: string }[] {
+function peersView(): {
+  device: string;
+  online: boolean;
+  update: string;
+  error: string;
+  progress: string;
+  commit: string;
+  transport: string;
+  tidy: boolean;
+}[] {
   return peerSet
     .views()
     .map((v) => ({
       device: v.device,
       online: v.online,
-      // needed | updating | failed | '' (lib/self_update.ts peerStatus)
-      ...SelfUpdate.peerStatus(OWN_BUILD, v.build ?? null, updateJobs.get(v.device)),
+      transport: v.transport ?? '',
+      ...UpdateJobs.peerStatus(OWN_BUILD, v.build ?? null, updateJobs.get(v.device), v.update ?? null, v.online),
       commit: (v.build?.commit ?? '').slice(0, 12),
+      tidy: PeerTidy.canTidy(v),
     }))
     .toSorted((a, b) => a.device.localeCompare(b.device));
 }
 
-/** Main panel: POST /api/new with `device` = a helper (routeNew has checked who asks and that the
- * helper answers), or the router's "new" decision for an online helper (newWithBrief). Answers at once with the id of a preparing row; the work runs as a job (newJobs):
- * the code of `folder` (a git project on this Mac) reaches the helper as described in
- * lib/remote_new.ts (no folder, or not a git project: an empty folder there), and the session gets `text` with the background of the `context_from` sessions
- * (this Mac's), like a local new session. The same `requestId` never starts a second session. */
 function startRemoteNew(body: Body, helperRemote = ''): { id: string; requestId: string; name: string } {
   const device = asText(body['device']);
   const p = peerSet.get(device);
-  if (!p) throw new Error(`${device} is not one of your helper computers`);
-  const agent = asText(body['agent']) || 'claude';
-  if (!AGENTS.has(agent)) throw new Error('Unknown agent');
-  // no folder, or one outside a git repository: an empty folder on the helper (no code sent)
+  if (!p) throw new Error(`${device} is not one of your other computers`);
+  const agent = asText(body['agent']) || Agents.defaultProvider().id;
+  if (!Agents.isAgent(agent)) throw new Error('Unknown agent');
   const folder = asText(body['folder']);
   if (folder && !isDir(folder)) throw new Error('Folder not found');
   const given = asText(body['requestId']);
@@ -4869,9 +5499,7 @@ function startRemoteNew(body: Body, helperRemote = ''): { id: string; requestId:
   const name = (asText(body['name']) || taskName('', text || path.basename(folder) || 'task')).slice(0, 30);
   newJobDevice.set(requestId, device);
   newJobs.start(requestId, { name, agent }, async (signal) => {
-    // a project only on the helper (router): its own checkout by remote, nothing read here
     const src = helperRemote ? RemoteNew.helperSource(helperRemote) : await RemoteNew.remoteSource(folder, signal);
-    // "Fetch result" later brings the work back to this repo (lib/fetch_result.ts)
     if (src && src.root !== '') {
       Fetch.saveSource(SOURCES_FILE, requestId, src.root);
       noSource.delete(requestId);
@@ -4883,7 +5511,6 @@ function startRemoteNew(body: Body, helperRemote = ''): { id: string; requestId:
       .slice(0, 3);
     const { message } = await withBackground(text, sources);
     signal.throwIfAborted();
-    // no remote: a bundle of the folder (with its uncommitted work), the checkout unchanged
     const bundle =
       !src || src.remote
         ? ''
@@ -4896,10 +5523,9 @@ function startRemoteNew(body: Body, helperRemote = ''): { id: string; requestId:
             )
           ).toString('base64');
     signal.throwIfAborted();
-    const req = RemoteNew.peerNewBody({ requestId, name, agent, text: message, from: COMPUTER, src, bundle });
+    const req = RemoteNew.peerNewBody({ requestId, name, agent, text: message, from: thisComputer(), src, bundle });
     let r: Peer.Reply;
     try {
-      // the helper answers at once; it prepares the folder as its own job and shows it in its state
       r = await p.request('POST', '/api/peerNew', req);
     } catch (e) {
       throw new Error(`${device} does not answer: ${errMsg(e)}`, { cause: e });
@@ -4907,9 +5533,7 @@ function startRemoteNew(body: Body, helperRemote = ''): { id: string; requestId:
     let j: Json = {};
     try {
       j = asObj(JSON.parse(r.body.toString())) ?? {};
-    } catch {
-      /* not JSON */
-    }
+    } catch {}
     if (r.status !== 200)
       throw new Error(
         SelfUpdate.olderHelperError(device, r.status, j) ??
@@ -4922,41 +5546,31 @@ function startRemoteNew(body: Body, helperRemote = ''): { id: string; requestId:
   return { id, requestId, name };
 }
 
-/** Main panel: closing the preparing row `id` (r:<device>:p-<request id>). Cancelled here; when the
- * helper already has the request, it is cancelled there too (the caller then passes the close on).
- * True when the close is done here. */
 function cancelRemoteNew(id: string): boolean {
   const rid = Peer.parseRemoteId(id);
   const requestId = rid ? RemoteNew.requestOfRow(rid.id) : '';
   if (!requestId || newJobDevice.get(requestId) !== rid?.device) return false;
   const seen = newJobSeen.has(requestId);
-  newJobSeen.add(requestId); // the row goes from this panel now
-  // a row restored as failed after a restart may be one the helper has: then it is passed on too
+  newJobSeen.add(requestId);
   const cancelled = newJobs.get(requestId) !== undefined && newJobs.cancel(requestId);
-  if (RemoteNew.closedHere({ cancelled, seen })) return true; // the helper never had it
+  if (RemoteNew.closedHere({ cancelled, seen })) return true;
   savePendingNew();
   broadcast();
-  return false; // handed over: the helper cancels it (peerAction → /api/peerCancel)
+  return false;
 }
 
-/** Helper: a request from the owner's main panel only (through the relay, with the pairing token AND
- * the peer secret of the sealed link). */
-function fromOwnerPanel(req: http.IncomingMessage): boolean {
-  return RemoteNew.mayStart({
-    helper: isHelper(),
+function fromOwnComputer(req: http.IncomingMessage): boolean {
+  return PeerMux.fromOwnComputer({
     viaRemote: viaRemote.has(req),
     header: req.headers[Peer.PEER_HEADER],
     secret: RemoteNew.loadSecret(INST.home),
   });
 }
 
-/** Helper: POST /api/peerNew. Answers at once; the folder is made as a job (a preparing row in this
- * computer's state) under this computer's Thoth folder, then the session starts. The caller never
- * names a path here. The same request id starts nothing new: it answers that job's state. */
 async function handlePeerNew(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  if (!fromOwnerPanel(req)) {
+  if (!fromOwnComputer(req)) {
     req.resume();
-    sendJson(res, 403, { error: 'Only the owner’s main panel can start a session on this computer' });
+    sendJson(res, 403, { error: 'Only one of your own computers can start a session on this computer' });
     return;
   }
   let body: Body;
@@ -4976,8 +5590,7 @@ async function handlePeerNew(req: http.IncomingMessage, res: http.ServerResponse
       const projects = Heartbeat.findProjects(HOME, [...new Set(snapshot.sessions.map((x) => x.folder))]);
       const workRoot = path.join(INST.home, 'remote-work');
       const p = await RemoteNew.prepare({ workRoot, projects, req: r, signal });
-      // nobody sits at the helper: Claude must not stop at its folder-trust question (lib/trust.ts)
-      if (r.agent === 'claude')
+      if (Agents.provider(r.agent).can.folderTrust)
         try {
           Trust.trustFolder({ folder: p.start, workRoot });
         } catch (e) {
@@ -5007,12 +5620,10 @@ async function handlePeerNew(req: http.IncomingMessage, res: http.ServerResponse
   }
 }
 
-/** Helper: POST /api/peerCancel {requestId} from the owner's main panel: the preparing row is closed;
- * its git processes stop and the folder it made is removed (lib/remote_new.ts prepare). */
 async function handlePeerCancel(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  if (!fromOwnerPanel(req)) {
+  if (!fromOwnComputer(req)) {
     req.resume();
-    sendJson(res, 403, { error: 'Only the owner’s main panel can do this' });
+    sendJson(res, 403, { error: 'Only one of your own computers can do this' });
     return;
   }
   try {
@@ -5024,9 +5635,6 @@ async function handlePeerCancel(req: http.IncomingMessage, res: http.ServerRespo
   }
 }
 
-// ---------- fetch result (lib/fetch_result.ts; multi-device plan PR 7) ----------
-/** Main panel: fetchResult {id, fetchId?} starts taking back a helper session's work (answers at once
- * with the fetch id; the row's `fetch` field shows the progress); fetchCancel {id} stops it. */
 function fetchAction(name: string, args: Json, req: http.IncomingMessage): Json {
   const session = asText(args['id']);
   Fetch.mayFetch({ fromThisMac: fromThisMac(req), viaRemote: viaRemote.has(req), session });
@@ -5036,7 +5644,11 @@ function fetchAction(name: string, args: Json, req: http.IncomingMessage): Json 
   }
   const rid = Peer.parseRemoteId(session);
   if (!rid || !peerSet.get(rid.device))
-    throw new Error(`${rid?.device ?? 'This computer'} is not one of your helper computers`);
+    throw new Error(`${rid?.device ?? 'This computer'} is not one of your other computers`);
+  sessionLinks ??= Fetch.loadLinks(LINKS_FILE);
+  const row = helperRows().find((r) => r.id === session);
+  if (!row || !Fetch.startedHere(sessionLinks, row))
+    throw new Error('Only the computer that started this session can fetch its result');
   const given = asText(args['fetchId']);
   const fetchId = Fetch.FETCH_ID.test(given) ? given : Fetch.newFetchId();
   const { job } = fetchJobs.start(fetchId, session, (signal, step) =>
@@ -5045,7 +5657,6 @@ function fetchAction(name: string, args: Json, req: http.IncomingMessage): Json 
   return { fetchId: job.fetchId, state: job.state };
 }
 
-/** Main panel: the steps of one fetch (see the top of lib/fetch_result.ts). */
 async function fetchWork(
   device: string,
   win: string,
@@ -5054,7 +5665,7 @@ async function fetchWork(
   step: (text: string) => void,
 ): Promise<Fetch.FetchResult> {
   const p = peerSet.get(device);
-  if (!p) throw new Error(`${device} is not one of your helper computers`);
+  if (!p) throw new Error(`${device} is not one of your other computers`);
   const ask = async (method: string, apiPath: string, body?: unknown): Promise<Json> => {
     let r: Peer.Reply;
     try {
@@ -5066,9 +5677,7 @@ async function fetchWork(
     let j: Json = {};
     try {
       j = asObj(JSON.parse(r.body.toString())) ?? {};
-    } catch {
-      /* not JSON */
-    }
+    } catch {}
     if (r.status !== 200)
       throw new Error(
         SelfUpdate.olderHelperError(device, r.status, j) ??
@@ -5078,12 +5687,10 @@ async function fetchWork(
   };
   step(`Reading the session on ${device}`);
   const info = await ask('POST', '/api/peerFetchInfo', { win });
-  // values from the helper are checked before git sees them
   const roots = (Array.isArray(info['roots']) ? info['roots'] : []).map(Fetch.checkSha).filter(Boolean).slice(0, 5);
   if (!Fetch.checkSha(info['head'])) throw new Error(`${device} named no valid commit`);
   const remote = asText(info['remote']);
   step('Finding the project on this Mac');
-  // the repo this Mac started the session from first, then this Mac's projects
   const row = p.view().sessions.find((x) => x.id === win);
   sessionLinks ??= Fetch.loadLinks(LINKS_FILE);
   const prefer = row
@@ -5167,12 +5774,10 @@ async function fetchWork(
   }
 }
 
-/** Helper: the "Fetch result" requests of the owner's main panel (same checks as /api/peerNew). Each
- * answers at once; the bundle is made as a job (lib/fetch_result.ts). */
 async function handlePeerFetch(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
-  if (!fromOwnerPanel(req)) {
+  if (!fromOwnComputer(req)) {
     req.resume();
-    sendJson(res, 403, { error: 'Only the owner’s main panel can do this' });
+    sendJson(res, 403, { error: 'Only one of your own computers can do this' });
     return;
   }
   const folderOf = (win: string): string => {
@@ -5224,27 +5829,45 @@ async function handlePeerFetch(req: http.IncomingMessage, res: http.ServerRespon
   }
 }
 
-// ---------- helper update (lib/self_update.ts) ----------
-/** Main panel: updateHelper {device, updateId?} sends this Mac's code to the helper, which installs
- * it and restarts. Answers at once; the helper's row in `peers` shows updating, then the new commit
- * (or the error). */
 function updateAction(args: Json, req: http.IncomingMessage): Json {
-  if (!fromThisMac(req) || viaRemote.has(req)) throw new Error('Only this Mac can update a helper computer');
+  updateAllowed(req);
   const device = asText(args['device']);
-  const p = peerSet.get(device);
-  if (!p) throw new Error(`${device || 'This computer'} is not one of your helper computers`);
-  if (!OWN_BUILD.commit) throw new Error('This Mac does not know its own Thoth build, so it cannot update others');
-  if (p.view().build?.commit === OWN_BUILD.commit) throw new Error(`${device} already runs this Thoth`);
-  const given = asText(args['updateId']);
-  const updateId = SelfUpdate.UPDATE_ID.test(given) ? given : SelfUpdate.newUpdateId();
-  const job = updateJobs.start(device, updateId, OWN_BUILD.commit, () => sendUpdate(device, updateId));
+  const job = startUpdate(device, asText(args['updateId']));
   return { updateId: job.updateId, state: job.state };
 }
 
-/** Main panel: this Mac's code as a bundle, to the helper (POST /api/peerUpdate). */
-async function sendUpdate(device: string, updateId: string): Promise<void> {
+function updateAllAction(req: http.IncomingMessage): Json {
+  updateAllowed(req);
+  const devices = UpdateJobs.outdated(peersView());
+  for (const d of devices) startUpdate(d, '');
+  return { devices };
+}
+
+function updateAllowed(req: http.IncomingMessage): void {
+  if (!fromThisMac(req) || viaRemote.has(req)) throw new Error('Only this computer itself can update another computer');
+  if (!OWN_BUILD.commit) throw new Error('This computer does not know its own Thoth build, so it cannot update others');
+}
+
+function startUpdate(device: string, given: string): UpdateJobs.Job {
   const p = peerSet.get(device);
-  if (!p) throw new Error(`${device} is not one of your helper computers`);
+  if (!p) throw new Error(`${device || 'This computer'} is not one of your other computers`);
+  const view = p.view();
+  if (view.build?.commit === OWN_BUILD.commit && !SelfUpdate.appFailed(OWN_BUILD, view.build, view.update ?? null))
+    throw new Error(`${device} already runs this Thoth`);
+  if (
+    view.build &&
+    view.build.commit !== '' &&
+    view.build.commit !== OWN_BUILD.commit &&
+    !SelfUpdate.behind(OWN_BUILD, view.build)
+  )
+    throw new Error(`${device} runs a newer Thoth than this computer: update this computer first`);
+  const updateId = SelfUpdate.UPDATE_ID.test(given) ? given : SelfUpdate.newUpdateId();
+  return updateJobs.start(device, updateId, OWN_BUILD.commit, view.online);
+}
+
+async function sendUpdate(device: string, updateId: string): Promise<UpdateJobs.Sent> {
+  const p = peerSet.get(device);
+  if (!p) throw new Error(`${device} is not one of your other computers`);
   const dir = path.join(INST.home, 'tmp');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = path.join(dir, `update-${updateId}.tgz`);
@@ -5268,30 +5891,52 @@ async function sendUpdate(device: string, updateId: string): Promise<void> {
     let j: Json = {};
     try {
       j = asObj(JSON.parse(r.body.toString())) ?? {};
-    } catch {
-      /* not JSON */
-    }
+    } catch {}
     if (r.status !== 200) {
       if (SelfUpdate.olderHelperError(device, r.status, j) !== null)
         throw new Error(
           `${device} runs a Thoth from before remote updates: install the new version on it by hand once`,
         );
-      throw new Error(`${device}: ${asText(j['error']) || `answered ${String(r.status)}`}`);
+      const err = asText(j['error']);
+      if (UpdateJobs.isBusyReply(err)) {
+        console.log(`update: ${device} runs another update; this one waits for it`);
+        p.pollNow();
+        return 'queued';
+      }
+      throw new Error(`${device}: ${err || `answered ${String(r.status)}`}`);
     }
     console.log(`update: ${device} has ${OWN_BUILD.commit.slice(0, 12)} (${String(bundle.length)} bytes), installing`);
     p.pollNow();
+    return 'installing';
   } finally {
     fs.rmSync(file, { force: true });
   }
 }
 
+function startAppBuild(s: SelfUpdate.Status, why: string): void {
+  console.log(`update ${s.id}: building the Mac app (${why})`);
+  AppBuild.startBuild({
+    root: ROOT,
+    app: AppBuild.DEFAULT_APP,
+    home: INST.home,
+    onEnd: (error) => {
+      const after = SelfUpdate.settleBuildEnd(SelfUpdate.readStatus(INST.home), s.id, error);
+      if (!after) return;
+      SelfUpdate.writeStatus(INST.home, after);
+      console.log(
+        `update ${s.id}: ${error ? `the Mac app failed: ${error}` : 'the Mac app is built (and relaunched if it ran)'}`,
+      );
+      updateCache.reset();
+      broadcast();
+    },
+  });
+}
+
 const helperUpdate = { running: '' };
-/** Helper: POST /api/peerUpdate from the owner's main panel (same checks as /api/peerNew). Checks the
- * bundle (SHA-256, file list), answers at once and installs it detached (scripts/self-update.sh). */
 async function handlePeerUpdate(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  if (!fromOwnerPanel(req)) {
+  if (!fromOwnComputer(req)) {
     req.resume();
-    sendJson(res, 403, { error: 'Only the owner’s main panel can update this computer' });
+    sendJson(res, 403, { error: 'Only one of your own computers can update this computer' });
     return;
   }
   let body: Body;
@@ -5311,11 +5956,9 @@ async function handlePeerUpdate(req: http.IncomingMessage, res: http.ServerRespo
       sendJson(res, 200, { updateId: r.updateId, state: now.state });
       return;
     }
-    // one update at a time: taken before the first await (a second request waits for nothing, it is
-    // refused); free again when this one's checks fail or its script reported a failure
     const run = helperUpdate.running;
-    if (run !== '' && !(now?.id === run && now.state === 'failed'))
-      throw new Error('An update is already running on this computer');
+    const busy = SelfUpdate.busyError(run, now);
+    if (busy) throw new Error(busy);
     helperUpdate.running = r.updateId;
     taken = r.updateId;
     const dir = path.join(INST.home, 'tmp');
@@ -5324,9 +5967,14 @@ async function handlePeerUpdate(req: http.IncomingMessage, res: http.ServerRespo
     fs.writeFileSync(file, r.bundle, { mode: 0o600 });
     const tar = (args: string[]): Promise<string[]> =>
       new Promise((resolve) => {
-        execFile('/usr/bin/tar', [...args, file], { maxBuffer: 16 * 1024 * 1024 }, (e, out) => {
-          resolve(e ? [] : out.split('\n').filter(Boolean));
-        });
+        execFile(
+          SelfUpdate.tarProgram(),
+          [...args, file],
+          { maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+          (e, out) => {
+            resolve(e ? [] : out.split(/\r?\n/).filter(Boolean));
+          },
+        );
       });
     const bad = SelfUpdate.checkList(await tar(['-tzf']), await tar(['-tvzf']));
     if (bad) {
@@ -5346,23 +5994,18 @@ async function handlePeerUpdate(req: http.IncomingMessage, res: http.ServerRespo
       node: process.execPath,
       serverPid: process.pid,
     });
-    taken = ''; // the script has it now: it frees the slot by writing failed (or the restart does)
+    taken = '';
     console.log(
       `update ${r.updateId}: installing ${r.commit.slice(0, 12)} from the main panel${isWsl() ? ' (WSL)' : ''}`,
     );
     broadcast();
     sendJson(res, 200, { updateId: r.updateId, state: 'installing' });
   } catch (e) {
-    // a check or a step before the script failed (a bad bundle, a full disk): the slot is free again
     if (taken !== '' && helperUpdate.running === taken) helperUpdate.running = '';
     sendJson(res, 400, errorReply(e));
   }
 }
 
-// ---------- device listener (lib/devices.ts) ----------
-// Other devices join with a one-time code and push their sessions with their own token. Bound to
-// private LAN and Tailscale addresses only, and only while setup lists other devices. It serves
-// nothing else: no panel, no state.
 const DEVICE_PORT = Number(env('CC_PANEL_DEVICE_PORT') || 7870);
 const devListen = new Map<string, http.Server>();
 const joinFails: number[] = [];
@@ -5371,8 +6014,6 @@ function deviceListenAddresses(): string[] {
   const test = env('CC_PANEL_DEVICE_TEST_HOST');
   return test ? [test] : Devices.deviceAddresses(os.networkInterfaces());
 }
-/** Every address a device can reach this computer on, now ("ip:port"; Tailscale first). A device
- * keeps the list, so it has more than one way back when one address changes. */
 function hubAddresses(): string[] {
   return deviceListenAddresses().map((a) => `${a}:${String(DEVICE_PORT)}`);
 }
@@ -5397,7 +6038,6 @@ function readBody(req: http.IncomingMessage, max: number): Promise<Body> {
     req.on('error', reject);
   });
 }
-/** Drop the times older than a minute from a rate-limit list. */
 function forgetOld(list: number[], now: number): void {
   while (list.length && (list[0] ?? now) < now - 60_000) list.shift();
 }
@@ -5407,7 +6047,6 @@ const DEVICE_FILES: Record<string, string> = {
   '/device/collector.py': 'brain/collector.py',
   '/device/device_agent.py': 'device/device_agent.py',
 };
-/** The brain's answer to /api/ingest (or the error of the call). */
 interface Ingest {
   error?: string;
   sessions?: number;
@@ -5415,7 +6054,11 @@ interface Ingest {
   dialogue?: unknown;
 }
 async function deviceRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  const url = new URL(req.url ?? '/', 'http://x');
+  const url = requestUrl(req.url, 'http://x');
+  if (url === null) {
+    answerFailure(res, 400);
+    return;
+  }
   const served = DEVICE_FILES[url.pathname];
   if (req.method === 'GET' && served !== undefined) {
     let body = fs.readFileSync(path.join(ROOT, served), 'utf8');
@@ -5450,8 +6093,6 @@ async function deviceRequest(req: http.IncomingMessage, res: http.ServerResponse
     sendJson(res, 200, { ...r, addresses: hubAddresses() });
     return;
   }
-  // "Are you the brain I joined?" (lib/devices.ts prove). A device asks this before it sends its
-  // token, and when it looks for this computer on a new address. Nothing secret is in the answer.
   if (req.method === 'POST' && url.pathname === '/api/hub/prove') {
     const now = Date.now();
     forgetOld(proveHits, now);
@@ -5518,7 +6159,7 @@ async function deviceRequest(req: http.IncomingMessage, res: http.ServerResponse
   sendJson(res, 404, { error: 'not found' });
 }
 function syncDeviceListener(): void {
-  const st = setupState(); // a cloud brain: other computers connect out to it, never to this one
+  const st = setupState();
   const want = st.devices.some((d) => d.self !== true) && st.brain !== Setup.CLOUD ? deviceListenAddresses() : [];
   for (const [ip, srv] of devListen)
     if (!want.includes(ip)) {
@@ -5529,7 +6170,8 @@ function syncDeviceListener(): void {
     if (devListen.has(ip)) continue;
     const srv = http.createServer((req, res) => {
       deviceRequest(req, res).catch((e: unknown) => {
-        sendJson(res, 500, { error: errMsg(e) });
+        console.log(`device request failed: ${requestPath(req)}: ${errMsg(e)}`);
+        answerFailure(res, 500);
       });
     });
     srv.on('error', (e) => {

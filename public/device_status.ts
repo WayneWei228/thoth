@@ -1,12 +1,6 @@
-// Whether an approved computer is online, from the brain's heartbeat (brain/heartbeat.py attach):
-// online true/false, or null when the computer never sent a heartbeat (an old agent). setup.ts uses it;
-// a test tests it.
-
 export interface Presence {
   online?: boolean | null;
-  /** ms; 0 = no heartbeat */
   lastHeartbeat?: number;
-  /** ms; the last session upload */
   lastSeen?: number;
 }
 export type PresenceState = 'online' | 'offline' | 'unknown';
@@ -16,7 +10,6 @@ export function presence(d: Presence): PresenceState {
   return d.online === false ? 'offline' : 'unknown';
 }
 
-/** "Online", "Offline · last seen X", or (no heartbeat data) "Last sent X" with no online claim. */
 export function presenceText(d: Presence, ago: (t: number) => string): string {
   const p = presence(d);
   if (p === 'online') return 'Online';
@@ -25,7 +18,6 @@ export function presenceText(d: Presence, ago: (t: number) => string): string {
   return (d.lastSeen ?? 0) > 0 ? `Last sent ${ago(d.lastSeen ?? 0)}` : '';
 }
 
-/** A computer in All Devices (GET /api/deviceList; EverywhereViewController.swift BrainDevice). */
 export interface BrainDevice {
   name: string;
   transport?: string;
@@ -33,17 +25,19 @@ export interface BrainDevice {
   silent?: boolean;
   error?: string;
   sessions?: number;
-  /** seconds */
   last_sync?: number | string;
-  /** the brain's heartbeat: true/false; null/absent = no heartbeat data (an old agent) */
   online?: boolean | null;
-  /** seconds */
   last_heartbeat?: number | null;
+  removed?: boolean;
+  canKeep?: boolean;
 }
 
-/** A device chip's detail line, as EverywhereViewController.renderDevices: `good` = green dot,
- * `warn` = orange text. The brain's own error, when it has one, stays the text ("offline: <error>"). */
-export function chipText(d: BrainDevice, ago: (ms: number) => string): { text: string; good: boolean; warn: boolean } {
+export function chipText(
+  d: BrainDevice,
+  ago: (ms: number) => string,
+): { text: string; warn: boolean; dot: 'idle' | 'stopped' | 'needs' } {
+  if (d.removed === true)
+    return { text: `${String(d.sessions ?? 0)} sessions kept · removed`, warn: false, dot: 'stopped' };
   const ok = d.ok === 1 || d.ok === true;
   const silent = ok && d.silent === true;
   const offline = d.online === false && d.transport !== 'local' && (ok || (d.error ?? '') === '');
@@ -59,5 +53,41 @@ export function chipText(d: BrainDevice, ago: (ms: number) => string): { text: s
       : ok
         ? `${n} sessions · synced ${synced}`
         : `offline: ${d.error ?? ''}`;
-  return { text, good: ok && !silent && !offline, warn: silent || offline };
+  const dot = offline || silent ? 'stopped' : ok ? 'idle' : 'needs';
+  return { text, warn: silent || offline, dot };
 }
+
+export function onRev(last: number | undefined, rev: number | undefined, shown: boolean): 'none' | 'reload' | 'later' {
+  if (rev === undefined || rev === last || last === undefined) return 'none';
+  return shown ? 'reload' : 'later';
+}
+
+const sessions = (n: number): string => `${String(n)} session${n === 1 ? '' : 's'}`;
+
+export function removeQuestion(d: { name: string; sessions?: number; removed?: boolean; canKeep?: boolean }): {
+  title: string;
+  text: string;
+  option: string | null;
+  button: string;
+} {
+  const n = d.sessions ?? 0;
+  if (d.removed === true)
+    return {
+      title: `Delete what the brain keeps from “${d.name}”?`,
+      text: `${d.name} was removed earlier. The brain still has its ${sessions(n)} and memory files; they are deleted.`,
+      option: null,
+      button: 'Delete',
+    };
+  const what = `${d.name} stops sending at once and shows that it was removed; your other computers drop it right away. It can join again with a code from Add Computer.`;
+  return {
+    title: `Remove “${d.name}”?`,
+    text: d.canKeep === false ? `${what} Its ${sessions(n)} and memory files are deleted from the brain.` : what,
+    option: d.canKeep === false ? null : `Also delete its ${sessions(n)} and memory files from the brain`,
+    button: 'Remove',
+  };
+}
+
+export const removeDone = (name: string, n: number, kept: boolean): string =>
+  kept
+    ? `Removed ${name}: its ${sessions(n)} stay in the brain`
+    : `Removed ${name}: ${sessions(n)} deleted from the brain`;

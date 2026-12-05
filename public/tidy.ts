@@ -1,11 +1,5 @@
-// AI tidy in the web panel (MainWindow.swift SidebarViewController.tidy): "Tidy" left of "Select" on the
-// first session header. POST /api/tidy (lib/tidy.ts) asks the AI which sessions are one-off tasks that
-// are done; select mode (public/select.ts) ticks them with the reason under each name; the user confirms
-// with "Close N". A session the AI ticked that starts working or asks the user is unticked
-// (SelectMode.reload). Nothing runs on import: a test imports this file directly.
 import type { SelectMode } from './select.js';
 
-/** One decision of the server's answer (lib/tidy.ts TidyDecision). */
 interface TidyDecision {
   id?: unknown;
   close?: unknown;
@@ -13,13 +7,10 @@ interface TidyDecision {
 }
 
 export interface TidyPick {
-  /** the sessions to tick (the AI says close) */
   close: Set<string>;
-  /** id -> the reason shown under the name in select mode */
   hints: Map<string, string>;
 }
 
-/** The answer of POST /api/tidy -> the ticks and the reasons (MainWindow.swift tidy()). */
 export function pick(answer: unknown): TidyPick {
   const close = new Set<string>();
   const hints = new Map<string, string>();
@@ -32,63 +23,160 @@ export function pick(answer: unknown): TidyPick {
   return { close, hints };
 }
 
-/** Select mode with the AI's suggestion: its picks ticked (and remembered as the AI's), its reasons shown.
- * Ticks the user made by hand while the AI worked stay ticked and stay the user's (not unticked when the
- * session starts working). */
-export function applyPick(sel: SelectMode, p: TidyPick): void {
-  const hand = sel.selecting ? [...sel.checked] : [];
-  sel.setSelecting(true, [...hand, ...p.close]);
+export function applyPick(sel: SelectMode, p: TidyPick, scope = ''): void {
+  const hand = sel.selecting && sel.scope === scope ? [...sel.checked] : [];
+  sel.setSelecting(true, [...hand, ...p.close], scope);
   sel.hints = p.hints;
   sel.aiTicked = new Set([...p.close].filter((id) => !hand.includes(id)));
 }
 
-export interface TidyHooks {
-  /** POST /api/tidy; rejects after the error is shown */
-  ask: () => Promise<unknown>;
-  render: () => void;
+export interface TidyJobView {
+  id: string;
+  status: string;
+  at?: number;
+  device?: string;
+  sessions?: unknown;
+  error?: string;
 }
 
-let tidying = false;
-export const isTidying = (): boolean => tidying;
+export const jobScope = (j: TidyJobView): string => j.device ?? '';
 
-/** The Tidy click: "Tidying…" until the AI answers, then select mode with its picks; back to "Tidy" on an
- * error. null when a tidy is already on the way (a second click does nothing). */
-export function startTidy(sel: SelectMode, hooks: TidyHooks): Promise<void> | null {
-  if (tidying) return null;
-  tidying = true;
-  hooks.render();
-  return hooks
-    .ask()
-    .then((answer) => {
-      applyPick(sel, pick(answer));
-    })
-    .catch(() => {
-      /* the error is shown as a toast */
-    })
-    .finally(() => {
-      tidying = false;
-      hooks.render();
-    });
+export const PENDING_MS = 30_000;
+
+export class TidyFollow {
+  starting = new Set<string>();
+  private jobs: TidyJobView[] = [];
+  private readonly mine = new Map<string, string>();
+  private readonly watched = new Set<string>();
+  private readonly ended = new Set<string>();
+  private readonly missing = new Set<string>();
+  private readonly startedAt = new Map<string, number>();
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  busy(scope: string): boolean {
+    return (
+      this.starting.has(scope) ||
+      this.jobs.some((j) => j.status === 'running' && jobScope(j) === scope) ||
+      this.pending().includes(scope)
+    );
+  }
+
+  private pending(): string[] {
+    return [...this.mine].filter(([id]) => !this.watched.has(id) && !this.ended.has(id)).map(([, s]) => s);
+  }
+
+  key(): string {
+    const running = this.jobs.filter((j) => j.status === 'running').map((j) => jobScope(j));
+    return JSON.stringify([...new Set([...this.starting, ...running, ...this.pending()])].toSorted());
+  }
+
+  started(scope: string, id: string): void {
+    this.starting.delete(scope);
+    for (const old of this.missing)
+      if (this.mine.get(old) === scope) {
+        this.mine.delete(old);
+        this.ended.add(old);
+      }
+    this.mine.set(id, scope);
+    this.startedAt.set(id, this.now());
+  }
+
+  startFailed(scope: string): void {
+    this.starting.delete(scope);
+  }
+
+  update(jobs: TidyJobView[]): { apply: TidyJobView[]; errors: string[] } {
+    const apply: TidyJobView[] = [];
+    const errors: string[] = [];
+    for (const j of jobs) {
+      if (this.ended.has(j.id)) continue;
+      if (j.status === 'running') {
+        this.watched.add(j.id);
+        continue;
+      }
+      this.ended.add(j.id);
+      const ours = this.mine.has(j.id);
+      if (j.status === 'done' && (ours || this.watched.has(j.id))) apply.push(j);
+      if (j.status === 'failed' && ours) errors.push(j.error ?? 'Tidy did not finish');
+    }
+    const ids = new Set(jobs.map((j) => j.id));
+    for (const [id, scope] of this.mine)
+      if (!ids.has(id) && this.watched.has(id) && !this.ended.has(id) && !this.missing.has(id)) {
+        this.missing.add(id);
+        errors.push(`Tidy on ${scope || 'this computer'} stopped: ${scope || 'this computer'} does not answer`);
+      }
+    for (const [id, at] of this.startedAt) {
+      if (this.watched.has(id) || this.ended.has(id) || ids.has(id)) {
+        this.startedAt.delete(id);
+        continue;
+      }
+      if (this.now() - at <= PENDING_MS) continue;
+      this.startedAt.delete(id);
+      this.watched.add(id);
+      this.missing.add(id);
+      const scope = this.mine.get(id) ?? '';
+      const who = scope === '' ? 'this computer' : scope;
+      errors.push(`Tidy on ${who} did not start: ${who} does not answer`);
+    }
+    this.jobs = jobs;
+    return { apply, errors };
+  }
 }
 
-// ---------- DOM (called by app.ts) ----------
+export interface GroupInfo {
+  scope: string;
+  offline: boolean;
+  count: number;
+  busy: boolean;
+  selecting: boolean;
+  current: string;
+  older?: boolean;
+}
 
-/** "Tidy" / "Tidying…" on the first session header (sidebar.tidy), left of Select / Done. */
-export function tidyButton(sel: SelectMode, hooks: TidyHooks): HTMLButtonElement {
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.className = 'side-h-tidy'; // not side-h-btn: Select's focus code looks for that one
-  b.textContent = tidying ? 'Tidying…' : 'Tidy';
-  b.disabled = tidying;
-  b.title = 'AI suggests which sessions to close (one-off tasks that are done)';
-  b.dataset['testid'] = 'sidebar.tidy';
-  b.addEventListener('click', () => {
-    void startTidy(sel, hooks)?.then(() => {
-      // the header was rebuilt: the keyboard place goes back to Tidy (it was lost while disabled)
-      const focused = document.activeElement;
-      if (focused === null || focused === document.body)
-        document.querySelector<HTMLElement>('#rows .side-h-tidy')?.focus();
-    });
+export function groupState(g: GroupInfo): { tidy: string; select: string; disabled: string; tidyDisabled: string } {
+  const here = g.selecting && g.current === g.scope;
+  const disabled = g.offline ? `${g.scope || 'This computer'} is offline` : g.count === 0 && !here ? 'No sessions' : '';
+  return {
+    tidy: g.busy ? 'Tidying…' : 'Tidy',
+    select: here ? 'Done' : 'Select',
+    disabled,
+    tidyDisabled: disabled || (g.older === true ? `Update ${g.scope} to use Tidy on it` : ''),
+  };
+}
+
+export interface GroupHooks {
+  tidy: (scope: string) => void;
+  select: (scope: string) => void;
+}
+
+export function groupButtons(g: GroupInfo, hooks: GroupHooks): HTMLButtonElement[] {
+  const st = groupState(g);
+  const id = g.scope === '' ? 'sidebar' : `sidebar.device.${g.scope}`;
+  const t = document.createElement('button');
+  t.type = 'button';
+  t.className = 'side-h-tidy';
+  t.textContent = st.tidy;
+  t.disabled = g.busy || st.tidyDisabled !== '';
+  t.title = st.tidyDisabled || 'AI suggests which sessions to close (one-off tasks that are done)';
+  t.dataset['testid'] = `${id}.tidy`;
+  t.dataset['scope'] = g.scope;
+  t.addEventListener('click', () => {
+    hooks.tidy(g.scope);
   });
-  return b;
+  const s = document.createElement('button');
+  s.type = 'button';
+  s.className = 'side-h-btn';
+  s.textContent = st.select;
+  s.disabled = st.disabled !== '';
+  if (st.disabled !== '') s.title = st.disabled;
+  s.dataset['testid'] = `${id}.select`;
+  s.dataset['scope'] = g.scope;
+  s.addEventListener('click', () => {
+    hooks.select(g.scope);
+  });
+  return [t, s];
 }

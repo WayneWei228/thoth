@@ -1,17 +1,15 @@
-// Device pairing. A device joins with a one-time
-// code (15 min, single use; only its hash is stored) and gets its own token (only its hash is
-// stored). The brain's device listener accepts nothing but join and push.
+import { readReports, type AgentReport } from './agents/report.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 
 import * as Remote from './remote.ts';
 import { ne, text, truthy } from './truthy.ts';
 
-const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I
+const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_TTL = 15 * 60_000;
 
-/** One computer in the setup state (setup.json). */
 export interface Device {
   name: string;
   os?: string;
@@ -26,7 +24,6 @@ export interface Device {
   [key: string]: unknown;
 }
 
-/** The part of the setup state that this file reads and changes. */
 export interface DeviceState {
   devices: Device[];
   brain?: string | null;
@@ -45,7 +42,6 @@ export function sameHash(a: string | null | undefined, b: string | null | undefi
   return A.length > 0 && A.length === B.length && crypto.timingSafeEqual(A, B);
 }
 
-/** Addresses devices can reach this machine on: private LAN IPv4 and Tailscale (never public). */
 export function deviceAddresses(ifaces: Remote.Interfaces | null | undefined): string[] {
   const out: string[] = [];
   for (const list of Object.values(ifaces ?? {})) {
@@ -56,20 +52,11 @@ export function deviceAddresses(ifaces: Remote.Interfaces | null | undefined): s
       if (priv || Remote.isTailscaleAddress(a.address)) out.push(a.address);
     }
   }
-  // Tailscale first: it works away from home and is encrypted
   return [...new Set(out)].toSorted(
     (p, q) => Number(Remote.isTailscaleAddress(q)) - Number(Remote.isTailscaleAddress(p)),
   );
 }
 
-/** One copy-paste line for sh, bash and zsh (macOS and Linux).
- * Download, then run: with 'curl | sh' a failed download still exits 0 (an empty script), so the
- * user and scripts would think the device joined (found in the Docker pairing test).
- * The file is a new mktemp file of this user, never a fixed name in /tmp: a second user on the same
- * computer could not overwrite the first user's file, and nobody can prepare the path.
- * It runs in its own sh -c (so it is the same in every login shell, and $f stays out of the user's
- * shell); "$0" is the script's URL and "$@" the arguments, so more arguments (a device name) can be
- * added at the end of the line. Exit code: the failed step's or the script's. The file is removed. */
 function posixJoin(scriptUrl: string, args: string): string {
   return `sh -c 'f=$(mktemp) && curl -fsSL "$0" -o "$f" && sh "$f" "$@"; r=$?; rm -f "$f"; exit $r' ${scriptUrl} ${args}`;
 }
@@ -92,7 +79,6 @@ export interface PairStart {
   device: string;
 }
 
-/** Start pairing for a device in the setup state. Returns the code (shown once). */
 export function startPair(state: DeviceState, name: string, now: number = Date.now()): PairStart {
   const d = state.devices.find((x) => x.name === name && x.self !== true);
   if (!d) throw new Error(`"${name}" is not one of your other devices`);
@@ -101,7 +87,6 @@ export function startPair(state: DeviceState, name: string, now: number = Date.n
   return { code, expires: d.pair.expires, device: d.name };
 }
 
-/** Redeem a code: returns { device, token } or null. Single use. */
 export function redeem(
   state: DeviceState,
   code: unknown,
@@ -137,8 +122,6 @@ export function revoke(state: DeviceState, name: string): Device {
   return d;
 }
 
-// ------------------------------------------------ add / remove after setup ----
-// The All Devices page: the user adds a computer or removes one at any time, not only in the wizard.
 const NAME = /^[a-z\d][a-z\d-]{0,30}$/;
 const OSES = new Set(['macos', 'linux', 'windows']);
 export function checkNewDevice(name: string, os: string): void {
@@ -147,9 +130,6 @@ export function checkNewDevice(name: string, os: string): void {
   if (!OSES.has(os)) throw new Error('Choose macOS, Linux or Windows');
 }
 
-/** Add a computer to a brain on this computer: list it and start pairing. `taken` = names the
- * brain already has that are not in this list (for example a computer it reads over SSH).
- * A listed computer that never connected gets a new code. Returns { code, expires, device }. */
 export function addDevice(
   state: DeviceState,
   name: string,
@@ -170,8 +150,6 @@ export function addDevice(
   return startPair(state, name, now);
 }
 
-/** Remove a computer from the list: its token and any open code go with it, so it cannot send
- * data again. Returns true when it was in the list. This computer and the brain computer stay. */
 export function removeDevice(state: DeviceState, name: string): boolean {
   const d = state.devices.find((x) => x.name === name);
   if (d?.self === true) throw new Error('This computer cannot be removed from its own panel');
@@ -181,12 +159,6 @@ export function removeDevice(state: DeviceState, name: string): boolean {
   return Boolean(d);
 }
 
-// ------------------------------------------------- the brain computer moved ----
-// A home network gives this computer a new address from time to time. A joined computer must then
-// find it again by itself, and must not send its token to another machine that answers on the
-// old or a new address. So this computer PROVES that it is the one the device joined: both sides
-// know the hash of the device's token (the device has the token, this side stores only the hash).
-// proof = HMAC-SHA256(key: token hash, message: the device's random nonce). No secret is sent.
 export function prove(state: DeviceState, name: string, nonce: unknown): string | null {
   const n = truthy(nonce) ? String(nonce) : '';
   if (!/^[\w-]{16,100}$/.test(n)) return null;
@@ -195,18 +167,72 @@ export function prove(state: DeviceState, name: string, nonce: unknown): string 
   return crypto.createHmac('sha256', d.tokenHash).update(n).digest('hex');
 }
 
-/** Start pairing again for a computer that is already listed (it lost its way, or was set up
- * again). Its sessions in the brain stay; the new code gives it a new token. */
 export function reconnect(state: DeviceState, name: string, now: number = Date.now()): PairStart {
   const d = state.devices.find((x) => x.name === name && x.self !== true);
   if (!d) throw new Error(`"${name}" did not join this panel with a code, so it has no join command here`);
   return startPair(state, name, now);
 }
 
-/** How long a joined computer may be silent before the page says so. It sends every 5 minutes. */
 export const SILENT_MS = 20 * 60_000;
 
-/** The state without secrets (hashes), for the page. */
+export interface ListedDevice {
+  id?: string;
+  name: string;
+  transport?: string;
+  status?: string;
+  sessions?: unknown;
+  last_sync?: unknown;
+}
+
+export const isApproved = (d: { status?: unknown }): boolean =>
+  d.status === undefined || d.status === '' || d.status === 'approved';
+
+export function keepLocal(
+  state: DeviceState,
+  name: string,
+  listed: readonly { name: string; sessions?: unknown }[],
+): { ok: true; sessions: number } | { ok: false; error: string } {
+  try {
+    revoke(state, name);
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  return { ok: true, sessions: Number(listed.find((x) => x.name === name)?.sessions ?? 0) };
+}
+
+export function deviceRows<T extends ListedDevice>(
+  list: readonly T[],
+  o: { cloud: boolean; setupDevices: readonly { name: string; self?: boolean; revoked?: boolean }[]; now: number },
+): (T & { silent: boolean; reconnect: boolean; canKeep: boolean; removed?: true })[] {
+  const revokedHere = new Set(o.cloud ? [] : o.setupDevices.filter((x) => x.revoked === true).map((x) => x.name));
+  const approved = list.filter(isApproved);
+  const names = new Set(approved.map((d) => d.name));
+  const rows = approved.map((d) => {
+    if (revokedHere.has(d.name))
+      return { ...d, silent: false, reconnect: false, canKeep: false, removed: true as const };
+    const canKeep =
+      Number(d.sessions ?? 0) === 0
+        ? false
+        : o.cloud
+          ? typeof d.id === 'string' && d.id !== ''
+          : o.setupDevices.some((x) => x.name === d.name && x.self !== true);
+    const sends = d.transport === 'push' || d.transport === 'cloud';
+    const last = Number(d.last_sync ?? 0) * 1000;
+    return {
+      ...d,
+      silent: sends && o.now - last > SILENT_MS,
+      reconnect: !o.cloud && o.setupDevices.some((x) => x.name === d.name && x.self !== true),
+      canKeep,
+    };
+  });
+  const kept = list.filter((d) => d.status === 'revoked' && Number(d.sessions ?? 0) > 0 && !names.has(d.name));
+  return rows.concat(
+    kept
+      .filter((d, i) => kept.findIndex((x) => x.name === d.name) === i)
+      .map((d) => ({ ...d, silent: false, reconnect: false, canKeep: false, removed: true as const })),
+  );
+}
+
 export function publicView<S extends DeviceState>(state: S): S {
   const s = JSON.parse(JSON.stringify(state)) as S;
   for (const d of s.devices) {
@@ -217,23 +243,23 @@ export function publicView<S extends DeviceState>(state: S): S {
   return s;
 }
 
-// ------------------------------------------------------------ cloud brain ----
-// the design: devices ask the cloud brain to join (POST /api/join); the owner
-// (this panel, with the owner token) sees them as "wants to join" and decides.
+const INSTALL_SH = 'https://thoth.build/install.sh';
+const INSTALL_PS1 = 'https://thoth.build/install.ps1';
+const FLAGS = { join: ['--join', '-Join'], hub: ['--hub', '-Hub'], name: ['--name', '-Name'] } as const;
 
-/** Join commands for a cloud brain. No code: the device asks and waits for Approve. The brain's
- * address is passed too, so the cloud brain can serve join.sh/join.ps1 as plain static files. */
 export function cloudCommands(url: string, code = '', name = ''): JoinCommands {
-  const args = [code, name].filter(Boolean).join(' ');
+  if (!/^[\w.:/[\]-]+$/.test(url) || ![code, name].every((v) => /^([A-Za-z0-9][\w.-]*)?$/.test(v)))
+    throw new Error(`"${url} ${code} ${name}" is not allowed in the join line (letters, digits and . : / - only)`);
+  const opt = (i: 0 | 1): string =>
+    [...(code ? [FLAGS.join[i], code] : []), FLAGS.hub[i], url, ...(name ? [FLAGS.name[i], name] : [])].join(' ');
   return {
-    posix: posixJoin(`${url}/join.sh`, `--hub ${url}${args ? ' ' + args : ''}`),
-    windows: `& ([scriptblock]::Create((iwr -UseBasicParsing ${url}/join.ps1).Content)) -HubUrl ${url}${args ? ' ' + args : ''}`,
+    posix: `curl -fsSL ${INSTALL_SH} | bash -s -- ${opt(0)}`,
+    windows: `& ([scriptblock]::Create((irm ${INSTALL_PS1}))) ${opt(1)}`,
   };
 }
 
-export const LATER_MS = 60 * 60_000; // "Later": ask again in an hour (or after a restart of the decision)
+export const LATER_MS = 60 * 60_000;
 
-/** One row of the cloud brain's GET /api/devices (the fields this code reads). */
 export interface CloudDeviceRow {
   id?: unknown;
   name?: unknown;
@@ -249,6 +275,8 @@ export interface CloudDeviceRow {
   created?: unknown;
   online?: unknown;
   last_heartbeat?: unknown;
+  digits?: unknown;
+  agents?: unknown;
 }
 
 export interface CloudItem {
@@ -262,12 +290,11 @@ export interface CloudItem {
   error: string;
   self: boolean;
   joined: boolean;
-  /** when the device asked (ms), 0 when the brain does not say */
   asked: number;
-  /** from the brain's heartbeat: true/false, null = no heartbeat data (an old agent) */
+  digits: string;
   online: boolean | null;
-  /** ms; 0 = no heartbeat */
   lastHeartbeat: number;
+  agents: AgentReport[];
 }
 
 export interface CloudLists {
@@ -278,13 +305,11 @@ export interface CloudLists {
   revoked: CloudItem[];
 }
 
-/** String(a || b || '') of the old code: the first truthy value as text. */
 const textOr = (...values: unknown[]): string => {
   const v = values.find((x) => truthy(x));
   return v === undefined ? '' : text(v);
 };
 
-/** GET /api/devices of the cloud brain -> lists for the page. `later` = { id: until }. */
 export function cloudView(
   list: unknown,
   {
@@ -297,8 +322,6 @@ export function cloudView(
   for (const d of Array.isArray(list) ? (list as CloudDeviceRow[]) : []) {
     const id = text(d.id ?? d.name ?? '');
     if (!id) continue;
-    // the real brain also lists devices it pulls itself (its own machine): show them only when they
-    // have sessions, and never offer decisions for them
     const joined = !truthy(d.transport) || d.transport === 'cloud';
     if (!joined && !Number(d.sessions)) continue;
     const ls = Number([d.last_seen, d.lastSeen].find((x) => truthy(x)) ?? 0);
@@ -313,9 +336,11 @@ export function cloudView(
       error: textOr(d.last_error, d.error),
       self: Boolean(selfName) && d.name === selfName,
       joined,
+      digits: typeof d.digits === 'string' ? d.digits : '',
       asked: Number(d.created) > 0 ? Number(d.created) * (Number(d.created) < 1e12 ? 1000 : 1) : 0,
       online: typeof d.online === 'boolean' ? d.online : null,
       lastHeartbeat: Number(d.last_heartbeat ?? 0) * 1000 || 0,
+      agents: readReports(d.agents),
     };
     if (item.status === 'pending') ((later[id] ?? 0) > now ? out.later : out.pending).push(item);
     else if (Object.hasOwn(out, item.status)) out[item.status as keyof CloudLists].push(item);
@@ -323,7 +348,7 @@ export function cloudView(
   return out;
 }
 
-export type ConnectErrorKind = 'link' | 'unreachable' | 'certificate' | 'notbrain' | 'refused';
+export type ConnectErrorKind = 'link' | 'unreachable' | 'certificate' | 'notbrain' | 'refused' | 'elsewhere';
 
 export interface ConnectError {
   kind: string;
@@ -332,16 +357,15 @@ export interface ConnectError {
   steps?: string[];
 }
 
-/** A failed connect (link, network, certificate, key) in plain words, with what to check. */
 export function connectError(kind: string, host = ''): ConnectError {
   const E: Record<string, { title: string; error: string; steps: string[] }> = {
     link: {
-      title: 'This is not a connect link',
-      error: 'A connect link starts with ccbrain:// and ends with a long key after #. Copy the whole line again.',
+      title: 'This is not a first-device link',
+      error: 'A first-device link starts with ccbrain:// and ends with #code= and a code. Copy the whole line again.',
       steps: [
-        'On your server, find the line the install printed: ccbrain://…/#…',
-        'Copy all of it, with nothing before or after it.',
-        'Paste it here and choose Connect.',
+        'On your server run  sudo brain-server first-device  and copy the line it prints: ccbrain://…/#code=…',
+        'It works for 15 minutes. Older? Run the same command again for a new link.',
+        'Copy all of it, with nothing before or after it, paste it here and choose Connect.',
       ],
     },
     unreachable: {
@@ -371,11 +395,20 @@ export function connectError(kind: string, host = ''): ConnectError {
       ],
     },
     refused: {
-      title: 'The brain refused the key',
-      error: 'The server is your brain, but it did not accept the key in this link. The link may be old.',
+      title: 'The brain refused this computer',
+      error:
+        'The server is your brain, but it did not accept this code or key. A first-device code works once, for 15 minutes, and only while the brain has no computer.',
       steps: [
-        'Copy the newest link from your server.',
-        'If the key was changed on the server, use the new link it printed.',
+        'On the server run  sudo brain-server first-device  and use the new link.',
+        'If the brain already has a computer: join from it instead (a join request, or a one-time code made there).',
+      ],
+    },
+    elsewhere: {
+      title: 'This computer joined another brain',
+      error: `This computer already joined ${host}. It stays there.`,
+      steps: [
+        'To move it: quit Thoth, delete cloud-device.json in its settings folder (~/.config/cc-panel), open Thoth and try again.',
+        'Also remove it from the old brain (All Devices on another computer there).',
       ],
     },
   };
@@ -383,7 +416,6 @@ export function connectError(kind: string, host = ''): ConnectError {
 }
 const CERT_CODES = /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ALTNAME|ERR_TLS|SSL|EPROTO/i;
 
-/** A device file (the panel's own or the device agent's), the fields this code reads. */
 export interface DeviceConf {
   token?: string;
   mode?: string;
@@ -391,35 +423,94 @@ export interface DeviceConf {
   [key: string]: unknown;
 }
 
-/**
- * One computer, one identity on the cloud brain. This computer can hold two device files: the
- * panel's own (<panel home>/cloud-device.json) and the device agent's (~/.cc-brain/device.json,
- * from the join command). When the agent's file is for the same brain, it is the identity of this
- * computer: the panel uses it too, and does not push when the agent pushes on its own schedule
- * (its log changed in the last AGENT_ACTIVE_MS). Otherwise the panel's own file.
- * own, agent: parsed files or null. hub: the brain the panel is connected to.
- * Returns { which: 'agent' | 'own', conf, push } or null.
- */
 export const AGENT_ACTIVE_MS = 15 * 60_000;
 export function pickIdentity({
   own,
   agent,
-  hub,
   agentLogAge = Infinity,
 }: {
   own?: DeviceConf | null;
   agent?: DeviceConf | null;
-  hub?: string | null;
   agentLogAge?: number;
 }): { which: 'agent' | 'own'; conf: DeviceConf; push: boolean } | null {
   const ok = (c: DeviceConf | null | undefined): c is DeviceConf => Boolean(c?.token) && c?.mode === 'cloud';
-  if (ok(agent) && ne(hub) && agent.hub === hub)
+  if (ok(agent) && (!ok(own) || own.hub === agent.hub))
     return { which: 'agent', conf: agent, push: !(agentLogAge < AGENT_ACTIVE_MS) };
   if (ok(own)) return { which: 'own', conf: own, push: true };
   return null;
 }
 
-/** A device name from this computer's host name (a-z, 0-9, -; same rule as device_agent.own_name). */
+export const agentFile = (env: NodeJS.ProcessEnv = process.env): string =>
+  ne(env['CC_DEVICE_AGENT_FILE']) ? env['CC_DEVICE_AGENT_FILE'] : path.join(os.homedir(), '.cc-brain', 'device.json');
+
+export function testAgentFile(
+  env: NodeJS.ProcessEnv,
+  testTag: string,
+  home: string,
+  defaultHome: string = path.join(os.homedir(), '.config', 'cc-panel'),
+): string | null {
+  if (ne(env['CC_DEVICE_AGENT_FILE'])) return null;
+  return testTag !== '' || !sameFolder(home, defaultHome) ? path.join(home, 'no-agent-device.json') : null;
+}
+
+function sameFolder(a: string, b: string): boolean {
+  const norm = (p: string): string => {
+    const r = path.resolve(p);
+    return process.platform === 'darwin' || process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  return norm(a) === norm(b);
+}
+
+export function secureHub(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === 'https:' || (u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function identityAt(
+  home: string,
+  agent: string = agentFile(),
+  now: number = Date.now(),
+): (NonNullable<ReturnType<typeof pickIdentity>> & { file: string }) | null {
+  let agentLogAge = Infinity;
+  try {
+    agentLogAge = now - fs.statSync(path.join(path.dirname(agent), 'device-agent.log')).mtimeMs;
+  } catch {}
+  const own = path.join(home, 'cloud-device.json');
+  const id = pickIdentity({
+    own: readJson(own) as DeviceConf | null,
+    agent: readJson(agent) as DeviceConf | null,
+    agentLogAge,
+  });
+  return id && { ...id, file: id.which === 'agent' ? agent : own };
+}
+
+export interface CloudBrain {
+  url: string;
+  token: string;
+  device: string;
+  file: string;
+  push: boolean;
+}
+export function cloudBrain(home: string, agent: string = agentFile(), now: number = Date.now()): CloudBrain | null {
+  const id = identityAt(home, agent, now);
+  const url = typeof id?.conf.hub === 'string' ? id.conf.hub.replace(/\/+$/, '') : '';
+  if (!id || !secureHub(url)) return null;
+  const device = id.conf['device'];
+  return {
+    url,
+    token: String(id.conf.token),
+    device: typeof device === 'string' ? device : '',
+    file: id.file,
+    push: id.push,
+  };
+}
+
 export function hostName(host: string = os.hostname()): string {
   const n = (host.split('.')[0] ?? '')
     .toLowerCase()
@@ -428,12 +519,10 @@ export function hostName(host: string = os.hostname()): string {
     .slice(0, 31);
   return n || 'computer';
 }
-/** Network error code (ECONNREFUSED, CERT_HAS_EXPIRED, ...) -> connectError kind. */
 export function errorKind(code: unknown): 'certificate' | 'unreachable' {
   return CERT_CODES.test(truthy(code) ? String(code) : '') ? 'certificate' : 'unreachable';
 }
 
-/** A JSON file, or null when it is missing or not JSON. */
 export function readJson(file: string): unknown {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));

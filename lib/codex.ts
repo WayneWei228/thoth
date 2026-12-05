@@ -1,18 +1,11 @@
-// Codex sessions in the panel: the same tmux window model as Claude Code, but the
-// window runs the OpenAI Codex CLI (`codex`). This file holds everything that is Codex-specific:
-//   - the command the panel types (brain MCP tools + prompt hook passed with -c, never written
-//     into the user's ~/.codex/config.toml; the update prompt is switched off),
-//   - the screen parser (idle / working / needs + menu options), tested against saved screens,
-//   - the session records ("rollouts") in ~/.codex/sessions: find a window's session id, the last
-//     reply and prompt, the chat items and the history of a folder.
-// Checked with codex-cli 0.163.0 and 0.167.0 (2026-11-10).
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import type { AssistantItem, ChatItem, ToolBlock } from './chat.ts';
-import type { BrainFiles, Hooks } from './claude_args.ts';
+import type { BrainFiles, HookShell, Hooks } from './claude_args.ts';
+import { binVersion, binVersionAsync, findBin } from './agents/bin.ts';
+import * as Procs from './procs.ts';
 import type { MenuOption, ScreenState } from './screen.ts';
 import { ne, text as textOfValue, truthy } from './truthy.ts';
 
@@ -22,9 +15,6 @@ const shq = (s: string): string => `'${s.replaceAll("'", String.raw`'\''`)}'`;
 const codexHome = (): string => (process.env['CODEX_HOME'] ?? '') || path.join(os.homedir(), '.codex');
 const at0 = (lines: readonly string[], i: number): string => lines[i] ?? '';
 
-// ---------- command ----------
-
-/** A value as TOML (for `codex -c key=value`): strings, numbers, booleans, arrays, inline tables. */
 export function toml(v: unknown): string {
   if (Array.isArray(v)) return `[${(v as unknown[]).map((x) => toml(x)).join(',')}]`;
   if (v !== null && typeof v === 'object')
@@ -35,16 +25,7 @@ export function toml(v: unknown): string {
   return textOfValue(v);
 }
 
-/**
- * The text after `codex` (starts with a space). brain = { mcp, settings } (the brain's session
- * files, the same ones Claude gets with --mcp-config / --settings) or null.
- * Codex reads Claude-format UserPromptSubmit hooks (stdin {prompt, cwd, session_id, …}, output
- * hookSpecificOutput.additionalContext), so the brain's hook works unchanged.
- */
 const BRAIN_ENV = ['CC_BRAIN_URL', 'CC_BRAIN_TOKEN', 'CC_BRAIN_DIR', 'CC_BRAIN_PORT', 'CC_PANEL_HOME'];
-// The panel's state hooks for Codex (lib/hookstate.ts). Codex 0.167 has no Notification event and
-// sends Interrupt on Esc. Codex asks once to trust new hook commands ("Hooks need review"); the
-// commands depend only on the port, so the trust stays for later sessions.
 export const STATE_EVENTS = [
   'SessionStart',
   'UserPromptSubmit',
@@ -55,6 +36,8 @@ export const STATE_EVENTS = [
   'Interrupt',
   'SessionEnd',
 ];
+export const hookShell = (platform: NodeJS.Platform = process.platform): HookShell =>
+  platform === 'win32' ? 'powershell' : 'sh';
 
 interface McpServer {
   command?: unknown;
@@ -64,7 +47,7 @@ interface McpServer {
 
 export function codexArgs(brain: BrainFiles | null | undefined, hooks: Hooks | null = null): string {
   const out = ['check_for_update_on_startup=false'];
-  const groups: Record<string, unknown[]> = {}; // event -> matcher groups (the brain's prompt hook first, then the state hooks)
+  const groups: Record<string, unknown[]> = {};
   if (brain) {
     try {
       const file = JSON.parse(fs.readFileSync(brain.mcp, 'utf8')) as { mcpServers?: Record<string, McpServer> } | null;
@@ -74,29 +57,22 @@ export function codexArgs(brain: BrainFiles | null | undefined, hooks: Hooks | n
         const t: Record<string, unknown> = { command: s.command };
         if (Array.isArray(s.args)) t['args'] = s.args;
         if (truthy(s.env) && typeof s.env === 'object') t['env'] = s.env;
-        // Codex starts MCP servers with a clean environment; the brain's settings must pass through
-        // (found by a test run: without this the tools asked the default local brain)
         t['env_vars'] = BRAIN_ENV;
         out.push(`mcp_servers.${name}=${toml(t)}`);
       }
-    } catch {
-      /* no MCP file: no tools */
-    }
+    } catch {}
     try {
       const file = JSON.parse(fs.readFileSync(brain.settings, 'utf8')) as { hooks?: Record<string, unknown> } | null;
       const brainHooks = file?.hooks ?? {};
       const ups = brainHooks['UserPromptSubmit'];
       if (Array.isArray(ups)) groups['UserPromptSubmit'] = [...(ups as unknown[])];
-    } catch {
-      /* no hook */
-    }
+    } catch {}
   }
   for (const [e, g] of Object.entries(hooks ?? {})) if (Array.isArray(g)) groups[e] = [...(groups[e] ?? []), ...g];
   for (const [e, g] of Object.entries(groups)) out.push(`hooks.${e}=${toml(g)}`);
   return out.map((x) => ` -c ${shq(x)}`).join('');
 }
 
-/** The full command line for a window: a new session, or `codex resume <sid>`. */
 export function command(
   sid: string | null | undefined,
   brain: BrainFiles | null | undefined,
@@ -111,35 +87,38 @@ export interface Availability {
   reason?: string;
 }
 
-/** Is the codex CLI installed? { available, reason, version } (cached for a minute). */
 let availCache: { t: number; v: Availability } | null = null;
-export function availability(): Availability {
-  if (availCache && Date.now() - availCache.t < 60_000) return availCache.v;
+function availabilityOf(bin: string | null, out: string | null): Availability {
   let v: Availability;
-  try {
-    const out = execFileSync('codex', ['--version'], {
-      encoding: 'utf8',
-      timeout: 10_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    const loggedIn = fs.existsSync(path.join(codexHome(), 'auth.json')) || ne(process.env['OPENAI_API_KEY']);
-    v = loggedIn
-      ? { available: true, version: out }
-      : { available: true, version: out, reason: 'Codex is installed but not signed in. Run: codex login' };
-  } catch {
+  if (bin === null) {
     v = {
       available: false,
       reason: 'Codex is not installed. Install it with: npm install -g @openai/codex, then run: codex login',
     };
+  } else if (out === null) {
+    v = { available: false, reason: `Codex was found at ${bin} but it does not run here. Install it again.` };
+  } else {
+    const loggedIn = fs.existsSync(path.join(codexHome(), 'auth.json')) || ne(process.env['OPENAI_API_KEY']);
+    v = loggedIn
+      ? { available: true, version: out }
+      : { available: true, version: out, reason: 'Codex is installed but not signed in. Run: codex login' };
   }
   availCache = { t: Date.now(), v };
   return v;
 }
-
-// ---------- screen ----------
+export function availability(): Availability {
+  if (availCache && Date.now() - availCache.t < 60_000) return availCache.v;
+  const bin = findBin('codex');
+  return availabilityOf(bin, bin === null ? null : binVersion(bin));
+}
+export async function availabilityAsync(): Promise<Availability> {
+  if (availCache && Date.now() - availCache.t < 60_000) return availCache.v;
+  const bin = findBin('codex');
+  return availabilityOf(bin, bin === null ? null : await binVersionAsync(bin));
+}
 
 const MENU_HINT = /enter (to )?(confirm|continue|select)|esc to cancel|esc (back|skip)|press enter/i;
-const OPT = /^(\s*)(›|\s)\s(\d+)\.\s+(\S.*)$/; // "› 1. Yes, proceed (y)" or "  2. Skip"
+const OPT = /^(\s*)(›|\s)\s(\d+)\.\s+(\S.*)$/;
 
 function screenLines(text: string | null | undefined): string[] {
   const lines = (text ?? '')
@@ -150,16 +129,10 @@ function screenLines(text: string | null | undefined): string[] {
   return lines;
 }
 
-/**
- * Codex's screen -> { state, last, options, selected, question, live } (same shape as
- * lib/screen.ts parseScreen for Claude). States: 'needs' (a numbered menu: approval, folder
- * trust, hook review, …), 'working' ("Working (12s • esc to interrupt)"), else 'idle'.
- */
 export function parseScreen(text: string | null | undefined): ScreenState {
   const lines = screenLines(text);
   const tail = lines.slice(-30);
 
-  // a menu: the last "› N." line with numbered siblings at the same indent, and a key hint below
   let at = -1;
   for (let i = tail.length - 1; i >= Math.max(0, tail.length - 16); i--) {
     const m = OPT.exec(at0(tail, i));
@@ -203,7 +176,6 @@ export function parseScreen(text: string | null | undefined): ScreenState {
         hinted = true;
         break;
       }
-    // the heading that asks: "Would you like to run …?", "Trust this folder? …", "Hooks need review"
     const above = tail
       .slice(Math.max(0, a - 12), a)
       .map((l) => l.trim())
@@ -231,7 +203,6 @@ export function parseScreen(text: string | null | undefined): ScreenState {
   else if (live || /esc to interrupt/i.test(tail.join('\n'))) state = 'working';
   else state = 'idle';
 
-  // last reply line on the screen ("• text"), skipping tool lines; the transcript is preferred
   let last = '';
   for (let i = lines.length - 1; i >= 0; i--) {
     const l = at0(lines, i).trim();
@@ -250,14 +221,13 @@ export function parseScreen(text: string | null | undefined): ScreenState {
     selected,
     question,
     live: state === 'working' ? live : '',
+    background: false,
   };
 }
 
-// Placeholders Codex shows (dim) in an empty input box.
 const PLACEHOLDER =
   /^(Ask Codex to do anything|Find and fix a bug in @filename|Improve documentation in @filename|Explain this codebase|Summarize recent commits|Implement \{feature\}|Write tests for @filename|Run \/review on my current changes|Use \/skills to list available skills)$/;
 
-/** The text in Codex's input box: the last "› …" line (plus its wrapped lines) above the footer. */
 export function inputBoxText(screen: string | null | undefined): string {
   const lines = screenLines(screen);
   let at = -1;
@@ -279,8 +249,6 @@ export function inputBoxText(screen: string | null | undefined): string {
   return PLACEHOLDER.test(text) ? '' : text;
 }
 
-// ---------- session records (~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl) ----------
-
 export interface RolloutMeta {
   id: string;
   cwd: string;
@@ -290,7 +258,7 @@ export interface RolloutMeta {
   subagent: boolean;
 }
 
-const metaCache = new Map<string, RolloutMeta>(); // file -> meta (the first line never changes)
+const metaCache = new Map<string, RolloutMeta>();
 export function readMeta(file: string): RolloutMeta | null {
   const hit = metaCache.get(file);
   if (hit) return hit;
@@ -322,7 +290,6 @@ export function readMeta(file: string): RolloutMeta | null {
   return meta;
 }
 
-/** All rollout files, newest first (by name: rollout-YYYY-MM-DDTHH-MM-SS-…). */
 function rolloutFiles(): string[] {
   const root = path.join(codexHome(), 'sessions');
   const out: string[] = [];
@@ -342,7 +309,7 @@ function rolloutFiles(): string[] {
   return out;
 }
 
-const fileCache = new Map<string, string>(); // sid -> file
+const fileCache = new Map<string, string>();
 export function rolloutFile(sid: string | null | undefined): string | null {
   if (!ne(sid) || !SID.test(sid)) return null;
   const c = fileCache.get(sid);
@@ -359,17 +326,11 @@ const real = (p: string): string => {
     return p;
   }
 };
-/** A user's own interactive session (not `codex exec`, not a subagent or guardian review). */
 export const isUserThread = (m: RolloutMeta | null | undefined): m is RolloutMeta => {
   if (m === null || m === undefined || !m.id) return false;
   return m.originator !== 'codex_exec' && !m.subagent && (!m.threadSource || m.threadSource === 'user');
 };
 
-/**
- * The session a new Codex window started: the oldest user thread in `folder` that began after
- * `sinceMs` (with 5 s slack) and is not already some other window's (`claimed`). Codex writes the
- * file when the first message is sent, so a fresh window has no id until then.
- */
 export function discover(folder: string, sinceMs: number, claimed: Set<string> = new Set()): string {
   const want = real(folder);
   let best: { sid: string; t: number; file: string } | null = null;
@@ -385,7 +346,16 @@ export function discover(folder: string, sinceMs: number, claimed: Set<string> =
   return best ? best.sid : '';
 }
 
-/** Thread names Codex keeps in session_index.jsonl (the last entry per id wins). */
+export function received(win: { sid: string; folder: string; started: number }, text: string, since: number): boolean {
+  const sid = SID.test(win.sid) ? win.sid : win.started ? discover(win.folder, win.started) : '';
+  if (!sid) return false;
+  const flat = (s: string): string => s.replace(/\s+/g, ' ').trim().slice(0, 200);
+  const want = flat(text);
+  return chat(sid).items.some(
+    (it) => it.role === 'user' && Date.parse(it.ts ?? '') >= since - 2000 && flat(it.text) === want,
+  );
+}
+
 let indexCache: { mtime: number; map: Map<string, string> } = { mtime: 0, map: new Map() };
 function threadNames(): Map<string, string> {
   const f = path.join(codexHome(), 'session_index.jsonl');
@@ -401,9 +371,7 @@ function threadNames(): Map<string, string> {
     try {
       const j = JSON.parse(l) as { id?: string; thread_name?: string } | null;
       if (j && ne(j.id) && ne(j.thread_name)) map.set(j.id, j.thread_name);
-    } catch {
-      /* skip */
-    }
+    } catch {}
   }
   indexCache = { mtime: st.mtimeMs, map };
   return map;
@@ -420,7 +388,6 @@ const textOf = (content: unknown): string =>
     .map((c) => (c && (c.type === 'input_text' || c.type === 'output_text') ? c.text : ''))
     .join(' ');
 
-/** One rollout line (the fields this code reads). */
 interface RolloutLine {
   type?: string;
   timestamp?: string;
@@ -458,7 +425,6 @@ export interface CodexInfo {
   busy: boolean;
 }
 
-/** Last reply, last prompt, title and time of the newest message: same shape as transcriptInfo. */
 const infoCache = new Map<string, { mtime: number; v: CodexInfo }>();
 export function info(sid: string): CodexInfo | null {
   const file = rolloutFile(sid);
@@ -485,9 +451,6 @@ export function info(sid: string): CodexInfo | null {
     const j = parseLine(lines[i]);
     if (j === null) continue;
     const p = j.payload ?? {};
-    // Is a turn running? The newest of task_started / task_complete / turn_aborted decides. The
-    // screen alone cannot tell: between a short message and the next tool call Codex shows no
-    // "Working" line (found by a test run, 2026-11-10).
     if (busy === null && j.type === 'event_msg') {
       if (p.type === 'task_started') busy = true;
       else if (p.type === 'task_complete' || p.type === 'turn_aborted') busy = false;
@@ -516,7 +479,6 @@ export function info(sid: string): CodexInfo | null {
   return v;
 }
 
-/** A tool call's one-line summary: the shell command when there is one. */
 function toolSummary(name: string | undefined, input: unknown): { name: string; summary: string; detail?: string } {
   const s = truthy(input) ? textOfValue(input) : '';
   let m = /"?cmd"?\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(s) ?? /"command"\s*:\s*\[(.*?)\]/.exec(s);
@@ -524,24 +486,19 @@ function toolSummary(name: string | undefined, input: unknown): { name: string; 
     try {
       const full = JSON.parse(`"${m[1] ?? ''}"`) as string;
       const summary = full.replaceAll(/\s+/g, ' ').slice(0, 160);
-      // the whole command with its lines, for an opened card (as lib/chat.ts toolDetail)
       const detail = full.trim().slice(0, 4000);
       return { name: 'Bash', summary, ...(detail && detail !== summary ? { detail } : {}) };
-    } catch {
-      /* raw */
-    }
+    } catch {}
   }
   m = /\*\*\* (?:Update|Add|Delete) File: (\S+)/.exec(s);
   if (m) return { name: 'Edit', summary: m[1] ?? '' };
   return { name: (name ?? '') || 'tool', summary: s.replaceAll(/\s+/g, ' ').slice(0, 160) };
 }
 
-// a property JSON leaves out: for the phone's view (lib/media.ts), not sent to the web UI
 const hide = (o: object, k: string, v: unknown): void => {
   Object.defineProperty(o, k, { value: v, enumerable: false, writable: true });
 };
 
-/** The patch text of an apply_patch call (its input, or the JSON around it). */
 function patchText(raw: string): string {
   if (/^\*\*\* Begin Patch/.test(raw.trim())) return raw;
   try {
@@ -549,17 +506,15 @@ function patchText(raw: string): string {
     const v = [j?.input, j?.patch].find((x) => truthy(x));
     return textOfValue(v ?? raw);
   } catch {
-    return raw; /* raw text */
+    return raw;
   }
 }
 
-/** Chat items (same shape as lib/chat.ts parseTranscript) from a rollout file's text. */
 export function parseRollout(jsonl: string | null | undefined, { limit = 200 }: { limit?: number } = {}): ChatItem[] {
   const items: ChatItem[] = [],
     tools = new Map<string | undefined, ToolBlock>();
   let current: AssistantItem | null = null,
     cwd = '';
-  // the assistant item being built (asst() sets it; a getter keeps its declared type)
   const cur = (): AssistantItem | null => current;
   for (const line of (jsonl ?? '').split('\n')) {
     if (!line.trim()) continue;
@@ -582,7 +537,6 @@ export function parseRollout(jsonl: string | null | undefined, { limit = 200 }: 
     if (p.type === 'message' && p.role === 'user') {
       const text = textOf(p.content).trim();
       if (!text || HIDDEN_USER.test(text)) continue;
-      // a pasted image: { type: 'input_image', image_url: 'data:image/png;base64,…' }
       const images = (Array.isArray(p.content) ? (p.content as (ContentPart | null)[]) : [])
         .filter(
           (c): c is ContentPart & { image_url: string } =>
@@ -620,7 +574,6 @@ export function parseRollout(jsonl: string | null | undefined, { limit = 200 }: 
       };
       if (ne(detail)) t.detail = detail;
       hide(t, 'cwd', cwd);
-      // apply_patch: the patch text, for the phone's diff (lib/media.ts codexPatch)
       let raw = '';
       if (typeof p.input === 'string') raw = p.input;
       else if (typeof p.arguments === 'string') raw = p.arguments;
@@ -664,7 +617,6 @@ export interface CodexChat {
   items: ChatItem[];
 }
 
-/** Chat for a Codex session id: { sid, mtime, items } (cached by file time). */
 const chatCache = new Map<string, { mtime: number; v: CodexChat }>();
 export function chat(sid: string | null | undefined, limit = 300): CodexChat {
   const file = rolloutFile(sid);
@@ -691,7 +643,6 @@ export interface HistoryEntry {
   agent: 'codex';
 }
 
-/** The first real user message of a rollout file, from its start. */
 function firstMessage(f: string): string {
   try {
     const fd = fs.openSync(f, 'r');
@@ -707,13 +658,10 @@ function firstMessage(f: string): string {
         if (t && !HIDDEN_USER.test(t)) return t.slice(0, 140);
       }
     }
-  } catch {
-    /* unreadable */
-  }
+  } catch {}
   return '';
 }
 
-/** Previous Codex conversations in a folder (for "resume"), newest first: { sid, mtime, title, first, agent }. */
 export function history(folder: string, max = 25): HistoryEntry[] {
   const want = real(folder),
     names = threadNames(),
@@ -736,8 +684,6 @@ export function history(folder: string, max = 25): HistoryEntry[] {
   return out.toSorted((a, b) => b.mtime - a.mtime);
 }
 
-// ---------- Codex running outside the panel (a terminal, VS Code) ----------
-
 export interface CodexProcess {
   pid: number;
   ppid: number;
@@ -745,10 +691,6 @@ export interface CodexProcess {
   args: string;
 }
 
-/**
- * Live interactive Codex processes: the codex binary itself (not the node wrapper, not
- * `codex exec`, the app-server daemon, MCP or sandbox helpers). ps -> [{ pid, ppid, args, start }].
- */
 export function liveTuis(psText: string | null | undefined): CodexProcess[] {
   const SUB =
     /^(exec|e|app-server|exec-server|mcp|mcp-server|sandbox|login|logout|debug|apply|a|cloud|completion|features|doctor|update|review|agents|queue|archive|delete|unarchive|plugin|remote-control|app|migrate-rollouts|help)$/;
@@ -774,16 +716,13 @@ export function liveTuis(psText: string | null | undefined): CodexProcess[] {
   ]);
   const out: CodexProcess[] = [];
   for (const line of (psText ?? '').split('\n')) {
-    // pid ppid elapsed-seconds tty command
     const m = /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line.trim());
     if (!m) continue;
     const tty = m[4] ?? '',
       args = m[5] ?? '';
     const argv0 = args.split(/\s+/)[0] ?? '';
     if (!/(^|\/)codex$/.test(argv0)) continue;
-    // apps that bundle Codex (ChatGPT, Codex desktop) and the shared daemon are not the user's terminal sessions
     if (/\.app\/Contents\/|app-server-daemon/.test(argv0)) continue;
-    // an interactive Codex has a terminal; servers and helpers have none ("??")
     if (!tty || tty === '??' || tty === '?' || tty === '-') continue;
     const toks = args.slice(argv0.length).trim().split(/\s+/).filter(Boolean);
     let sub = '';
@@ -803,45 +742,6 @@ export function liveTuis(psText: string | null | undefined): CodexProcess[] {
   return out;
 }
 
-/** Files and working folder a process has open (lsof). */
-function openFiles(pid: number): string[] {
-  try {
-    const out = execFileSync('lsof', ['-p', String(pid), '-Fn'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return out
-      .split('\n')
-      .filter((l) => l.startsWith('n'))
-      .map((l) => l.slice(1));
-  } catch {
-    return [];
-  }
-}
-function cwdOf(pid: number): string {
-  try {
-    const out = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const l = out.split('\n').find((x) => x.startsWith('n'));
-    return l === undefined ? '' : l.slice(1);
-  } catch {
-    return '';
-  }
-}
-
-/** ps etime ([[dd-]hh:]mm:ss) as seconds, as the old code computed it. */
-function etimeSeconds(e: string): number {
-  const p = e.split(/[-:]/).map(Number);
-  const v = (i: number): number => p[i] ?? Number.NaN;
-  if (e.includes('-')) return v(0) * 86_400 + v(1) * 3600 + v(2) * 60 + v(3);
-  if (p.length === 3) return v(0) * 3600 + v(1) * 60 + v(2);
-  return v(0) * 60 + v(1);
-}
-
 export interface CodexRecord {
   pid: number;
   sessionId: string;
@@ -852,31 +752,11 @@ export interface CodexRecord {
   agent: 'codex';
 }
 
-/**
- * Codex sessions running outside the panel, as records in the same shape as Claude's
- * (~/.claude/sessions/<pid>.json): { pid, sessionId, cwd, kind: 'interactive', name, agent }.
- * inPanel(pid) says whether a process runs inside a panel pane. The session id is taken from
- * `codex resume <id>`, else from the record file the process has open, else (a Codex that talks
- * to the shared app-server daemon holds no file itself) the newest user thread of its folder that
- * started after it. A Codex that has not got its first message yet has no session to move.
- */
 export function outsideRecords(
   inPanel: (pid: string) => boolean,
   { ps = null }: { ps?: string | null } = {},
 ): CodexRecord[] {
-  let text = ps;
-  if (text === null) {
-    try {
-      text = execFileSync('ps', ['-axo', 'pid=,ppid=,etime=,tty=,command='], { encoding: 'utf8', timeout: 5000 });
-    } catch {
-      return [];
-    }
-    // etime is [[dd-]hh:]mm:ss: turn it into seconds for liveTuis
-    text = text
-      .split('\n')
-      .map((l) => l.replace(/^(\s*\d+\s+\d+\s+)(\S+)/, (_whole, a: string, e: string) => a + String(etimeSeconds(e))))
-      .join('\n');
-  }
+  const text = ps ?? Procs.psText(Procs.procTableSync());
   const tuis = liveTuis(text).filter((t) => !inPanel(String(t.pid)));
   const taken = new Set<string>(),
     out: CodexRecord[] = [];
@@ -885,7 +765,7 @@ export function outsideRecords(
     let cwd = '';
     if (!sid) {
       const mine = path.join(codexHome(), 'sessions') + path.sep;
-      const held = openFiles(t.pid)
+      const held = Procs.openFiles(t.pid)
         .filter((f) => f.startsWith(mine) && /\/rollout-[^/]*\.jsonl$/.test(f))
         .map((f) => readMeta(f))
         .filter((m) => isUserThread(m));
@@ -895,9 +775,8 @@ export function outsideRecords(
         cwd = first.cwd;
       }
     }
-    if (!cwd) cwd = cwdOf(t.pid) || (sid ? (readMeta(rolloutFile(sid) ?? '')?.cwd ?? '') : '') || '';
+    if (!cwd) cwd = Procs.cwdOf(t.pid) || (sid ? (readMeta(rolloutFile(sid) ?? '')?.cwd ?? '') : '') || '';
     if (!sid && cwd) sid = discover(cwd, t.start, taken);
-    // only sessions of this panel's Codex home (CODEX_HOME), like Claude's records under ~/.claude
     if (!sid || taken.has(sid) || !ne(rolloutFile(sid))) continue;
     taken.add(sid);
     out.push({

@@ -1,14 +1,3 @@
-// macOS permissions for Claude sessions in Thoth (Accessibility, Screen Recording), shown on the
-// setup page like `agent-desktop permissions --guide` (user, 2026-11-15): detect the state, open the
-// exact System Settings pane, show which app to drag into the list, check again until it is granted.
-//
-// macOS grants these per app: a process gets the grant of its "responsible" app (the app that
-// started it, for Thoth sessions normally ~/Applications/Thoth.app). So the state is read by
-// lib/permission_probe.ts (osascript, a plain binary that gets the same app) run INSIDE the panel's
-// tmux server (`tmux run-shell`). No tmux server yet: the probe runs from this server. The state
-// counts only when the responsible app is Thoth or a terminal app: a tmux server that no app
-// started charges each binary to itself, and a grant for some other app would not help the
-// sessions (user, 2026-11-16: never ask to grant Python).
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,7 +30,6 @@ export const PERMS: Perm[] = [
 ];
 export const DEFAULT_APP = path.join(os.homedir(), 'Applications', 'Thoth.app');
 
-/** The app bundle that holds `bin` ("/A/Thoth.app/Contents/MacOS/X" -> "/A/Thoth.app"), else bin. */
 export function appOf(bin: string | null | undefined): string {
   const m = /^(.*?\.app)\//.exec(bin ?? '');
   return m ? (m[1] ?? '') : (bin ?? '');
@@ -63,7 +51,6 @@ interface ProbeJson {
   responsible?: string;
 }
 
-/** Parse the probe's (or agent-desktop's) output into { accessibility, screen_recording, app } or null. */
 export function parse(out: string | null | undefined): PermResult | null {
   const line = (out ?? '')
     .split('\n')
@@ -77,7 +64,7 @@ export function parse(out: string | null | undefined): PermResult | null {
   } catch {
     return null;
   }
-  const d = j.data && j.command === 'permissions' ? j.data : j; // agent-desktop wraps it in { data }
+  const d = j.data && j.command === 'permissions' ? j.data : j;
   const st = (v: unknown): PermState => {
     const s = typeof v === 'object' && v !== null ? (v as { state?: unknown }).state : v;
     return s === 'granted' || s === 'denied' ? s : 'unknown';
@@ -98,7 +85,6 @@ function run(cmd: string, args: string[], ms = 3000): Promise<string> {
     });
   });
 }
-/** The apps whose grant a session can use: Thoth, or the terminal app that runs the tmux server. */
 const SESSION_APPS = /^(Thoth|Terminal|iTerm2?|Ghostty|WezTerm|kitty|Alacritty|Warp|Hyper|Tabby)$/i;
 export const sessionApp = (app: string | null | undefined): boolean =>
   /\.app$/.test(app ?? '') && SESSION_APPS.test(appName(app ?? ''));
@@ -108,11 +94,9 @@ export interface ProbeOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** Read the state now. `tmuxArgs` selects the panel's tmux server. Never prompts, never opens a window. */
 export async function probe({ tmuxArgs = ['-u'], env = process.env }: ProbeOptions = {}): Promise<PermResult | null> {
   const fake = env['CC_SETUP_FAKE_PERMS'] ?? '';
   if (fake) {
-    // tests: "accessibility=denied,screen_recording=granted", or a file that holds it
     const text = fake.startsWith('/') ? fs.readFileSync(fake, 'utf8').trim() : fake;
     const kv = new Map(text.split(',').map((p): [string, string] => [p.split('=')[0] ?? '', p.split('=')[1] ?? '']));
     return {
@@ -135,7 +119,6 @@ interface Cache {
   pending: Promise<PermResult | null> | null;
 }
 let cache: Cache = { at: 0, value: null, pending: null };
-/** probe() at most once per 1.5 s (the setup page asks every 2 s while the user fixes something). */
 export function state(opts?: ProbeOptions): Promise<PermResult | null> {
   if (Date.now() - cache.at < 1500) return Promise.resolve(cache.value);
   cache.pending ??= probe(opts).then(
@@ -167,9 +150,8 @@ export interface PermCheck {
   steps?: string[];
 }
 
-/** Setup checks (lib/setup.ts shape) for a probe result: one per permission, optional, with the guide. */
 export function checks(st: PermResult | null | undefined): PermCheck[] {
-  if (!st || (st.app && !sessionApp(st.app))) return []; // never tell the user to grant some other app
+  if (!st || (st.app && !sessionApp(st.app))) return [];
   const app = st.app || DEFAULT_APP,
     name = appName(app);
   const where = app.startsWith(os.homedir() + '/') ? '~' + app.slice(os.homedir().length) : app;

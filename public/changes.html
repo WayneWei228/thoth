@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Changes</title>
+<script src="/look.js"></script>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/changes.css">
+<style id="palette"></style>
+</head>
+<body>
+<header id="bar">
+  <div id="summary" class="summary"></div>
+  <div id="total" class="total"></div>
+  <div class="tools">
+    <div class="seg" role="group" aria-label="Layout">
+      <button id="layout-split" type="button" title="Side by side">Side by side</button>
+      <button id="layout-inline" type="button" title="Inline">Inline</button>
+    </div>
+    <button id="prev" type="button" title="Previous change (Shift+F7)" aria-label="Previous change">↑</button>
+    <button id="next" type="button" title="Next change (F7)" aria-label="Next change">↓</button>
+    <button id="refresh" type="button" title="Read the changes again" aria-label="Refresh">⟳</button>
+  </div>
+</header>
+<main>
+  <ul id="files" class="files" role="listbox" aria-label="Changed files"></ul>
+  <div id="files-sash" class="sash" role="separator" aria-orientation="vertical" aria-label="Width of the file list" title="Drag to resize. Double-click for the default width."></div>
+  <section id="diff" class="diffpane">
+    <div class="diff-head"><span id="diff-path" class="diff-path"></span><span id="diff-note" class="diff-note"></span></div>
+    <div class="diff-wrap">
+      <div id="diff-body" class="diff-body"></div>
+      <div id="split-sash" class="sash hidden" role="separator" aria-orientation="vertical" aria-label="Width of the two sides" title="Drag to resize. Double-click for equal sides."></div>
+    </div>
+    <div id="hbar" class="hbar hidden"><div id="hbar-inner"></div></div>
+  </section>
+</main>
+<script type="module" src="/changes.js"></script>
+</body>
+</html>

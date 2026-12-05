@@ -9,13 +9,9 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
 <style>
-  /* The setup page uses the panel's own tokens and components (style.css): --bg, --panel, --side, --line,
-     --text, --muted (older names of --paper, --separator, --ink, --soft), --accent, --red, --amber, --green, .btn, .pill, .spin, input. Nothing here defines a colour.
-     The two blocks below only serve ?theme=light|dark. They must hold the same values as style.css
-     (a test compares them).*/
   :root[data-theme="light"] {
     color-scheme: light;
-    --paper: #ececec; --panel: #ffffff; --side: #e4e4e4; --ink: rgba(0,0,0,.85); --soft: rgba(0,0,0,.5);
+    --paper: #ececec; --panel: #ffffff; --side: #e4e4e4; --ink: rgba(0,0,0,.85); --soft: rgba(0,0,0,.6);
     --tertiary: rgba(0,0,0,.26); --quaternary: rgba(0,0,0,.1); --separator: rgba(0,0,0,.1); --sel: rgba(0,0,0,.08);
     --red: #ff3b30; --amber: #ff9500; --green: #28cd41;
     --btn: #ffffff; --btn-line: rgba(0,0,0,.15); --scrim: rgba(0,0,0,.3);
@@ -40,7 +36,6 @@
   :focus-visible:not(input):not(textarea) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
-  /* Layout: the panel's sidebar on the left (progress + this computer), one decision on the right. */
   .app { display: grid; grid-template-columns: 280px minmax(0, 1fr); min-height: 100vh; }
   .rail { background: var(--side); border-right: 1px solid var(--line); padding: 14px 8px; display: flex; flex-direction: column; gap: 14px; }
   .stage { padding: 28px 32px 48px; min-width: 0; }
@@ -49,7 +44,6 @@
   h1.brand { margin: 0; padding: 0 6px; line-height: 1.45; }
   .brand-sub { margin: 0; padding: 0 6px; font-size: 12px; color: var(--muted); }
 
-  /* Steps: rows like the session rows of the sidebar; the current one is the active row */
   .steps { list-style: none; margin: 0; padding: 0; }
   .steps li { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; margin: 2px 0; border: 1px solid transparent; border-radius: 10px; }
   .steps li.now { background: var(--panel); border-color: var(--line); box-shadow: var(--shadow); }
@@ -82,7 +76,6 @@
 
   .mprog { display: none; }
 
-  /* Type: the sizes of the panel (22 title, 14 text, 13 and 12 small, 11 pills) */
   .kicker { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 2px; }
   .view h2 { font-size: 22px; line-height: 1.25; margin: 0 0 4px; }
   .lead { color: var(--muted); margin: 0 0 18px; max-width: 64ch; }
@@ -91,7 +84,6 @@
   .small { font-size: 12px; }
   p { margin: 0 0 8px; }
 
-  /* Controls: .btn, .btn.primary, .btn.ghost, .btn.small and input come from style.css */
   .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none; }
   .btn[aria-disabled="true"] { opacity: .45; }
   input[type=text] { width: 100%; min-width: 0; }
@@ -99,7 +91,6 @@
   .nav { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--line); flex-wrap: wrap; }
   .nav .right { display: flex; gap: 8px; margin-left: auto; flex-wrap: wrap; }
 
-  /* Surfaces: one kind of box (as .req in the panel): panel colour, one thin line, radius 10 */
   .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
   .stack > * + * { margin-top: 8px; }
   .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -129,7 +120,6 @@
   .add { all: unset; box-sizing: border-box; display: block; width: 100%; text-align: center; cursor: pointer; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); padding: 9px 12px; }
   .add:hover { color: var(--text); border-color: var(--muted); }
 
-  /* Join instructions */
   .how { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--line); }
   .how ol { margin: 0; padding-left: 20px; }
   .how li { margin: 4px 0; }
@@ -139,7 +129,6 @@
   .box .cmd, .list .cmd, dialog .cmd { background: var(--bg); }
   .cmd .btn { position: absolute; top: 5px; right: 5px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; }
 
-  /* Choices (brain): a box with a radio; the chosen one has the accent line */
   .opt { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); cursor: pointer; position: relative; }
   .opt:hover { border-color: var(--muted); }
   .opt input { position: absolute; opacity: 0; pointer-events: none; }
@@ -151,7 +140,6 @@
   .opt.off { cursor: default; opacity: .55; }
   .opt.off:hover { border-color: var(--line); }
 
-  /* Notices: the colours of the panel's own states (red = needs you, amber = wait, green = good) */
   .note { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); }
   .note > svg { color: var(--muted); }
   .note p { margin: 0; } .note p + p, .note p + .cmd, .note .cmd + p { margin-top: 4px; }
@@ -175,7 +163,6 @@
   .ack input { width: 16px; height: 16px; padding: 0; accent-color: var(--accent); margin: 2px 0 0; flex: none; }
   .ack:has(input:checked) { border-color: var(--accent); }
 
-  /* Device map: the one drawing on the page. Thin lines; green = connected (as the panel's status dot) */
   .map { display: block; width: 100%; max-width: 440px; height: auto; margin: 0 0 16px; }
   .map .edge { stroke: var(--gray); stroke-width: 1; stroke-dasharray: 3 4; fill: none; }
   .map .edge.on { stroke: var(--green); stroke-dasharray: none; }
@@ -187,14 +174,12 @@
   .map text { font-size: 12px; font-weight: 600; fill: var(--text); text-anchor: middle; }
   .map text.msub { font-size: 11px; font-weight: 400; fill: var(--muted); }
 
-  /* Welcome */
   .welcome ol.plan { list-style: none; padding: 0; margin: 0 0 20px; counter-reset: p; }
   .welcome ol.plan li { counter-increment: p; display: grid; grid-template-columns: 22px 1fr; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); }
   .welcome ol.plan li:last-child { border-bottom: 1px solid var(--line); }
   .welcome ol.plan li::before { content: counter(p); font-weight: 600; color: var(--muted); }
   .welcome ol.plan b { font-weight: 600; }
 
-  /* Step 5 lists */
   .list { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
   .list .item { padding: 10px 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .list .item + .item { border-top: 1px solid var(--line); }
@@ -206,7 +191,6 @@
   .none { padding: 16px 14px; text-align: center; color: var(--muted); font-size: 13px; }
   .none b { display: block; color: var(--text); font-weight: 600; font-size: 14px; margin-bottom: 2px; }
 
-  /* Pop-ups: the panel's modal card */
   dialog { border: 0; border-radius: 14px; background: var(--panel); color: var(--text); padding: 18px 20px; width: min(640px, calc(100vw - 32px)); box-shadow: var(--shadow); }
   dialog::backdrop { background: rgba(0,0,0,.35); }
   dialog h3 { margin: 0 0 6px; font-size: 16px; }
@@ -219,22 +203,21 @@
   .dialog-foot { display: flex; justify-content: flex-end; margin-top: 10px; }
   dialog textarea { width: 100%; height: 300px; font: 12px var(--mono); background: var(--bg); }
 
-  /* Cloud brain: link box, device decisions */
   .linkbox { padding: 10px 12px; border-radius: 10px; background: var(--side); }
   .linkbox label { display: block; font-weight: 600; margin-bottom: 6px; }
   .linkbox .row { flex-wrap: nowrap; }
   .linkbox input[type=text] { font-family: var(--mono); font-size: 13px; }
   .asking { border-color: var(--amber); }
   .asking .dname b { font-weight: 600; color: var(--amber); }
+  .asking-self .digits { margin: 4px 0; font: 600 20px/24px "SF Mono", Menlo, monospace; letter-spacing: 1px; }
+  .asking .digits { margin-top: 4px; font: 600 20px/24px "SF Mono", Menlo, monospace; letter-spacing: 1px; }
   .decide { display: flex; gap: 6px; flex-wrap: wrap; }
   details.fold { margin-top: 12px; } details.fold > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
   details.fold[open] > summary { margin-bottom: 8px; }
   .oslabel { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
 
-  /* Narrow windows and phones: the sidebar becomes a header; the steps become a bar */
   @media (max-width: 720px) {
     .app { grid-template-columns: minmax(0, 1fr); align-content: start; min-height: 0; }
-    /* order: title, the step, then the checks of this computer (a problem also shows at the top of the step) */
     .rail { display: contents; }
     .brandbox { order: 0; padding: 10px 10px; background: var(--side); border-bottom: 1px solid var(--line); }
     .steps { display: none; }
@@ -252,13 +235,13 @@
     .linkbox .row { flex-wrap: wrap; } .linkbox .row .btn { width: 100%; }
     .decide { flex-basis: 100%; } .decide .btn { flex: 1; }
   }
-  /* Touch screens: larger targets, same look */
   @media (max-width: 720px) and (pointer: coarse) {
     .btn { padding: 9px 14px; } .btn.small { padding: 7px 12px; font-size: 13px; }
     input[type=text] { font-size: 16px; padding: 9px 10px; }
     .nav { flex-direction: column-reverse; align-items: stretch; }
     .nav .right { margin-left: 0; flex-direction: column; }
   }
+  .confirmwait { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); padding: 8px 14px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); font-size: 13px; z-index: 50; }
 </style>
 </head>
 <body>

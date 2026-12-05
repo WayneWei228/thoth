@@ -1,10 +1,8 @@
 import AppKit
 
-/// Icons in the website's look: ink lines with round ends, paper fill, one colour accent
-/// (the mark: public/logo.svg). An icon without a drawing here is the SF Symbol in a bold weight.
 extension Theme {
     static func icon(_ symbol: String, _ description: String?) -> NSImage? {
-        guard web else { return NSImage(systemSymbolName: symbol, accessibilityDescription: description) }   // the Original look
+        guard web else { return NSImage(systemSymbolName: symbol, accessibilityDescription: description) }
         if let draw = drawings[symbol] {
             let img = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { _ in draw(); return true }
             img.accessibilityDescription = description
@@ -14,7 +12,6 @@ extension Theme {
         return NSImage(systemSymbolName: symbol, accessibilityDescription: description)?.withSymbolConfiguration(cfg)
     }
 
-    /// The mark: one panel, three lights, the place where you ask.
     static func mark(height: CGFloat) -> NSImage {
         let k = height / 36
         return NSImage(size: NSSize(width: 44 * k, height: height), flipped: true) { _ in
@@ -51,19 +48,16 @@ extension Theme {
     }
 
     private static let drawings: [String: () -> Void] = [
-        // New Request: a sheet with the blue place where you ask
         "square.and.pencil": {
             box(NSRect(x: 2.5, y: 3, width: 15, height: 14), r: 3.5)
             line([(6, 7.5), (12, 7.5)], w: 1.4)
             pill(NSRect(x: 6, y: 11, width: 8, height: 3), you)
         },
-        // All Sessions: three sessions, each with its light
         "square.grid.2x2": {
             light(4.5, 4.5, 2.2, red); line([(9.5, 4.5), (17, 4.5)])
             light(4.5, 10, 2.2, amber); line([(9.5, 10), (17, 10)])
             light(4.5, 15.5, 2.2, green); line([(9.5, 15.5), (17, 15.5)])
         },
-        // All Devices: a screen and a phone, each with a light
         "desktopcomputer": {
             box(NSRect(x: 1.5, y: 3, width: 13.5, height: 10), r: 2.5)
             line([(8.2, 13), (8.2, 16.5)]); line([(5, 16.8), (11.4, 16.8)])

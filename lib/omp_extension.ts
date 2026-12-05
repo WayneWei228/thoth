@@ -1,22 +1,6 @@
-// The panel's extension for oh-my-pi (omp, https://omp.sh), loaded with `omp -e <this file>` by
-// lib/omp.ts command(). omp runs it in its own process (Bun), so it imports only node builtins.
-// It gives an omp session what Claude Code and Codex get from the panel:
-//   - state events: omp's extension events, sent to the panel's /api/hook as the Claude-format hook
-//     events of lib/hookstate.ts (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse,
-//     PermissionRequest, Stop, SessionEnd) with session_id, cwd and the session file;
-//   - the brain's prompt hook (the same command Claude runs on UserPromptSubmit): its
-//     additionalContext goes into the turn as a hidden message;
-//   - the brain's MCP tools: the brain's stdio MCP server is started once and each of its tools is
-//     registered as an omp tool.
-// Settings come from the environment the panel sets on the command line:
-//   THOTH_HOOK_URL       http://127.0.0.1:<port>/api/hook (absent: no state events)
-//   THOTH_BRAIN_MCP      the brain's session-mcp.json (absent: no brain tools)
-//   THOTH_BRAIN_SETTINGS the brain's session-settings.json (absent: no prompt hook)
-// Only the main agent reports (subagents and the advisor also run extensions).
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 
-/** The parts of omp's extension API this file uses (omp's own types are not installed here). */
 interface SessionManagerLike {
   getSessionId?: () => string;
   getSessionFile?: () => string | undefined;
@@ -48,8 +32,6 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const obj = (v: unknown): Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 
-// omp's tool names and argument fields → the Claude names lib/hookstate.ts askOf reads
-// (a format translation of omp's own built-in tools, like lib/codex.ts toolSummary)
 export function claudeTool(name: string, args: unknown): { tool_name: string; tool_input: Record<string, unknown> } {
   const a = obj(args);
   const file = str(a['path']) || str(a['file_path']);
@@ -72,7 +54,6 @@ export function claudeTool(name: string, args: unknown): { tool_name: string; to
   }
 }
 
-/** Is this the session's main agent (not a subagent, not the advisor)? */
 const isMain = (ctx: Ctx): boolean => (ctx.agent?.kind ?? 'main') === 'main';
 
 function ids(ctx: Ctx): { session_id: string; cwd: string; transcript_path: string } {
@@ -84,7 +65,6 @@ function ids(ctx: Ctx): { session_id: string; cwd: string; transcript_path: stri
   };
 }
 
-/** Send one event to the panel. Never throws and gives up after 1 s, like the curl hooks. */
 async function post(event: string, ctx: Ctx, extra: Record<string, unknown> = {}): Promise<void> {
   const url = env('THOTH_HOOK_URL');
   if (!url || !isMain(ctx)) return;
@@ -95,18 +75,13 @@ async function post(event: string, ctx: Ctx, extra: Record<string, unknown> = {}
       body: JSON.stringify({ hook_event_name: event, ...ids(ctx), ...extra }),
       signal: AbortSignal.timeout(1000),
     });
-  } catch {
-    /* the panel is not running: no state */
-  }
+  } catch {}
 }
-
-// ---------- the brain's prompt hook ----------
 
 interface HookGroup {
   hooks?: { type?: string; command?: string; timeout?: number }[];
 }
 
-/** The commands of the brain's UserPromptSubmit hook (session-settings.json). */
 export function promptHookCommands(settingsText: string): { command: string; timeout: number }[] {
   try {
     const groups = obj(obj(JSON.parse(settingsText))['hooks'])['UserPromptSubmit'];
@@ -121,7 +96,6 @@ export function promptHookCommands(settingsText: string): { command: string; tim
   }
 }
 
-/** The additionalContext of a Claude-format hook's output (JSON), or the plain text it printed. */
 export function hookContext(stdout: string): string {
   const out = stdout.trim();
   if (!out) return '';
@@ -133,24 +107,66 @@ export function hookContext(stdout: string): string {
   }
 }
 
-function runHook(command: string, timeout: number, input: string): Promise<string> {
+export function hookShellArgv(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  bash: string = env('THOTH_BASH'),
+): [string, string[]] | null {
+  if (platform !== 'win32') return ['/bin/sh', ['-c', command]];
+  return /^[A-Za-z]:\\/.test(bash) ? [bash, ['-c', command]] : null;
+}
+
+const running = new Set<ChildProcess>();
+process.on('exit', () => {
+  for (const c of running) stopTree(c);
+});
+
+function stopTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  try {
+    if (process.platform === 'win32') {
+      const taskkill = `${env('SystemRoot') || String.raw`C:\Windows`}\\System32\\taskkill.exe`;
+      spawn(taskkill, ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' }).on('error', () => {});
+    } else process.kill(-pid, 'SIGKILL');
+  } catch {}
+}
+
+export function runHook(command: string, timeout: number, input: string): Promise<string> {
   return new Promise((resolve) => {
-    const child = spawn('/bin/sh', ['-c', command], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const argv = hookShellArgv(command);
+    if (!argv) {
+      resolve('');
+      return;
+    }
+    const child = spawn(argv[0], argv[1], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      detached: process.platform !== 'win32',
+    });
+    running.add(child);
     let out = '';
+    let done = false;
+    const finish = (v: string): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      running.delete(child);
+      resolve(v);
+    };
     const timer = setTimeout(() => {
-      child.kill();
+      stopTree(child);
+      finish('');
     }, timeout * 1000);
     child.stdout.on('data', (d: Buffer) => {
       out += d.toString('utf8');
     });
     child.on('error', () => {
-      clearTimeout(timer);
-      resolve('');
+      finish('');
     });
     child.on('close', () => {
-      clearTimeout(timer);
-      resolve(out);
+      finish(out);
     });
+    child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
 }
@@ -172,8 +188,6 @@ async function brainContext(prompt: string, ctx: Ctx): Promise<string> {
   }
   return parts.join('\n\n');
 }
-
-// ---------- the brain's MCP tools (a small stdio MCP client) ----------
 
 interface McpTool {
   name?: string;
@@ -201,9 +215,7 @@ class Mcp {
             this.waiting.get(id)?.(j);
             this.waiting.delete(id);
           }
-        } catch {
-          /* not a JSON-RPC line */
-        }
+        } catch {}
         nl = this.buf.indexOf('\n');
       }
     });
@@ -233,7 +245,6 @@ interface McpServer {
   env?: unknown;
 }
 
-/** The brain's MCP servers from session-mcp.json: [name, server] with a command. */
 export function mcpServers(text: string): [string, { command: string; args: string[]; env: Record<string, string> }][] {
   try {
     const servers = obj(obj(JSON.parse(text))['mcpServers']);
@@ -251,7 +262,6 @@ export function mcpServers(text: string): [string, { command: string; args: stri
   }
 }
 
-/** The text of an MCP tools/call result. */
 export function mcpText(res: Record<string, unknown>): ToolResult {
   const err = obj(res['error']);
   if (Object.keys(err).length > 0)
@@ -279,9 +289,7 @@ async function startBrainTools(pi: Pi): Promise<void> {
   }
   for (const [, s] of mcpServers(text)) {
     const child = spawn(s.command, s.args, { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, ...s.env } });
-    child.on('error', () => {
-      /* the server did not start: no tools */
-    });
+    child.on('error', () => {});
     child.unref();
     const mcp = new Mcp(child);
     const init = await mcp.request(
@@ -307,17 +315,14 @@ async function startBrainTools(pi: Pi): Promise<void> {
   }
 }
 
-// ---------- the extension ----------
-
 export default function thoth(pi: Pi): void {
   pi.setLabel?.('Thoth');
-  const inputs = new Map<string, unknown>(); // toolCallId -> args (for an approval question)
+  const inputs = new Map<string, unknown>();
 
   pi.on('session_start', async (_e, ctx) => {
     await post('SessionStart', ctx);
     await startBrainTools(pi);
   });
-  // /new and /resume inside omp: the window now shows another session
   pi.on('session_switch', (_e, ctx) => post('SessionStart', ctx));
   pi.on('before_agent_start', async (e, ctx) => {
     if (str(e['reason']) === 'revive' || !isMain(ctx)) return undefined;
@@ -337,7 +342,6 @@ export default function thoth(pi: Pi): void {
   pi.on('tool_approval_requested', (e, ctx) =>
     post('PermissionRequest', ctx, claudeTool(str(e['toolName']), e['args'] ?? inputs.get(str(e['toolCallId'])))),
   );
-  // approved: the tool runs (working); denied: the turn goes on without it (also working)
   pi.on('tool_approval_resolved', (e, ctx) => post('PostToolUse', ctx, claudeTool(str(e['toolName']), {})));
   pi.on('agent_end', (e, ctx) => (e['willContinue'] === true ? undefined : post('Stop', ctx)));
   pi.on('session_shutdown', (_e, ctx) => post('SessionEnd', ctx));

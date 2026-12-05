@@ -1,20 +1,11 @@
-// Turns a Claude Code transcript (.jsonl) into chat items for the chat view.
-// Pure: input is the transcript text, output is plain objects. Tested in
-// a test against a real transcript excerpt.
-//
-// Item shapes:
-//   { id, role: 'user', ts, text, images: [{src}|{path}], files: [{path, name, ext}] }
-//   { id, role: 'assistant', ts, blocks: [ {type:'text', text} | {type:'thinking', text, seconds, key}
-//                                          | {type:'tool', id, name, summary, detail?, status, result, images, sent?} ] }
-//   sent (only on a SendUserFile tool): { caption, images: [{path}], files: [{path, name, ext}] } — what
-//   Claude sent to the user (images; other files such as a PDF as cards), absolute paths. The chat view
-//   shows them in the message; /api/sent serves only the images, /api/file checks the other files.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
-// attachment paths in a user message: images and the documents Claude Code can read
-import { PATH_RE as ATTACH_RE } from './attachments.ts'; // the one list of attachment types
+import { PATH_RE as ATTACH_RE } from './attachments.ts';
+import * as Paste from './paste.ts';
+import { baseName } from './paths.ts';
 import { ne, truthy } from './truthy.ts';
 
 const HIDDEN_USER =
@@ -38,6 +29,7 @@ export interface UserItem {
   images: ImageRef[];
   files: FileRef[];
   queued?: boolean;
+  summary?: true;
   endsTurn?: boolean;
   turnSeconds?: number;
 }
@@ -64,15 +56,15 @@ export interface ToolBlock {
   detail?: string;
   status: string;
   result: string;
+  resultLines?: number;
   images: ImageRef[];
   sent?: SentFiles;
-  // not enumerable (JSON.stringify leaves them out): kept in memory for lib/media.ts
   owner?: AssistantItem;
   fullResult?: string;
   toolUseResult?: { structuredPatch: unknown[] };
   input?: Record<string, unknown>;
   cwd?: string;
-  codexPatch?: string; // lib/codex.ts: the apply_patch text
+  codexPatch?: string;
 }
 export type Block = TextBlock | ThinkingBlock | ToolBlock;
 export interface AssistantItem {
@@ -81,7 +73,6 @@ export interface AssistantItem {
   ts: string | undefined;
   endTs: string | undefined;
   blocks: Block[];
-  // not enumerable
   msgId?: string;
   cwd?: string;
   endsTurn?: boolean;
@@ -89,7 +80,6 @@ export interface AssistantItem {
 }
 export type ChatItem = UserItem | AssistantItem;
 
-/** One content block of a transcript message (the fields this code reads). */
 interface RawBlock {
   type?: string;
   text?: string;
@@ -103,10 +93,10 @@ interface RawBlock {
   source?: { type?: string; data?: string; media_type?: string; url?: string } | null;
 }
 
-/** One transcript line (the fields this code reads). */
 interface RawLine {
   isMeta?: boolean;
   isSidechain?: boolean;
+  isCompactSummary?: boolean;
   type?: string;
   uuid: string;
   timestamp?: string;
@@ -116,7 +106,6 @@ interface RawLine {
   toolUseResult?: unknown;
 }
 
-// a property that JSON.stringify leaves out: kept in memory for lib/media.ts, not sent to the web UI
 function hide(o: object, k: string, v: unknown): void {
   Object.defineProperty(o, k, { value: v, enumerable: false, writable: true });
 }
@@ -140,8 +129,6 @@ function imageSrc(block: RawBlock | null | undefined): ImageRef | null {
 
 const isImage = (x: ImageRef | null): x is ImageRef => x !== null;
 
-// Files that Claude sent with the SendUserFile tool: images, and other files (PDF, documents) as file
-// cards. Relative paths are relative to the session's folder.
 function sentFiles(block: RawBlock, cwd: string | undefined): SentFiles | null {
   const input = block.input ?? {};
   const list = input['files'];
@@ -212,7 +199,6 @@ export function summarizeTool(name: string | undefined, input: Record<string, un
   return s.replaceAll(/\s+/g, ' ').slice(0, 160);
 }
 
-/** The full Bash command, newlines kept, for an opened tool card; null when the summary already shows all of it. */
 function toolDetail(name: string | undefined, input: Record<string, unknown> = {}, summary = ''): string | null {
   const command = input['command'];
   if (name !== 'Bash' || typeof command !== 'string') return null;
@@ -224,7 +210,7 @@ function filesOf(text: string, images: ImageRef[]): FileRef[] {
   const files: FileRef[] = [];
   for (const p of text.match(ATTACH_RE) ?? []) {
     if (IMAGE_RE.test(p)) images.push({ path: p });
-    else files.push({ path: p, name: p.split('/').pop() ?? '', ext: (p.split('.').pop() ?? '').toLowerCase() });
+    else files.push({ path: p, name: baseName(p), ext: (p.split('.').pop() ?? '').toLowerCase() });
   }
   return files;
 }
@@ -233,19 +219,14 @@ function visible(it: ChatItem): boolean {
   return it.role === 'user' || it.blocks.some((b) => b.type !== 'thinking' || b.text !== '');
 }
 
-/**
- * Builds chat items from transcript lines, a part at a time: feed() takes the next complete lines
- * (a transcript only grows, so a reader gives it the bytes appended since the last read and does
- * not parse the whole file again; TranscriptFile below). items() returns the last `limit` items.
- * It keeps at most keep + max(50, keep / 2) raw items, so a long transcript does not stay in memory.
- */
 export class TranscriptParser {
   keep: number;
   raw: ChatItem[];
-  tools: Map<string | undefined, ToolBlock>; // tool_use id -> tool block
-  current: AssistantItem | null; // assistant item being built (same message id)
-  lastTs: string | null; // time of the previous record: a thinking block runs from there to its own time
-  turnStart: string | null | undefined; // time of the last user item that was dropped from `raw`
+  tools: Map<string | undefined, ToolBlock>;
+  current: AssistantItem | null;
+  lastTs: string | null;
+  turnStart: string | null | undefined;
+  dropped = 0;
 
   constructor({ keep = 300 }: { keep?: number } = {}) {
     this.keep = keep;
@@ -256,7 +237,6 @@ export class TranscriptParser {
     this.turnStart = null;
   }
 
-  /** text: complete transcript lines */
   feed(text: string): this {
     for (const line of text.split('\n')) this.line(line);
     if (this.raw.length > this.keep + Math.max(50, this.keep >> 1)) this.trim();
@@ -273,10 +253,9 @@ export class TranscriptParser {
     }
     if (j.isMeta === true || j.isSidechain === true) return;
     const items = this.raw;
-    // a message typed while Claude was busy is stored as a queued_command attachment
     const att = j.type === 'attachment' && j.attachment?.type === 'queued_command' ? j.attachment : null;
     if (att) {
-      const text = textOf(att.prompt).trim();
+      const text = Paste.unwrapPastes(textOf(att.prompt)).trim();
       if (text && !HIDDEN_USER.test(text)) {
         const images: ImageRef[] = [];
         const files = filesOf(text, images);
@@ -303,7 +282,6 @@ export class TranscriptParser {
 
   private userLine(j: RawLine, content: unknown): void {
     const blocks = Array.isArray(content) ? (content as (RawBlock | null)[]) : null;
-    // tool results come back as user messages
     if (blocks?.some((b) => b?.type === 'tool_result') === true) {
       for (const b of blocks) {
         if (b?.type !== 'tool_result') continue;
@@ -319,7 +297,7 @@ export class TranscriptParser {
           .map((p) => p.text)
           .join('\n');
         t.result = full.slice(0, 2000);
-        // for the phone (lib/media.ts): the whole result (capped) and the diff Claude Code saved, not sent by default
+        if (full.length > 2000) t.resultLines = full.split('\n').length;
         hide(t, 'fullResult', full.slice(0, 256 * 1024));
         const r = j.toolUseResult as { structuredPatch?: unknown } | null | undefined;
         if (r && typeof r === 'object' && Array.isArray(r.structuredPatch))
@@ -331,7 +309,7 @@ export class TranscriptParser {
       }
       return;
     }
-    const text = textOf(content).trim();
+    const text = Paste.unwrapPastes(textOf(content)).trim();
     if (!text && blocks?.some((b) => b?.type === 'image') !== true) return;
     if (HIDDEN_USER.test(text)) return;
     const images: ImageRef[] = blocks
@@ -341,7 +319,9 @@ export class TranscriptParser {
           .filter((x) => isImage(x))
       : [];
     const files = filesOf(text, images);
-    this.raw.push({ id: j.uuid, role: 'user', ts: j.timestamp, text, images, files });
+    const item: UserItem = { id: j.uuid, role: 'user', ts: j.timestamp, text, images, files };
+    if (j.isCompactSummary === true) item.summary = true;
+    this.raw.push(item);
     this.current = null;
   }
 
@@ -363,7 +343,6 @@ export class TranscriptParser {
     for (const b of content) {
       if (b.type === 'text' && ne(b.text) && b.text.trim() !== '') current.blocks.push({ type: 'text', text: b.text });
       else if (b.type === 'thinking' || b.type === 'redacted_thinking') {
-        // empty text = Claude Code did not ask for summaries (showThinkingSummaries off)
         const text = b.type === 'thinking' && truthy(b.thinking) ? String(b.thinking).trim() : '';
         const ms = ne(prevTs) && ne(j.timestamp) ? Date.parse(j.timestamp) - Date.parse(prevTs) : null;
         current.blocks.push({
@@ -395,7 +374,6 @@ export class TranscriptParser {
     }
   }
 
-  // Drops the raw items before the last `keep` items that items() can show, and their tool calls.
   trim(): void {
     let shown = 0,
       cut = this.raw.length;
@@ -409,9 +387,9 @@ export class TranscriptParser {
     for (const it of gone) if (it.role === 'user') this.turnStart = it.ts;
     for (const [id, t] of this.tools) if (t.owner && gone.has(t.owner)) this.tools.delete(id);
     this.raw = this.raw.slice(cut);
+    this.dropped += cut;
   }
 
-  /** The last `limit` items. New objects for the items (blocks are shared): the raw items change as lines come. */
   items(limit: number = this.keep): ChatItem[] {
     const out: ChatItem[] = [];
     for (const it of this.raw) {
@@ -419,15 +397,12 @@ export class TranscriptParser {
         out.push(it);
         continue;
       }
-      // Empty thinking (no summary saved) is not shown, as in the Claude app.
       const blocks = it.blocks.filter((b) => b.type !== 'thinking' || b.text !== '');
       if (blocks.length === 0) continue;
       const copy: AssistantItem = { ...it, blocks };
       hide(copy, 'cwd', it.cwd);
       out.push(copy);
     }
-    // One rough time per turn (user message -> last assistant item before the next
-    // user message), shown once at the end instead of a time on every step.
     let turnStart = this.turnStart;
     for (const [i, it] of out.entries()) {
       if (it.role === 'user') {
@@ -445,26 +420,18 @@ export class TranscriptParser {
   }
 }
 
-/** jsonl: transcript text; keep only the last `limit` items. */
 export function parseTranscript(jsonl: string, { limit = 200 }: { limit?: number } = {}): ChatItem[] {
   return new TranscriptParser({ keep: limit }).feed(jsonl).items(limit);
 }
 
-/** The parts of node:fs that TranscriptFile uses (a test can pass its own). */
 export type FsLike = Pick<typeof fs, 'statSync' | 'openSync' | 'readSync' | 'closeSync'>;
 
 export interface TranscriptView {
   mtime: number;
   items: ChatItem[];
+  more: boolean;
 }
 
-/**
- * One transcript file, read as it grows. read() parses only the bytes added since the last read
- * (up to the last complete line), so a long session that changes every second costs the new lines,
- * not the whole file (a 352 MB transcript took 0.8-0.9 s per change, 2026-11-17). A file that got
- * shorter or is another file (inode) is read again from the start.
- * read() returns { mtime, items }; the same object while the file did not change.
- */
 export class TranscriptFile {
   file: string;
   limit: number;
@@ -510,7 +477,6 @@ export class TranscriptFile {
           rest = Buffer.from(data);
           continue;
         }
-        // up to the last newline: complete lines only (a line being written is read next time)
         this.parser.feed(data.toString('utf8', 0, nl + 1));
         this.offset += nl + 1;
         rest = Buffer.from(data.subarray(nl + 1));
@@ -520,8 +486,153 @@ export class TranscriptFile {
     }
     this.size = st.size;
     this.mtime = st.mtimeMs;
-    this.v = { mtime: st.mtimeMs, items: this.parser.items(this.limit) };
+    const all = this.parser.items(Number.MAX_SAFE_INTEGER);
+    const items = all.slice(-this.limit);
+    this.v = { mtime: st.mtimeMs, items, more: this.parser.dropped > 0 || all.length > items.length };
     return this.v;
+  }
+}
+
+async function scanTranscript(
+  file: string,
+  parser: TranscriptParser,
+  stop: (line: string) => boolean,
+  chunk: number,
+): Promise<boolean> {
+  const fh = await fs.promises.open(file, 'r');
+  try {
+    const buf = Buffer.alloc(chunk);
+    const utf8 = new StringDecoder('utf8');
+    let rest = '';
+    let pos = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+      if (bytesRead <= 0) return false;
+      pos += bytesRead;
+      const lines = (rest + utf8.write(buf.subarray(0, bytesRead))).split('\n');
+      rest = lines.pop() ?? '';
+      for (const line of lines) {
+        parser.feed(line);
+        if (stop(line)) return true;
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function itemsBefore(
+  file: string,
+  beforeId: string,
+  { count = 200, chunk = 1 << 20 }: { count?: number; chunk?: number } = {},
+): Promise<{ items: ChatItem[]; more: boolean }> {
+  const parser = new TranscriptParser({ keep: count + 1 });
+  const found = await scanTranscript(
+    file,
+    parser,
+    (line) => line.includes(beforeId) && parser.raw.some((it) => it.id === beforeId),
+    chunk,
+  );
+  if (!found) return { items: [], more: false };
+  const all = parser.items(Number.MAX_SAFE_INTEGER);
+  const k = all.findIndex((it) => it.id === beforeId);
+  const before = k < 0 ? all : all.slice(0, k);
+  return { items: before.slice(-count), more: parser.dropped > 0 || before.length > count };
+}
+
+export async function toolInTranscript(
+  file: string,
+  toolId: string,
+  { chunk = 1 << 20 }: { chunk?: number } = {},
+): Promise<ToolBlock | null> {
+  const parser = new TranscriptParser({ keep: 50 });
+  let tool: ToolBlock | null = null;
+  await scanTranscript(
+    file,
+    parser,
+    (line) => {
+      if (!line.includes(toolId)) return false;
+      tool = parser.tools.get(toolId) ?? tool;
+      return tool !== null && tool.status !== 'running';
+    },
+    chunk,
+  );
+  return tool;
+}
+
+export function isToolId(id: string): boolean {
+  return /^[\w-]{1,64}$/.test(id);
+}
+
+export function crossSite(headers: Record<string, string | string[] | undefined>): boolean {
+  return headers['sec-fetch-site'] === 'cross-site';
+}
+
+export class TranscriptReads {
+  private readonly running = new Map<string, Promise<unknown>>();
+  private readonly max: number;
+  constructor(max = 2) {
+    this.max = max;
+  }
+
+  run<T>(key: string, read: () => Promise<T>): Promise<T> | null {
+    const same = this.running.get(key) as Promise<T> | undefined;
+    if (same) return same;
+    if (this.running.size >= this.max) return null;
+    const p = read().finally(() => this.running.delete(key));
+    this.running.set(key, p);
+    return p;
+  }
+}
+
+interface PagesOptions<T> {
+  perSession: number;
+  sessions: number;
+  maxBytes: number;
+  size: (v: T) => number;
+  trim: (v: T, maxBytes: number) => T;
+}
+export class RecentPages<T> {
+  private readonly bySid = new Map<string, Map<string, T>>();
+  private readonly o: PagesOptions<T>;
+  constructor(o: PagesOptions<T>) {
+    this.o = o;
+  }
+
+  add(sid: string, key: string, page: T): void {
+    const pages = this.bySid.get(sid) ?? new Map<string, T>();
+    this.bySid.delete(sid);
+    pages.delete(key);
+    pages.set(key, this.o.size(page) > this.o.maxBytes ? this.o.trim(page, this.o.maxBytes) : page);
+    let bytes = 0;
+    for (const v of pages.values()) bytes += this.o.size(v);
+    for (const [k, v] of pages) {
+      if (pages.size <= this.o.perSession && bytes <= this.o.maxBytes) break;
+      if (k === key) continue;
+      pages.delete(k);
+      bytes -= this.o.size(v);
+    }
+    this.bySid.set(sid, pages);
+    while (this.bySid.size > this.o.sessions) this.bySid.delete(this.bySid.keys().next().value ?? '');
+  }
+
+  of(sid: string): T[] {
+    return [...(this.bySid.get(sid)?.values() ?? [])];
+  }
+
+  find<R>(sid: string, pick: (v: T) => R | undefined): R | undefined {
+    const pages = this.bySid.get(sid);
+    if (!pages) return undefined;
+    for (const [k, v] of [...pages].reverse()) {
+      const r = pick(v);
+      if (r === undefined) continue;
+      pages.delete(k);
+      pages.set(k, v);
+      this.bySid.delete(sid);
+      this.bySid.set(sid, pages);
+      return r;
+    }
+    return undefined;
   }
 }
 
@@ -529,7 +640,6 @@ function newEpoch(): string {
   return crypto.randomBytes(6).toString('hex');
 }
 
-// true when `ids` is `old` without some items at the front and with new items at the end
 function onlyGrew(old: string[], ids: string[]): boolean {
   if (old.length === 0 || ids.length === 0) return true;
   let k = old.indexOf(ids[0] ?? '');
@@ -538,14 +648,6 @@ function onlyGrew(old: string[], ids: string[]): boolean {
   return true;
 }
 
-/**
- * Which chat items changed, so the phone does not download the whole window every second while a
- * session works (300 items, 0.5-0.9 MB, for one new line; 2026-11-17). update(items) gives every
- * item the revision in which its JSON last changed; since(token) returns only the items changed
- * after the revision named by `token`, or null when the client must take the whole window (no
- * token, a token of another epoch, or a list that did not only grow at the end).
- * The token is "<epoch>.<revision>"; the epoch changes when the server starts or the list is replaced.
- */
 export class ChatRevisions<T extends { id: string } = ChatItem> {
   epoch: string;
   seq: number;
@@ -594,8 +696,6 @@ export class ChatRevisions<T extends { id: string } = ChatItem> {
   }
 }
 
-// true when `file` is any file (image or other) that this transcript's SendUserFile calls sent without
-// an error: the Mac app opens only these (/api/file check=1)
 export function wasSentFile(items: ChatItem[], file: string): boolean {
   return items.some(
     (it) =>
@@ -610,7 +710,6 @@ export function wasSentFile(items: ChatItem[], file: string): boolean {
   );
 }
 
-// true when `file` is an image that this transcript's SendUserFile calls sent without an error
 export function wasSent(items: ChatItem[], file: string): boolean {
   return items.some(
     (it) =>
@@ -632,34 +731,36 @@ export interface Echo {
   [key: string]: unknown;
 }
 
-/**
- * Messages sent from the chat composer that the transcript does not show yet.
- * Claude Code writes a prompt to the transcript only after its UserPromptSubmit hooks end; the
- * brain hook takes about 13 s (median, 2026-11-10), so the chat shows the message itself until then.
- *   echoes: [{ text, at, phase }] (at: ms when sent), items: parseTranscript() result
- * A message has arrived when a user item from `at` - 2 s on contains its text (the transcript text
- * also has the attachment paths). One user item matches one message. After maxAge it is dropped.
- * Returns the messages still pending; the input is not changed.
- */
+export const NOT_DELIVERED_MS = 30_000;
+const FAILED_MAX_AGE = 24 * 3_600_000;
+
 export function pendingEchoes<E extends Echo>(
   echoes: E[] | null | undefined,
   items: ChatItem[] | null | undefined,
   now: number = Date.now(),
   maxAge = 120_000,
+  mayFail = true,
 ): E[] {
   const norm = (t: string | null | undefined): string => (t ?? '').replaceAll(/\s+/g, ' ').trim();
   const users = (items ?? []).filter((it): it is UserItem => it.role === 'user');
   const used = new Set<UserItem>();
-  return (echoes ?? []).filter((e) => {
-    if (now - e.at > maxAge) return false;
+  const out: E[] = [];
+  for (const e of echoes ?? []) {
     const want = norm(e.text).slice(0, 80);
     const hit = users.find(
       (u) => !used.has(u) && !(Date.parse(u.ts ?? '') < e.at - 2000) && norm(u.text).includes(want),
     );
     if (hit) {
       used.add(hit);
-      return false;
+      continue;
     }
-    return true;
-  });
+    const failed = e.phase === 'failed' || (mayFail && e.phase === 'sending' && now - e.at > NOT_DELIVERED_MS);
+    if (now - e.at > (failed ? FAILED_MAX_AGE : maxAge)) continue;
+    out.push(failed && e.phase !== 'failed' ? { ...e, phase: 'failed' } : e);
+  }
+  return out;
+}
+
+export function missingChatStatus(snap: { ts: number; down?: boolean }, restoring: boolean): 404 | 503 {
+  return snap.ts === 0 || snap.down === true || restoring ? 503 : 404;
 }

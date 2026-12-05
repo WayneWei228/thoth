@@ -1,14 +1,3 @@
-// Bring the panel's windows back after the Mac restarts.
-//
-// A restart ends the tmux server and every Claude/Codex in it. The panel keeps a list of its
-// windows in windows.json (in its state folder, not in git). When the server starts and finds
-// no tmux session, it builds the windows again from that list and resumes the sessions that
-// were running before the restart (user request, 2026-11-14). Without the list, it falls back
-// to sessions.conf and starts nothing (the old behaviour).
-//
-// Shutdown can stop Claude a moment before tmux and the server stop. A window that stopped in
-// the last GRACE_MS still counts as running, so the last list written before the shutdown
-// still says "running".
 import fs from 'node:fs';
 
 export const GRACE_MS = 60_000;
@@ -16,6 +5,7 @@ const SID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 
 export interface PanelWindow {
   id: string;
+  index?: number;
   name: string;
   folder: string;
   sid?: string | null;
@@ -23,6 +13,8 @@ export interface PanelWindow {
   running?: boolean;
 }
 export interface SavedWindow {
+  id: string;
+  index: number | null;
   name: string;
   folder: string;
   sid: string;
@@ -30,6 +22,8 @@ export interface SavedWindow {
   running: boolean;
 }
 export interface PlannedWindow {
+  id: string;
+  index: number | null;
   name: string;
   folder: string;
   sid: string;
@@ -37,10 +31,6 @@ export interface PlannedWindow {
   run: boolean;
 }
 
-/**
- * The list to save from a poll. `sessions` are the panel's windows (snapshot.sessions);
- * `lastRun` (window id -> ms) is updated here: the last time each window had a running agent.
- */
 export function record(sessions: PanelWindow[], lastRun: Map<string, number>, now: number = Date.now()): SavedWindow[] {
   const ids = new Set(sessions.map((s) => s.id));
   for (const id of lastRun.keys()) if (!ids.has(id)) lastRun.delete(id);
@@ -49,6 +39,8 @@ export function record(sessions: PanelWindow[], lastRun: Map<string, number>, no
     const running = s.running === true || now - (lastRun.get(s.id) ?? 0) < GRACE_MS;
     const sid = s.sid ?? '';
     return {
+      id: s.id,
+      index: Number.isInteger(s.index) ? (s.index ?? null) : null,
       name: s.name,
       folder: s.folder,
       sid: SID.test(sid) ? sid : '',
@@ -58,19 +50,20 @@ export function record(sessions: PanelWindow[], lastRun: Map<string, number>, no
   });
 }
 
-/** sessions.conf lines -> windows (none of them run). */
 export function fromConf(text: string): SavedWindow[] {
   return text
     .split('\n')
     .filter((l) => l.trim() !== '' && !l.trim().startsWith('#'))
     .map((l) => {
       const [name = '', folder = '', sid = '', agent = ''] = l.split('|').map((x) => x.trim());
-      return { name, folder, sid, agent: agent || 'claude', running: false };
+      return { id: '', index: null, name, folder, sid, agent: agent || 'claude', running: false };
     })
     .filter((w) => w.name);
 }
 
 export interface WindowLike {
+  id?: string | null;
+  index?: number | null;
   name?: string | null;
   folder?: string | null;
   sid?: string | null;
@@ -78,11 +71,6 @@ export interface WindowLike {
   running?: boolean | null;
 }
 
-/**
- * The windows to build after a restart and which of them to resume.
- * saved: the windows.json list, or null. held(sid): true when a live process outside the
- * panel holds that session (VS Code, a terminal): such a window is built but not started.
- */
 export function plan(
   saved: (WindowLike | null)[] | null | undefined,
   confText: string | null | undefined,
@@ -97,6 +85,8 @@ export function plan(
     if (!w || !name || !folder || !exists(folder)) continue;
     const sid = w.sid ?? '';
     out.push({
+      id: idNumber(w.id ?? '') === null ? '' : (w.id ?? ''),
+      index: Number.isInteger(w.index) ? (w.index ?? null) : null,
       name,
       folder,
       sid: SID.test(sid) ? sid : '',
@@ -107,15 +97,12 @@ export function plan(
   return out;
 }
 
-/** A window in the tmux session, as the restore compares it with the saved list. */
 export interface PresentWindow {
   sid: string;
   name: string;
   folder: string;
 }
 
-/** The windows in `tmux list-windows -F '#{@sid}\t#{@label}\t#{window_name}\t#{@folder}\t#{pane_current_path}'`.
- * name: the label, else the window name; folder: @folder, else the pane's folder (as poll records it). */
 export function presentWindows(text: string | null): PresentWindow[] {
   return (text ?? '')
     .split('\n')
@@ -126,18 +113,12 @@ export function presentWindows(text: string | null): PresentWindow[] {
     });
 }
 
-/**
- * The planned windows that the tmux session does not have yet. A restore that was cut off (the
- * server was killed half-way) left some windows; the next start builds only the rest.
- * A window with a session id matches by that id; one without matches by name and folder.
- */
 export function missing(windows: PlannedWindow[], present: PresentWindow[]): PlannedWindow[] {
   const sids = new Set(present.map((p) => p.sid).filter(Boolean));
   const named = new Set(present.map((p) => `${p.name}\n${p.folder}`));
   return windows.filter((w) => (w.sid ? !sids.has(w.sid) : !named.has(`${w.name}\n${w.folder}`)));
 }
 
-/** Closing window `id` would end the tmux session (it is the only window): a 'home' shell must come first. */
 export function isLastWindow(windowIds: string | null, id: string): boolean {
   const ids = (windowIds ?? '').split('\n').filter(Boolean);
   return ids.length === 1 && ids[0] === id;
@@ -152,7 +133,6 @@ export function load(file: string): unknown[] | null {
   }
 }
 
-/** Write only when the content changed; write a temporary file first so a crash leaves the old list. */
 let lastText = '';
 export function save(file: string, list: unknown): boolean {
   const text = JSON.stringify(list, null, 1);
@@ -165,4 +145,109 @@ export function save(file: string, list: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+export const MAX_GAP = 1000;
+
+export function idNumber(id: string): number | null {
+  const m = /^@(\d{1,7})$/.exec(id);
+  return m ? Number(m[1]) : null;
+}
+
+export function buildOrder<T extends { id: string }>(windows: T[]): T[] {
+  const withId = windows.filter((w) => idNumber(w.id) !== null);
+  const without = windows.filter((w) => idNumber(w.id) === null);
+  return [...withId.sort((a, b) => (idNumber(a.id) ?? 0) - (idNumber(b.id) ?? 0)), ...without];
+}
+
+export function burnCount(next: number, id: string): number {
+  const want = idNumber(id);
+  return want === null || want <= next || want - next > MAX_GAP ? 0 : want - next;
+}
+
+export const GAP_PREFIX = 'cc-id-gap-';
+
+export function burnCommands(session: string, name: string, count: number): string[][] {
+  const calls: string[][] = [];
+  for (let left = count; left > 0; left -= 50) {
+    const cmds: string[] = [];
+    for (let i = 0; i < Math.min(50, left); i++) {
+      if (cmds.length) cmds.push(';');
+      cmds.push(
+        'new-window',
+        '-d',
+        '-n',
+        name,
+        '-t',
+        `${session}:`,
+        'sleep 30',
+        ';',
+        'kill-window',
+        '-t',
+        `${session}:=${name}`,
+      );
+    }
+    calls.push(cmds);
+  }
+  return calls;
+}
+
+const TEMP_INDEX = 10_000;
+export function moves(built: { id: string; index: number | null }[], others: string[] = []): [string, number][] {
+  const placed = built.filter((b): b is { id: string; index: number } => b.index !== null);
+  return [
+    ...others.map((id, i): [string, number] => [id, 2 * TEMP_INDEX + i]),
+    ...placed.map((b): [string, number] => [b.id, TEMP_INDEX + b.index]),
+    ...placed.map((b): [string, number] => [b.id, b.index]),
+  ];
+}
+
+export function nextId(next: number, text: string | null): number {
+  let n = next;
+  for (const row of (text ?? '').split('\n')) {
+    const id = idNumber(row.trim());
+    if (id !== null && id + 1 > n) n = id + 1;
+  }
+  return n;
+}
+
+export function idStep(next: number, windows: string | null, want: string): { burn: number; next: number } {
+  const n = nextId(next, windows);
+  const burn = burnCount(n, want);
+  return { burn, next: n + burn };
+}
+
+export function notSaved(window: string): boolean {
+  return window.startsWith(GAP_PREFIX);
+}
+
+export function windowsWithIds(text: string | null): (PresentWindow & { id: string; window: string })[] {
+  return (text ?? '')
+    .split('\n')
+    .filter(Boolean)
+    .map((row) => {
+      const [id = '', sid = '', label = '', name = '', folder = '', cwd = ''] = row.split('\t');
+      return { id, sid, name: label || name, folder: folder || cwd, window: name };
+    });
+}
+
+export function matchSaved(
+  present: (PresentWindow & { id: string; window: string })[],
+  saved: PlannedWindow[],
+  skip: (window: string) => boolean,
+): { built: { id: string; index: number | null }[]; others: string[] } {
+  const left = [...saved];
+  const built: { id: string; index: number | null }[] = [];
+  const others: string[] = [];
+  for (const p of present) {
+    if (skip(p.window)) continue;
+    const i = left.findIndex((w) => (w.sid ? w.sid === p.sid : w.name === p.name && w.folder === p.folder));
+    if (i < 0) {
+      others.push(p.id);
+      continue;
+    }
+    built.push({ id: p.id, index: left[i]?.index ?? null });
+    left.splice(i, 1);
+  }
+  return { built, others };
 }

@@ -1,14 +1,32 @@
 import AppKit
 
-/// Follows each request sent from the Ask box until the router is done, on every page (Home
-/// reloads only while it is shown). When a request fails, the user sees it at once: a sheet with
-/// the error, "Try Again" (the same text and files) and "Edit" (the text goes back into the Ask
-/// box). Before this, a failed request only set a "Failed" card on Home, and when the app could not
-/// read the state message it showed nothing at all (2026-11-10: two requests looked swallowed).
+struct RouteJumps {
+    private var waiting: Set<String> = []
+    mutating func sent(_ rid: String, onHome: Bool = true) { if onHome { waiting.insert(rid) } }
+    mutating func done(_ rid: String) { waiting.remove(rid) }
+    mutating func leftHome() { waiting = [] }
+    func waits(_ rid: String) -> Bool { waiting.contains(rid) }
+    static func decided(_ r: Route, exists: (String) -> Bool) -> String? {
+        guard let t = r.target, r.decided != nil, exists(t) else { return nil }
+        return t
+    }
+    func settled(_ r: Route, exists: (String) -> Bool, name: (String) -> String?) -> String? {
+        guard !waits(r.id), let t = Self.decided(r, exists: exists) else { return nil }
+        return "→ \(r.targetName ?? name(t) ?? "session"): \(r.reason ?? "")"
+    }
+    func next(in routes: [Route], exists: (String) -> Bool) -> (route: Route, target: String)? {
+        for r in routes where waits(r.id) {
+            if let t = Self.decided(r, exists: exists) { return (r, t) }
+        }
+        return nil
+    }
+}
+
 final class RouteWatcher {
     static let shared = RouteWatcher()
     private struct Request { let text: String; let files: [String]; var retry: (() -> Void)? = nil }
     private var mine: [String: Request] = [:]
+    private var jumps = RouteJumps()
     private var started = false
 
     func start() {
@@ -17,7 +35,6 @@ final class RouteWatcher {
         Backend.shared.onChange.append { [weak self] in self?.check() }
     }
 
-    /// Send a request to the router and follow it.
     func send(_ text: String, _ files: [String]) {
         Backend.shared.send("route", ["text": text, "attachments": files], fail: { [weak self] error in
             self?.failed(text: text, files: files, error: error)
@@ -27,13 +44,12 @@ final class RouteWatcher {
                 return
             }
             self?.mine[rid] = Request(text: text, files: files)
+            self?.sentFromHome(rid)
             Toast.show("Finding the right session…")
             self?.check()
         }
     }
 
-    /// Send a Claude Code command to the session the user chose (`target`; nil = a new session in
-    /// the default folder) and follow it. It does not go through the router (server.ts `command`).
     func sendCommand(_ text: String, _ files: [String], target: String?, name: String) {
         let again: () -> Void = { [weak self] in self?.sendCommand(text, files, target: target, name: name) }
         var body: [String: Any] = ["text": text, "attachments": files]
@@ -45,8 +61,6 @@ final class RouteWatcher {
                 self?.failed(text: text, files: files, error: r["error"] as? String ?? "The server did not take the command", retry: again)
                 return
             }
-            // "New session": the server made it (`id`). Try Again goes to that session while it is
-            // open, so a failed delivery does not make one more session each time.
             let made = target == nil ? r["id"] as? String : nil
             let retry: () -> Void = { [weak self] in
                 if let made, let s = Backend.shared.session(made) {
@@ -56,18 +70,29 @@ final class RouteWatcher {
                 }
             }
             self?.mine[rid] = Request(text: text, files: files, retry: retry)
+            self?.sentFromHome(rid)
             Toast.show("Sending to \(name)…")
             self?.check()
         }
     }
 
-    /// The route ids that are still being followed (Home jumps to the session for these).
-    func isMine(_ id: String) -> Bool { mine[id] != nil }
-    func done(_ id: String) { mine[id] = nil }
+    func jumpNow(_ routes: [Route]) -> (route: Route, target: String)? {
+        guard let j = jumps.next(in: routes, exists: { Backend.shared.session($0) != nil }) else { return nil }
+        mine[j.route.id] = nil
+        jumps.done(j.route.id)
+        return j
+    }
+
+    func leftHome() { jumps.leftHome() }
+
+    private func sentFromHome(_ rid: String) {
+        jumps.sent(rid, onHome: AppDelegate.shared?.window?.page == .home)
+    }
 
     private func check() {
         for (rid, req) in mine {
             guard let r = Backend.shared.routes.first(where: { $0.id == rid }) else { continue }
+            if r.status == "error" || r.status == "ask" || r.status == "split" { jumps.done(rid) }
             if r.status == "error" {
                 mine[rid] = nil
                 failed(text: req.text, files: req.files, error: r.error ?? "Unknown error", retry: req.retry)
@@ -75,15 +100,15 @@ final class RouteWatcher {
                 mine[rid] = nil
                 Toast.show("Which session? Choose on Home.")
             } else if r.status == "split" {
-                // several jobs went to several sessions: Home lists each task under the request
                 mine[rid] = nil
                 Toast.show("Split into \(r.tasks?.count ?? 0) tasks. See Home.")
+            } else if let text = jumps.settled(r, exists: { Backend.shared.session($0) != nil }, name: { Backend.shared.session($0)?.name }) {
+                mine[rid] = nil
+                Toast.show(text)
             }
-            // a sent request: Home jumps to its session and calls done()
         }
     }
 
-    /// `retry`: what "Try Again" does (a command goes to the same session again); nil = ask the router again.
     private func failed(text: String, files: [String], error: String, retry: (() -> Void)? = nil) {
         let alert = NSAlert()
         alert.alertStyle = .warning

@@ -1,14 +1,3 @@
-// The Mac's side of the Thoth relay.
-// Keeps one outbound control WebSocket to the relay; for each phone that connects there, opens a data
-// WebSocket and feeds its bytes into the remote TLS server (lib/remote_listen.ts connect). The phone's
-// TLS session ends here, so the relay only ever carries ciphertext.
-// Config: <panel home>/relay.json (0600)
-//   { "url": "wss://<server>/relay", "macId": "...", "macSecret": "...", "phone": { "id": "...", "secret": "..." } }
-// Two kinds of Mac credential:
-//   - "open": true — an open relay (the Thoth relay): this Mac made the secret itself; the Mac id is
-//     derived from the secret and the phone id from the Mac id and the phone secret, so the relay
-//     needs no account and no other Mac can use these ids.
-//   - no "open" — an account on a private relay (`thoth-relay add-mac` on the server).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,6 +5,7 @@ import type { Duplex } from 'node:stream';
 
 import WebSocket, { createWebSocketStream } from 'ws';
 
+import { keepAside } from './keep_aside.ts';
 import { ne, truthy } from './truthy.ts';
 
 export const configPath = (home: string): string => path.join(home, 'relay.json');
@@ -23,20 +13,16 @@ const sha256 = (s: string): string => crypto.createHash('sha256').update(s).dige
 const ID = /^[\w-]{8,64}$/,
   SECRET = /^[\w-]{32,128}$/;
 const rnd = (n: number): string => crypto.randomBytes(n).toString('base64url');
-// the same derivations as the relay server (a test checks that they agree)
 export const macIdFor = (secret: string): string =>
   crypto.createHash('sha256').update(`thoth-relay-mac-v1:${secret}`).digest('base64url').slice(0, 22);
 export const phoneIdFor = (macId: string, hash: string): string =>
   crypto.createHash('sha256').update(`thoth-relay-phone-v1:${macId}:${hash}`).digest('base64url').slice(0, 22);
 
-/** A reason key as the relay sends it; anything else (the relay is not trusted with free text that
- * the Mac shows to its user) is 'unknown'. */
 const reasonKey = (r: unknown): string => {
   const s = truthy(r) ? String(r) : '';
   return /^[a-z\d-]{1,40}$/.test(s) ? s : 'unknown';
 };
 
-/** What a refusal of the relay means, in words for the user (the keys are the relay's reasons). */
 export const WHY: Record<string, string> = {
   auth: 'the relay did not accept this Mac',
   'auth-rate': 'the relay got too many wrong sign-ins from this network; Thoth tries again by itself',
@@ -55,7 +41,6 @@ export const WHY: Record<string, string> = {
 export function validUrl(u: unknown): boolean {
   try {
     const x = new URL(u as string);
-    // plain ws:// only to loopback (tests); the real relay is behind TLS
     return (
       x.protocol === 'wss:' ||
       (x.protocol === 'ws:' && /^(127\.0\.0\.1|localhost|\[::1\])$/.test(x.host.replace(/:\d+$/, '')))
@@ -79,7 +64,6 @@ export function readConfig(home: string): RelayConfig | null {
     if (!validUrl(c.url) || !ID.test(c.macId ?? '') || !SECRET.test(c.macSecret ?? '')) return null;
     if (!c.phone || !ID.test(c.phone.id || '') || !SECRET.test(c.phone.secret || '')) return null;
     const cfg = c as RelayConfig;
-    // an open relay accepts only derived ids: a file that does not fit is no config
     if (
       cfg.open === true &&
       (cfg.macId !== macIdFor(cfg.macSecret) || cfg.phone.id !== phoneIdFor(cfg.macId, sha256(cfg.phone.secret)))
@@ -106,12 +90,6 @@ export interface SetupOptions {
   newPhone?: boolean;
 }
 
-/** Set the relay for this Mac. Returns the config.
- * With `mac` ("<id>.<secret>" from `thoth-relay add-mac`): an account on a private relay.
- * Without `mac`: an open relay at `url`; this Mac makes its own secret (kept while the URL stays the
- * same; a secret is never used with a second relay, because a relay sees the secrets of its Macs).
- * The phone credential stays unless `newPhone` (or the Mac credential changed, in open mode, where
- * the phone id is derived from the Mac id); one is made when there is none. */
 export function setup(home: string, { url, mac, newPhone = false }: SetupOptions): RelayConfig {
   if (!validUrl(url)) throw new Error('relay URL must be wss://<server>/relay');
   url = url.replace(/\/+$/, '');
@@ -136,59 +114,67 @@ export function setup(home: string, { url, mac, newPhone = false }: SetupOptions
 export function remove(home: string): void {
   try {
     fs.unlinkSync(configPath(home));
-  } catch {
-    /* none */
-  }
+  } catch {}
 }
 
-/** The relay a Mac uses when its owner set up none: the one the Thoth project runs (open mode). */
 export const DEFAULT_URL = 'wss://relay.thoth.build/relay';
-/** The default relay for this environment ('' = none). CC_PANEL_RELAY_DEFAULT sets it (empty: none).
- * With the test addresses of lib/pairing.ts (CC_PANEL_REMOTE_TEST_HOST / _LAN_HOST) there is none
- * unless CC_PANEL_RELAY_DEFAULT names one: a test never reaches the project's relay. */
 export function defaultUrl(env: NodeJS.ProcessEnv = process.env): string {
   const given = env['CC_PANEL_RELAY_DEFAULT'];
   if (given !== undefined) return validUrl(given) ? given.replace(/\/+$/, '') : '';
-  if (env['CC_PANEL_REMOTE_TEST_HOST'] !== undefined || env['CC_PANEL_REMOTE_TEST_LAN_HOST'] !== undefined) return ''; // set, even empty
+  if (env['CC_PANEL_REMOTE_TEST_HOST'] !== undefined || env['CC_PANEL_REMOTE_TEST_LAN_HOST'] !== undefined) return '';
   return DEFAULT_URL;
 }
 
-// "Away from home" turned off by the user: the relay config moves here (0600), so a private relay's
-// account is not lost, and its existence means "off" (the default relay is not set up again).
 export const offPath = (home: string): string => path.join(home, 'relay.off.json');
 export const isOff = (home: string): boolean => fs.existsSync(offPath(home));
 
-/** Set up the default relay when this Mac has no relay and its owner did not turn it off.
- * Returns the config (the one that was there, the new one, or null). */
-export function ensureDefault(home: string, env: NodeJS.ProcessEnv = process.env): RelayConfig | null {
+const toldKept = new Set<string>();
+
+export function ensureDefault(
+  home: string,
+  env: NodeJS.ProcessEnv = process.env,
+  log: (line: string) => void = console.log,
+): RelayConfig | null {
   const c = readConfig(home);
   if (c || isOff(home)) return c;
+  const file = configPath(home);
+  let text: string | null = null;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {}
+  if (text !== null) {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {}
+    if (typeof parsed === 'object' && parsed !== null) {
+      if (!toldKept.has(home))
+        log(
+          `relay: ${file} is not in a form this version reads (a newer Thoth wrote it?); it stays as it is and away from home is off until it is fixed or removed`,
+        );
+      toldKept.add(home);
+      return null;
+    }
+    keepAside(file);
+  }
   const url = defaultUrl(env);
   return url ? setup(home, { url }) : null;
 }
 
-/** "Away from home" off: no relay in the pairing link; the caller syncs the client (it disconnects
- * and drops the tunnels). Remembered until turnOn. */
 export function turnOff(home: string): void {
   const c = readConfig(home);
   fs.mkdirSync(home, { recursive: true });
   const tmp = `${offPath(home)}.${String(process.pid)}.tmp`;
-  // an open relay's secret is not kept: turning on again makes a new one (a new scan anyway)
   fs.writeFileSync(tmp, JSON.stringify(c && c.open !== true ? c : {}, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(tmp, offPath(home));
   remove(home);
 }
 
-/** "Away from home" on again: a private relay that was there gets a new phone credential; else the
- * default relay with a new secret. Either way the phone must scan a new code. Returns the config,
- * or null when there is no relay to use (no default in this environment). */
 export function turnOn(home: string, env: NodeJS.ProcessEnv = process.env): RelayConfig | null {
   let old: Partial<RelayConfig> | null = null;
   try {
     old = JSON.parse(fs.readFileSync(offPath(home), 'utf8')) as Partial<RelayConfig> | null;
-  } catch {
-    /* none */
-  }
+  } catch {}
   let c: RelayConfig | null = null;
   if (old && ne(old.url) && ne(old.macId) && ne(old.macSecret) && old.open !== true && validUrl(old.url))
     c = setup(home, { url: old.url, mac: `${old.macId}.${old.macSecret}`, newPhone: true });
@@ -199,20 +185,15 @@ export function turnOn(home: string, env: NodeJS.ProcessEnv = process.env): Rela
   if (c) {
     try {
       fs.unlinkSync(offPath(home));
-    } catch {
-      /* gone */
-    }
+    } catch {}
   }
   return c;
 }
 
-/** Forget "off" (pair.ts --relay sets a relay by hand). */
 export function clearOff(home: string): void {
   try {
     fs.unlinkSync(offPath(home));
-  } catch {
-    /* none */
-  }
+  } catch {}
 }
 
 export interface PairingInfo {
@@ -221,7 +202,6 @@ export interface PairingInfo {
   phoneSecret: string;
 }
 
-/** What the pairing link needs: { url, phoneId, phoneSecret } or null. */
 export function pairingInfo(home: string): PairingInfo | null {
   const c = readConfig(home);
   return c ? { url: c.url, phoneId: c.phone.id, phoneSecret: c.phone.secret } : null;
@@ -236,9 +216,6 @@ export interface RetryOptions {
   random?: () => number;
 }
 
-/** The wait before the next connection attempt (ms). Random over the whole range ("full jitter"),
- * so the Macs of a relay that restarted do not all come back in the same second. A refusal of the
- * relay (HTTP status, or its close code "replaced") waits longer, and at least its Retry-After. */
 export function retryDelay({
   attempt,
   refused = false,
@@ -251,15 +228,11 @@ export function retryDelay({
   const top = Math.min(cap, 4000 * 2 ** Math.min(attempt, 10));
   const low = Math.min(500, top / 2);
   const wait = low + random() * (top - low);
-  // after a Retry-After: that long, plus up to half of it again (still spread out)
   return retryAfterMs > 0 ? Math.max(wait, retryAfterMs * (1 + random() * 0.5)) : wait;
 }
 
 type WriteFn = (chunk: Buffer, encoding: BufferEncoding, callback: (error?: Error | null) => void) => void;
 
-/** The Mac's end of a tunnel as a stream. A write is split into frames of at most `maxFrame` bytes:
- * TLS hands over a large answer as one chunk of megabytes, and the relay closes a tunnel that sends
- * a frame over its limit (close 1009). */
 export function tunnelStream(d: WebSocket, maxFrame: number = 32 * 1024): Duplex {
   const stream = createWebSocketStream(d);
   const s = stream as unknown as { _write: WriteFn };
@@ -318,10 +291,12 @@ interface RelayMessage {
   retryAfterSec?: unknown;
 }
 
+export const MAX_TUNNELS = 32;
+
 export function createRelayClient({
   connect,
   log = () => {},
-  maxTunnels = 8,
+  maxTunnels = MAX_TUNNELS,
   deadMs = 70_000,
   maxDelayMs = 30_000,
   maxRefusedDelayMs = 300_000,
@@ -336,9 +311,6 @@ export function createRelayClient({
     watchdog: NodeJS.Timeout | undefined,
     limitTimer: NodeJS.Timeout | undefined;
   const tunnels = new Set<WebSocket>();
-  // state: off | connecting | connected | limited (connected, but a data limit stops the tunnels) |
-  // error (the relay refused this Mac). `reason`: the relay's reason key ('' = none); `error`: the
-  // same in words; `retryAt`: when the next attempt is made (ms, 0 = none planned).
   const status: RelayStatus = { state: 'off', url: '', since: 0, error: '', reason: '', retryAt: 0 };
   const set = (state: RelayStatus['state'], error = '', reason = ''): void => {
     status.state = state;
@@ -391,7 +363,6 @@ export function createRelayClient({
       if (isBinary) return;
       let msg: RelayMessage | null;
       try {
-        // a text frame: a Buffer with the default binaryType
         const text = Buffer.isBuffer(data)
           ? data.toString()
           : Buffer.concat(Array.isArray(data) ? data : [Buffer.from(data)]).toString();
@@ -410,8 +381,6 @@ export function createRelayClient({
         }
       } else if (msg.t === 'open') openTunnel(c, truthy(msg.cid) ? String(msg.cid) : '');
       else if (msg.t === 'limit' && typeof msg.reason === 'string' && status.state !== 'error') {
-        // a data limit: the control connection stays, the relay ends and refuses the tunnels until its
-        // 24-hour window moves
         const reason = reasonKey(msg.reason);
         if (status.reason !== reason) log(`relay: ${WHY[reason] ?? reason}`);
         set('limited', WHY[reason] ?? `the relay refuses connections (${reason})`, reason);
@@ -433,7 +402,7 @@ export function createRelayClient({
       const code = String(res.statusCode);
       let words = WHY[reason] ?? `the relay answered ${code}${reason ? ` (${reason})` : ''}`;
       if (reason === 'auth')
-        words = `${WHY['auth'] ?? ''} (pair a remote client again; for a private relay: pair.ts --relay)`;
+        words = `${WHY['auth'] ?? ''} (pair the phone again)`;
       set('error', words, reason || `http-${code}`);
       res.resume();
       w.terminate();
@@ -452,7 +421,6 @@ export function createRelayClient({
         set('error', WHY['replaced'] ?? '', 'replaced');
       } else if (status.state === 'connected' || status.state === 'limited')
         set('connecting', 'the connection to the relay was lost', 'lost');
-      // a connection that held for a while starts the backoff again
       if (openedAt && Date.now() - openedAt > 10_000) attempt = 0;
       const delay = retryDelay({ attempt, refused, retryAfterMs, maxDelayMs, maxRefusedDelayMs });
       attempt++;
@@ -462,7 +430,6 @@ export function createRelayClient({
     });
   }
 
-  /** Start, restart (config changed) or stop to match `enabled` and the config file. */
   function sync(home: string, enabled: boolean): void {
     const c = enabled ? readConfig(home) : null;
     const k = c ? JSON.stringify(c) : '';
@@ -479,7 +446,6 @@ export function createRelayClient({
     status.url = c.url;
     watchdog = setInterval(
       () => {
-        // the relay pings every 25 s; a silent connection is dead (sleep, network change)
         if (ws?.readyState === WebSocket.OPEN && Date.now() - lastSeen > deadMs) ws.terminate();
       },
       Math.min(10_000, deadMs / 2),
@@ -501,16 +467,12 @@ export function createRelayClient({
       ws = null;
       try {
         w.terminate();
-      } catch {
-        /* gone */
-      }
+      } catch {}
     }
     for (const d of tunnels) {
       try {
         d.terminate();
-      } catch {
-        /* gone */
-      }
+      } catch {}
     }
     tunnels.clear();
     status.retryAt = 0;
@@ -518,16 +480,12 @@ export function createRelayClient({
     set('off');
   }
 
-  /** The pairing token or the certificate changed: the open tunnels end now. The control
-   * connection stays (its credential is the Mac's relay credential, not the token). */
   function dropTunnels(): number {
     const n = tunnels.size;
     for (const d of tunnels) {
       try {
         d.terminate();
-      } catch {
-        /* gone */
-      }
+      } catch {}
     }
     tunnels.clear();
     return n;

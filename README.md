@@ -51,10 +51,10 @@ A rendered chat (markdown, code with Copy, tables, math, diagrams, image preview
 - **A new device knows everything from day one** — Connect it, and the agents there can use your work from every other device.
 - **Move work between devices** — Continue a session from another computer on this Mac.
 - **Yours** — The memory lives on your own server ([self-host guide](docs/self-host.md)) or on your Mac. Full transcripts stay on your devices.
-- **Helper computers** — A spare Mac, a Linux machine or a Windows PC (through WSL 2) joins as a helper. The request box can start a session on it, its sessions show in your panel, and **Fetch result** brings the work to your main computer. You approve each new helper on your main computer (File > Set Up Devices…); the panel shows whether each helper is online and updates an older one with one click. Helpers connect through a cloud brain ([self-host guide](docs/self-host.md)) and the Thoth relay: no open port, no SSH.
-- **Add a computer with one prompt** — File > Set Up Devices… gives a ready-made prompt. Paste it into Claude Code on the new computer (macOS, Linux, or Windows 10/11): it installs Thoth, joins it to your brain, keeps the computer on if you want (`thoth always-on`) and checks the result (`thoth doctor`).
+- **All your computers, from any one** — A Mac, a Linux machine or a Windows PC joins your brain, and every computer is equal: there is no main computer. The panel on any of them lists the sessions of all of them, grouped by computer name (the same name everywhere), and another computer's session has the same Chat, Terminal (live, you can type) and Changes as a local one. The request box can start a session on any computer, and any computer can approve a new one (the join request shows at the top of the sidebar, or Settings > Change the brain…) and update an older one with one click. **Fetch result** brings the work of a session to the computer that started it. The computers connect through a cloud brain ([self-host guide](docs/self-host.md)) and the Thoth relay, end-to-end encrypted: no open port, no SSH, and changes are pushed (no polling once both computers run the current Thoth).
+- **Add a computer with one prompt** — Settings > Add Computer gives a ready-made prompt. Paste it into Claude Code on the new computer (macOS, Linux, or Windows 10/11): it installs Thoth, joins it to your brain, keeps the computer on if you want (`thoth always-on`) and checks the result (`thoth doctor`).
 - **Native Mac app** — Swift and AppKit, with a native terminal (SwiftTerm).
-- **Web panel** — The same panel in a browser, for Linux or any other computer: sessions, chat, terminal, the request box and your devices.
+- **Web panel** — The same panel in a browser, for Linux, Windows (as an app window) or any other computer: sessions, chat, terminal, the request box and your devices.
 - **Slash commands, tidy and restore** — Type `/` in the request box for the session's commands. Select several sessions to close them at once, or let the model tidy the list. After a crash or a restart the panel brings back its sessions, the open page and your drafts.
 - **Composer** — Paste, drop or attach images, PDFs, text, data and code files. Drafts are kept per session.
 - **Notifications** — A notification and a Dock badge when a session needs you.
@@ -62,8 +62,7 @@ A rendered chat (markdown, code with Copy, tables, math, diagrams, image preview
 
 ## Install
 
-macOS or Linux. You need tmux, python3 and curl (the installer names the command if one is missing). On Linux the terminal module is compiled, so you also need make and a C++ compiler (`sudo apt-get install -y build-essential`; the installer checks this before it starts and names the command for apt, dnf and pacman). On a Mac without Homebrew the installer says where to get it.
-Node.js 22 (22.18 or newer) is downloaded for you if the computer has none or an older one. Claude Code (`claude`) runs the sessions.
+macOS or Linux on x86_64 or arm64 (for Windows 10/11, see [Windows](#windows) below). You need only `curl`: the install downloads one self-contained bundle for your computer (about 80–100 MB) with Thoth and its packages, Node.js 22, Python 3, tmux and, on a Mac, the app. Nothing is compiled, npm does not run, and no Homebrew, Xcode or sudo is needed. Claude Code (`claude`) runs the sessions: the installer installs it with its official installer when it is missing.
 
 ### One line (recommended)
 
@@ -73,26 +72,47 @@ No copy of the code is needed (from a release of this repository):
 curl -fsSL https://github.com/WayneWei228/thoth/releases/latest/download/install.sh | bash
 ```
 
-It downloads the release bundle, checks its SHA-256, unpacks it to `~/.local/share/claude-panel/app` and runs `scripts/install.sh` there. Run the same line again to update (your packages and sessions are kept; the server restarts).
+It downloads `thoth-<platform>.tar.gz` (darwin-arm64, darwin-x64, linux-x64 or linux-arm64), checks its SHA-256, puts it in `~/.local/share/claude-panel` (`app/`, `node/`, `python/`, `tools/`) and runs its `scripts/install.sh`: the command `thoth`, the bundle's tmux and python3 in `~/.local/bin` when the computer has none, the app in `~/Applications` (signed with this Mac's own local identity, so macOS keeps its permissions over updates), Claude Code, the services (server and brain), and the setup page. Run the same line again to update: your settings and sessions stay.
+
+To remove Thoth: `curl -fsSL https://github.com/WayneWei228/thoth/releases/latest/download/install.sh | bash -s -- --uninstall`. It removes the services, the program files, the app, the `thoth` command and the links and PATH lines the installer added. Your settings, your sessions and the brain's data stay (`~/.config/cc-panel`, `~/.config/cc-brain`).
+
 
 ### From a copy of the code
 
 ```bash
-scripts/install.sh      # checks, Node.js 22 if needed, npm install, ~/.local/bin/thoth, the Mac app on macOS
+scripts/install.sh      # a development install: needs Node.js 22.18+, tmux, python3 (and the Command Line Tools for
+                        # the Mac app); every package (npm ci), the hooks, the app built from source, Claude Code
 thoth                   # macOS: the app (or double-click the app in ~/Applications)
 thoth web               # web panel; on a machine without a desktop it prints how to open it from your laptop
 ```
 
 ### Windows
 
-The panel does not run in Windows itself (it needs tmux), and the line above fails in PowerShell (`bash` is not found). A Windows 10 (version 2004 or newer) or 11 PC can join in two ways:
+Windows 10 (version 1809 or newer) and Windows 11 run Thoth in Windows itself. WSL is not needed. In PowerShell (a normal window, not "as administrator"), run:
 
-- **As a helper, in WSL 2**: paste the prompt of File > Set Up Devices… into Claude Code on the PC. It sets up WSL 2, installs Thoth there and joins it. `thoth always-on` keeps the PC and WSL running.
-- **As a device of the brain**: run the PowerShell command that the panel's setup page shows for that PC. Its Claude Code and Codex sessions are then indexed and searchable.
+```powershell
+irm https://github.com/WayneWei228/thoth/releases/latest/download/install.ps1 | iex
+```
+
+It installs:
+
+- The bundle `thoth-win32-x64.tar.gz` (checked against its SHA-256): Thoth with its packages, Node.js 22 and Python 3 (it runs the brain), in `%USERPROFILE%\.local\share\claude-panel`. npm does not run.
+- Git for Windows, if it is missing (Windows may ask for administrator rights). Git Bash runs the sessions (Claude Code needs it too).
+- The tasks `ThothServer` and `ThothBrain`: the server (7878) and the brain (7879) start when you sign in to Windows.
+- **Thoth** in the Start menu: it opens the panel as an app window (Microsoft Edge), with its own taskbar button.
+- The command `thoth`, for PowerShell, cmd and Git Bash: `thoth` (opens the window), `thoth start | stop | restart | status`, `thoth doctor`, `thoth setup`, `thoth always-on`, `thoth services install | status | uninstall`.
+
+Run the same line again to update; your sessions keep running. When Claude Code is missing, the installer installs it with its official installer (`irm https://claude.ai/install.ps1 | iex`); log in once. The sessions run in Thoth's own terminal program (thoth-mux), so tmux is not needed.
+
+To remove Thoth: `& ([scriptblock]::Create((irm <the same address>))) -Uninstall`. Your settings, your sessions and the brain's data stay.
+
+**The second way, WSL 2:** Thoth also runs inside WSL 2 (Windows 10 version 2004 or newer) as it does on Linux. Open Ubuntu and use the Linux line above there, or paste the prompt of Settings > Add Computer into Claude Code in Ubuntu; `thoth always-on` then also keeps WSL running.
+
+A PC can also join only as a device of the brain: run the PowerShell command that the panel's setup page shows for that PC. Its Claude Code and Codex sessions are then indexed and searchable.
 
 ### Keep it running after logout and reboot
 
-`thoth services install` starts the server (7878) and the brain (7879) as background services: systemd user units plus linger on Linux, launchd agents (`com.claudepanel.server`, `com.claudepanel.brain`) on macOS. `thoth services status | uninstall` show or remove them.
+`thoth services install` starts the server (7878) and the brain (7879) as background services: systemd user units plus linger on Linux, launchd agents (`com.claudepanel.server`, `com.claudepanel.brain`) on macOS, Scheduled Tasks (`ThothServer`, `ThothBrain`, at logon) on Windows. `thoth services status | uninstall` show or remove them.
 
 Something wrong? `thoth doctor` names each fault with its cause and the exact fix (server or brain down, port busy, tmux missing, Node older than 22, Claude Code missing or not logged in, a failing service, a full disk). `thoth doctor --fix` repairs what is safe.
 
@@ -110,14 +130,14 @@ Thoth keeps one memory for all of them. The brain indexes every session and memo
 
 | Command | What it does |
 | --- | --- |
-| `thoth` | Opens the Mac app |
+| `thoth` | Opens the Mac app (Windows: the panel's app window) |
 | `thoth web` | Starts the web panel |
 | `thoth stop` / `restart` / `status` | Stops or restarts the server (sessions keep running), or shows it and its sessions |
 | `thoth tui` | Attaches to the sessions in tmux |
 | `thoth adopt` | Moves the Codex session you type it in into the panel |
 | `thoth services install \| status \| uninstall` | Background services for the server and the brain |
-| `thoth setup --role helper \| main` | Joins this computer to your cloud brain, as a helper or as your main computer |
-| `thoth always-on [--status \| --undo]` | Keeps a helper Mac or Windows PC on (no sleep; on Windows, WSL keeps running) |
+| `thoth setup --hub <cloud brain>` | Joins this computer to your cloud brain (every computer is equal; an old `--role` is accepted and changes nothing) |
+| `thoth always-on [--status \| --undo]` | Keeps this Mac or Windows PC on (no sleep, on battery and with the lid closed too; in WSL, WSL keeps running) |
 | `thoth doctor [--fix \| --json]` | Finds faults and names the fix |
 
 **Move a session into the panel:** in any terminal (VS Code, iTerm, Terminal) where Claude Code is running, type `/panel`. That Claude exits, the panel resumes the same conversation, and the app opens it. For Codex, type `!thoth adopt` in Codex (after its first message): that Codex exits and the panel resumes it with `codex resume`.
@@ -150,6 +170,7 @@ A read-only index of every Claude Code and Codex session on every device, with s
 python3 brain/brain.py sync --all     # pull from every device
 python3 brain/brain.py search "login bug"   # search from the terminal
 python3 brain/brain.py serve          # API on 127.0.0.1:7879, sync every 2 min
+brain/install-mac.sh                  # optional: run serve as a launchd agent
 ```
 
 - `brain/collector.py` runs on each device (Python stdlib, macOS/Windows/Linux), read-only, redacts secrets.
@@ -204,7 +225,7 @@ Claude Code and Codex. Both run as sessions in the panel, and both can read the 
 
 ### What platforms does it support?
 
-The panel runs on macOS (native app) and Linux (web panel). A Windows PC runs Thoth in WSL 2 as a helper, or joins as a device whose sessions are indexed and searchable.
+The panel runs on macOS (native app), Linux (web panel) and Windows 10/11 (the web panel as an app window, installed with one line in PowerShell; no WSL). WSL 2 also works, as a second way.
 
 ### Where does my data go?
 

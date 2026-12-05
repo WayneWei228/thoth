@@ -1,6 +1,3 @@
-// First-page thumbnails for attached documents (PDFs etc.) with macOS Quick Look
-// (`qlmanage -t`). Rendered at the requested pixel size (callers ask for 2x the
-// display size, so they stay sharp on Retina) and cached by path + mtime + size.
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -11,15 +8,24 @@ import { instance } from './instance.ts';
 
 export const CACHE = path.join(instance().home, 'thumbs');
 
-// `id`: what the cache key is made of instead of path + mtime (a caller that renders a private copy
-// of a file passes the original's path, mtime and size, so the cache still hits)
-export function thumbnail(file: string, size: number | string = 480, id = ''): Promise<string> {
+export const canPreview = (platform: NodeJS.Platform = process.platform): boolean => platform === 'darwin';
+
+export function thumbnail(
+  file: string,
+  size: number | string = 480,
+  id = '',
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     let st: fs.Stats;
     try {
       st = fs.statSync(file);
     } catch {
       reject(new Error('File not found'));
+      return;
+    }
+    if (!canPreview(platform)) {
+      reject(new Error('No preview on this computer'));
       return;
     }
     const px = Math.max(64, Math.min(1600, Math.round(Number(size) || 480)));
@@ -49,17 +55,22 @@ export function thumbnail(file: string, size: number | string = 480, id = ''): P
   });
 }
 
-/**
- * A small JPEG of an image (`sips`, macOS): longest side `size` px (64…1024), quality 70, cached by
- * path + mtime + size. For the phone's chat thumbnails, which may cross the relay.
- */
-export function imageThumb(file: string, size: number | string = 480, id = ''): Promise<string> {
+export function imageThumb(
+  file: string,
+  size: number | string = 480,
+  id = '',
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     let st: fs.Stats;
     try {
       st = fs.statSync(file);
     } catch {
       reject(new Error('File not found'));
+      return;
+    }
+    if (!canPreview(platform)) {
+      reject(new Error('No preview on this computer'));
       return;
     }
     const px = Math.max(64, Math.min(1024, Math.round(Number(size) || 480)));
@@ -92,7 +103,6 @@ export function imageThumb(file: string, size: number | string = 480, id = ''): 
   });
 }
 
-/** The cached thumbnail for `id` at `size`, or '' (no render). */
 export function cachedThumb(id: string, size: number | string, image: boolean): string {
   const px = Math.max(64, Math.min(image ? 1024 : 1600, Math.round(Number(size) || 480)));
   const key = crypto

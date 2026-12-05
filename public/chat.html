@@ -8,10 +8,20 @@
 <link rel="stylesheet" href="/chat.css">
 </head>
 <body>
-<main id="log" aria-label="Conversation"></main>
-<div id="working" class="working hidden" role="status" aria-label="Claude is working"><span class="spark">✳</span> <span class="live">Claude is working…</span></div>
+<div id="conn" class="conn hidden" role="status"></div>
+<div id="find" class="findbar hidden" role="search" aria-label="Find in conversation">
+  <input id="find-q" type="search" placeholder="Find in conversation" aria-label="Find in conversation" autocomplete="off">
+  <span id="find-n" class="find-n" aria-live="polite"></span>
+  <button type="button" id="find-prev" aria-label="Previous match" title="Previous match">↑</button>
+  <button type="button" id="find-next" aria-label="Next match" title="Next match">↓</button>
+  <button type="button" id="find-close" aria-label="Close find">Done</button>
+</div>
+<div id="earlier-bar" class="earlier hidden"><button type="button" id="earlier">Show earlier messages</button></div>
+<main id="log" aria-label="Conversation"><p class="empty">Loading conversation…</p></main>
+<div id="working" class="working hidden" role="status"><span class="spark" aria-hidden="true">✳</span> <span class="live" aria-hidden="true">Claude is working…</span><span id="working-sr" class="sr">Claude is working</span></div>
+<div id="announce" class="sr" aria-live="polite"></div>
 <button id="jump" class="jump hidden" aria-label="Jump to latest">↓</button>
-<div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Image preview">
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image preview">
   <div class="lb-bar">
     <button type="button" id="lb-download" aria-label="Download image">Download</button>
     <button type="button" id="lb-close" aria-label="Close preview">Close</button>
@@ -22,7 +32,6 @@
 <script src="/vendor/katex.js"></script>
 <script src="/vendor/marked-katex.js"></script>
 <script src="/vendor/purify.js"></script>
-<script src="/vendor/mermaid.js"></script>
 <script type="module" src="/chat.js"></script>
 </body>
 </html>

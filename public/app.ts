@@ -1,9 +1,8 @@
-// The panel page (index.html), laid out as the Mac app: the sidebar (pages and sessions), Home with the
-// Ask box, All Sessions, All Devices, the Session page (Chat and Terminal), dialogs and the menu keys.
 import {
   HASH_RE,
   PAGES,
   canChooseFolder,
+  revealLabel,
   canFetch,
   fetchText,
   hashFor,
@@ -12,12 +11,31 @@ import {
   stateClass,
 } from './pages.js';
 import type { FetchInfo, Page } from './pages.js';
+import { PendingClose, closeQuestion, undoText } from './closing.js';
+import { sizeChanged, termSize } from './term_size.js';
+import type { TermSize } from './term_size.js';
+import { firstUse, folderOrder, toastMs } from './states.js';
+import { keptName, metaText, moreItems, renamedNote } from './header.js';
 import { joinRequests } from './joins.js';
 import type { JoinRequest } from './joins.js';
-import { deviceGroups, deviceHeader, newUpdateId, showsUpdateButton } from './helper_update.js';
-import type { PeerInfo } from './helper_update.js';
-import { chipText } from './device_status.js';
 import {
+  CARD_HEADER,
+  confirmCardHtml,
+  confirmCards,
+  confirmedFetch,
+  helloPrompt,
+  takePageKey,
+  waitText,
+} from './local_auth.js';
+import { sectionsHtml } from './settings.js';
+import type { SettingsAction, SettingsView } from './settings.js';
+import { deviceGroups, deviceHeader, newUpdateId, showsUpdateButton, updateAllCount } from './helper_update.js';
+import type { PeerInfo } from './helper_update.js';
+import { chipText, onRev, removeDone, removeQuestion } from './device_status.js';
+import type { DetailMode } from './helpers.js';
+import {
+  asMode,
+  changesAction,
   detailView,
   groupKey,
   helperOf,
@@ -36,16 +54,28 @@ import {
   placeText,
   rowTip,
   sectionPlace,
+  sidebarLocalTitle,
 } from './helpers.js';
 import { makeCommandMenu } from './command_menu.js';
 import { retryTarget } from './commands.js';
-import { SelectMode, asCheckRow, headerButton, mountBar, onRowsKey, rowClick } from './select.js';
+import { SelectMode, asCheckRow, mountBar, onRowsKey, rowClick } from './select.js';
 import type { SelectHooks } from './select.js';
-import { beforeFirstPoll, escapeStops, mayAskNotices, noticeFor, showNotice } from './fixes.js';
+import {
+  beforeFirstPoll,
+  escapeStops,
+  mayAskNotices,
+  noticeFor,
+  noticeKey,
+  noticePlace,
+  takeBack,
+  doneReady,
+  showNotice,
+} from './fixes.js';
 import type { Notice } from './fixes.js';
-import { tidyButton } from './tidy.js';
-import type { TidyHooks } from './tidy.js';
+import { PENDING_MS, TidyFollow, applyPick, groupButtons, jobScope, pick } from './tidy.js';
+import type { GroupInfo, TidyJobView } from './tidy.js';
 import * as Restore from './restore.js';
+import { startPerf, timed } from './perf.js';
 
 interface Choice {
   n: number;
@@ -55,7 +85,7 @@ interface Session {
   id: string;
   name: string;
   folder: string;
-  device?: string; // a helper computer's session (lib/peer.ts)
+  device?: string;
   state: string;
   agent?: string;
   title?: string;
@@ -68,9 +98,12 @@ interface Session {
   running: boolean;
   activity?: number;
   offline?: boolean;
-  preparedAs?: string; // a session started on a helper: the id of the preparing row it was
-  fetch?: FetchInfo; // the newest "Fetch result" of a helper session (lib/fetch_result.ts)
-  waits?: { kind: string; text: string }; // an idle session that waits for the owner (server.ts)
+  preparedAs?: string;
+  fetch?: FetchInfo;
+  fetchable?: boolean;
+  waits?: { kind: string; text: string };
+  folderBlocked?: string;
+  ask?: { tool: string; detail: string };
 }
 interface Route {
   id: string;
@@ -94,10 +127,18 @@ interface StateMessage {
   routes?: Route[];
   defaultFolder?: string;
   platform?: string;
-  restoring?: boolean; // the server builds the saved windows again (server.ts ensureSession)
+  computer?: string;
+  restoring?: boolean;
   joins?: JoinRequest[];
+  confirms?: unknown;
+  confirmPrompt?: string;
+  confirmPrompting?: string;
   join?: JoinRequest;
-  peers?: PeerInfo[]; // the helper computers and their update state (server.ts peersView)
+  peers?: PeerInfo[];
+  tidy?: TidyJobView[];
+  termScrollback?: number;
+  devicesRev?: number;
+  confirmBlock?: string;
 }
 interface ApiAnswer {
   error?: string;
@@ -121,7 +162,7 @@ interface HistoryEntry {
 interface Request {
   text: string;
   attachments: string[];
-  retry?: () => void; // what Try Again does (a command goes to the same session again); none = the router again
+  retry?: () => void;
 }
 type PageName = Page['name'];
 
@@ -130,7 +171,6 @@ function $(s: string): HTMLElement {
   if (!el) throw new Error(`${s} is missing`);
   return el;
 }
-/** The element `s`, checked to be of `type` (HTMLInputElement, HTMLSelectElement …). */
 function $as<T extends HTMLElement>(s: string, type: new () => T): T {
   const el = $(s);
   if (!(el instanceof type)) throw new TypeError(`${s} is not a ${type.name}`);
@@ -162,25 +202,24 @@ const randomHex = (n: number): string =>
 function fetchResult(s: Session): Promise<unknown> {
   return isFetching(s) ? api('fetchCancel', { id: s.id }) : api('fetchResult', { id: s.id, fetchId: randomHex(8) });
 }
-const isMac = /Mac|iPad/.test(navigator.userAgent);
+const isLocalPage = (hostname: string): boolean => /^(127\.0\.0\.1|localhost|\[::1\])$/.test(hostname);
+const isMac = /Mac|iPhone|iPad/.test(navigator.userAgent);
 const wsBase = (): string => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
 
 let sessions: Session[] = [];
 let routes: Route[] = [];
-let selected: string | null = null; // window id of the open session page (null on other pages)
+let selected: string | null = null;
 let page: Page = { name: 'home' };
-let connected = false; // the state socket is open
-const prev = new Map<string, string>(); // id -> last state (for notifications)
-const stopSent = new Set<string>(); // ids that Escape stopped in this working turn
-const orderKey = new Map<string, number>(); // id -> sort key of the Recent list (MainWindow.swift reload)
-const lastState = new Map<string, string>(); // id -> state at the last update (for orderKey)
+let connected = false;
+const prev = new Map<string, string>();
+const stopSent = new Set<string>();
+const orderKey = new Map<string, number>();
+const lastState = new Map<string, string>();
 function store(k: string, v: string | null): void {
   try {
     if (v === null) localStorage.removeItem(k);
     else localStorage.setItem(k, v);
-  } catch {
-    /* private mode */
-  }
+  } catch {}
 }
 function stored(k: string): string | null {
   try {
@@ -190,14 +229,12 @@ function stored(k: string): string | null {
   }
 }
 const AGENT_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi' };
-// the agents a new session can run (the New Session picker); Claude Code is always there
 const CLI_AGENTS: readonly { id: string; tool: string }[] = [
   { id: 'codex', tool: 'the Codex CLI' },
   { id: 'omp', tool: 'oh-my-pi (omp)' },
 ];
 const agentOf = (x: { agent?: string | undefined } | undefined): string => (has(x?.agent) ? x.agent : 'claude');
 const agentName = (x: { agent?: string | undefined } | undefined): string => AGENT_NAME[agentOf(x)] ?? 'Claude';
-// small "Codex" / "oh-my-pi" badge; nothing for Claude Code (as in the app)
 const agentBadge = (x: Session): string => {
   const a = CLI_AGENTS.find((c) => c.id === agentOf(x));
   return a ? `<span class="pill agent" title="Runs ${a.tool}">${agentName(x)}</span>` : '';
@@ -218,33 +255,55 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined;
 function toast(msg: string): void {
   const t = $('#toast');
   t.textContent = msg;
+  t.title = msg;
   t.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     t.classList.add('hidden');
-  }, 3000);
+  }, toastMs(msg));
 }
-async function post(name: string, body?: Record<string, unknown>): Promise<Response> {
+function toastError(msg: string): void {
+  $('#et-text').textContent = msg;
+  $('#et-text').title = msg;
+  $('#error-toast').classList.remove('hidden');
+}
+$('#et-close').addEventListener('click', () => {
+  $('#error-toast').classList.add('hidden');
+});
+async function post(name: string, body?: Record<string, unknown>, keepalive = false): Promise<Response> {
   return fetch(`/api/${name}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
+    keepalive,
   });
 }
+async function postAction(name: string, body?: Record<string, unknown>): Promise<{ status: number; json: unknown }> {
+  return confirmedFetch(
+    `/api/${name}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) },
+    (p) => {
+      toast(waitText(p.prompt));
+    },
+  );
+}
 async function api(name: string, body?: Record<string, unknown>): Promise<ApiAnswer> {
-  const r = await post(name, body);
-  const j = (await r.json().catch(() => ({}))) as ApiAnswer;
-  if (!r.ok) {
-    toast(j.error ?? 'Failed');
+  let r: { status: number; json: unknown };
+  try {
+    r = await postAction(name, body);
+  } catch (error) {
+    toastError('The server does not answer');
+    throw error;
+  }
+  const j = (r.json ?? {}) as ApiAnswer;
+  if (r.status !== 200) {
+    toastError(j.error ?? 'Failed');
     throw new Error(j.error);
   }
   return j;
 }
-// a handler that calls the server: the error is already shown as a toast
 const run = (fn: () => Promise<unknown>) => (): void => {
-  fn().catch(() => {
-    /* toast shown */
-  });
+  fn().catch(() => {});
 };
 async function getJson(url: string): Promise<unknown> {
   try {
@@ -255,11 +314,9 @@ async function getJson(url: string): Promise<unknown> {
   }
 }
 
-// ---------- look (Theme.swift: Original | Website) ----------
 function look(): 'website' | 'original' {
   return document.documentElement.classList.contains('website') ? 'website' : 'original';
 }
-// for pages this page embeds (chat.html reads ?look=website, as in the app)
 function lookQuery(): string {
   return look() === 'website' ? 'look=website' : '';
 }
@@ -273,21 +330,36 @@ function setLook(l: string): void {
   }
   for (const c of document.querySelectorAll<HTMLElement>('.look-card'))
     c.classList.toggle('on', c.dataset['look'] === l);
-  if (selected !== null) openChat(selected);
+  if (selected !== null) {
+    openChat(selected);
+    openChanges(selected);
+  }
 }
 
-// ---------- state socket ----------
 let stateKey: string | null = null;
 function onMessage(m: StateMessage, snapshot = false): void {
   serverRestoring = m.restoring === true;
+  if (typeof m.confirmBlock === 'string') {
+    if (m.confirmBlock) document.body.dataset['confirmBlock'] = m.confirmBlock;
+    else delete document.body.dataset['confirmBlock'];
+    for (const b of document.querySelectorAll<HTMLElement>('[data-guarded]')) guardTitle(b);
+  }
+  if (typeof m.termScrollback === 'number' && term.options.scrollback !== m.termScrollback) {
+    term.options.scrollback = m.termScrollback;
+    if (termWs && selected !== null) attach(selected);
+  }
   joins.show(m.joins ?? []);
+  showConfirms(m);
+  onDevicesRev(m.devicesRev);
   onPeers(m.peers ?? []);
   onMeta(m);
   onRoutes(m.routes ?? []);
+  onTidy(m.tidy ?? []);
   onState((m.sessions ?? []).map(shown), snapshot, beforeFirstPoll(m));
 }
+startPerf('panel');
 function connectState(): void {
-  const ws = new WebSocket(`${wsBase()}/ws/state`);
+  const ws = new WebSocket(`${wsBase()}/ws/state?page=1`);
   ws.addEventListener('open', () => {
     connected = true;
     $('#conn').classList.add('hidden');
@@ -298,24 +370,32 @@ function connectState(): void {
     setTimeout(connectState, 1500);
   });
   ws.addEventListener('message', (e: MessageEvent<string>) => {
-    const m = JSON.parse(e.data) as StateMessage;
-    if (m.type === 'state') onMessage(m);
-    // a computer asks to join: once per request id (server.ts announceJoins)
+    const m = timed('apply', 'state parse', () => JSON.parse(e.data) as StateMessage, { bytes: e.data.length });
+    if (m.type === 'state')
+      timed(
+        'apply',
+        'state message',
+        () => {
+          onMessage(m);
+        },
+        { n: m.sessions?.length ?? 0 },
+      );
     else if (m.type === 'joinNotice' && m.join) joins.notice(m.join);
+    else takePageKey(m);
   });
 }
-// first paint before the socket opens
 void getJson('/api/state').then((m) => {
   if (m !== null && typeof m === 'object' && stateKey === null) onMessage(m, true);
 });
 
-// the default folder (HomeViewController: "New session in X") and the server's OS ("Choose…" needs macOS)
 let defaultFolder = '';
 let serverPlatform = '';
+let serverComputer = '';
 let routesKey: string | null = null;
 function onMeta(m: StateMessage): void {
   const d = m.defaultFolder ?? '';
   if (has(m.platform)) serverPlatform = m.platform;
+  if (has(m.computer)) serverComputer = m.computer;
   if (d !== defaultFolder) {
     defaultFolder = d;
     routesKey = null;
@@ -330,8 +410,7 @@ function onRoutes(list: Route[]): void {
   renderHome();
 }
 
-// ---------- requests the Ask box sent (RouteWatcher.swift), followed on every page ----------
-const mine = new Map<string, Request>(); // routeId -> the request (for Try Again / Edit)
+const mine = new Map<string, Request>();
 function checkMine(): void {
   for (const [rid, req] of mine) {
     const r = routes.find((x) => x.id === rid);
@@ -349,7 +428,6 @@ function checkMine(): void {
   }
   jumpIfSent();
 }
-// Home only (HomeViewController.reload): open the session once the router sent my request there
 function jumpIfSent(): void {
   if (page.name !== 'home') return;
   const r = routes.find((x) => mine.has(x.id));
@@ -361,7 +439,6 @@ function jumpIfSent(): void {
     go('session', target);
   }, 200);
 }
-/** POST a request (`route`) or a command (`command`); the answer, or the error to show. */
 async function postRequest(
   name: string,
   body: Record<string, unknown>,
@@ -390,8 +467,6 @@ async function sendRequest(text: string, attachments: string[]): Promise<void> {
   toast('Finding the right session…');
   checkMine();
 }
-/** Send a Claude Code command to the session the user chose (`target`; null = a new session in the
- * default folder) and follow it. It does not go through the router (server.ts `command`). */
 async function sendCommand(text: string, attachments: string[], target: string | null, name: string): Promise<void> {
   const again = (): void => {
     void sendCommand(text, attachments, target, name);
@@ -403,8 +478,6 @@ async function sendCommand(text: string, attachments: string[], target: string |
     routeFailed({ text, attachments, retry: again }, error);
     return;
   }
-  // "New session": the server made it (`id`). Try Again goes to that session while it is open, so a
-  // failed delivery does not make one more session each time.
   const retry = (): void => {
     const s = retryTarget(target, res.id, sessions);
     if (s) void sendCommand(text, attachments, s.id, s.name);
@@ -433,7 +506,6 @@ $('#rf-edit').addEventListener('click', () => {
   if (failedReq) ask.restore(failedReq.text, failedReq.attachments);
 });
 
-// ---------- Home page (HomeViewController.swift) ----------
 const RSTATUS: Record<string, string> = {
   split: 'Split into tasks',
   routing: 'Finding the right session…',
@@ -453,6 +525,15 @@ const ICON = {
     '<svg viewBox="0 0 20 20" width="11" height="11" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
 } as const;
 const baseName = (p: string | undefined): string => (p ?? '').replace(/\/+$/, '').split('/').pop() ?? '';
+function guardTitle(b: HTMLElement): void {
+  const why = document.body.dataset['confirmBlock'];
+  if (why === undefined) {
+    if (b.dataset['title'] !== undefined) b.title = b.dataset['title'];
+    return;
+  }
+  b.dataset['title'] ??= b.title;
+  b.title = why;
+}
 function mkBtn(text: string, cls: string, fn: () => void, icon?: keyof typeof ICON): HTMLButtonElement {
   const b = document.createElement('button');
   b.type = 'button';
@@ -471,13 +552,15 @@ const onKeyOpen = (el: HTMLElement, fn: () => void) => (e: KeyboardEvent) => {
   }
 };
 function renderHome(): void {
-  // Needs you
-  const needs = sessions.filter((s) => needsYou(s)); // an offline helper cannot answer
+  $('#first-use').classList.toggle(
+    'hidden',
+    !firstUse(sessionsLoaded, sessions.length, routes.filter((r) => r.status !== 'dry').length),
+  );
+  const needs = sessions.filter((s) => needsYou(s));
   $('#needs-wrap').classList.toggle('hidden', needs.length === 0);
   const nb = $('#needs');
   nb.innerHTML = '';
   for (const s of needs) nb.append(needsCard(s));
-  // Recent requests: not the dry runs, at most 8
   const list = routes.filter((r) => r.status !== 'dry').slice(0, 8);
   $('#requests-wrap').classList.toggle('hidden', list.length === 0);
   const rb = $('#requests');
@@ -500,9 +583,7 @@ function needsCard(s: Session): HTMLDivElement {
     const b = mkBtn(o.label, 'btn small nc-opt' + (/^yes/i.test(o.label) ? ' tint-green' : ''), () => {
       b.disabled = true;
       api('choose', { id: s.id, n: o.n })
-        .catch(() => {
-          /* toast shown */
-        })
+        .catch(() => {})
         .finally(() => {
           b.disabled = false;
         });
@@ -630,7 +711,6 @@ async function routeTo(r: Route, body: Record<string, unknown>): Promise<void> {
     }, 400);
 }
 
-// ---------- Ask box (Composer.swift ComposerBox) ----------
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|heic)$/i;
 const ATTACH_RE =
   /\.(png|jpe?g|gif|webp|heic|pdf|txt|md|csv|tsv|json|ya?ml|xml|html?|log|ipynb|py|js|ts|swift|java|go|rs|c|cpp|h|rb|sh|sql)$/i;
@@ -652,9 +732,9 @@ interface ComposerParts {
   max: number;
   draft: string | null;
   onSend: (text: string, attachments: string[]) => void;
-  onKey?: (e: KeyboardEvent) => boolean; // sees each key first; true = used (the command list)
-  onText?: () => void; // the text changed
-  interceptSend?: (text: string, attachments: string[]) => boolean; // true = do not send, keep the text
+  onKey?: (e: KeyboardEvent) => boolean;
+  onText?: () => void;
+  interceptSend?: (text: string, attachments: string[]) => boolean;
 }
 interface Composer {
   focus: () => void;
@@ -677,24 +757,21 @@ function readB64(blob: Blob): Promise<string> {
     fr.readAsDataURL(blob);
   });
 }
-// one composer box (Composer.swift ComposerBox): growing text, attachment chips, paste / drop, a draft per key.
-// The Ask box on Home and the composer of the Session page both use it.
 function makeComposer(parts: ComposerParts): Composer {
   const { box, text, chips, file, attach, min, max, draft, onSend } = parts;
-  let draftKey = draft; // localStorage key of the draft (null: no draft)
-  let files: string[] = []; // absolute paths on the server
+  let draftKey = draft;
+  let files: string[] = [];
   let draftTimer: ReturnType<typeof setTimeout> | undefined;
   function fit(): void {
     text.style.height = 'auto';
     text.style.height = `${String(Math.max(min, Math.min(max, text.scrollHeight + 2)))}px`;
   }
-  // text and attached files are both kept, so a reload, a crash or a closed tab loses neither (Composer.swift)
   function saveDraft(): void {
     if (draftKey === null) return;
     store(Restore.textKey(draftKey), text.value || null);
     store(Restore.filesKey(draftKey), files.length > 0 ? JSON.stringify(files) : null);
   }
-  let typed = false; // the box changed since its draft was loaded (moveDraft)
+  let typed = false;
   function scheduleDraft(): void {
     typed = true;
     clearTimeout(draftTimer);
@@ -786,9 +863,7 @@ function makeComposer(parts: ComposerParts): Composer {
           setFiles([...files, path]);
           scheduleDraft();
         }
-      } catch {
-        /* toast shown */
-      }
+      } catch {}
     }
     text.focus();
   }
@@ -797,7 +872,6 @@ function makeComposer(parts: ComposerParts): Composer {
     if (!cd) return;
     const fl = [...cd.files].filter((f) => attachable(f));
     const hasText = cd.getData('text/plain') !== '';
-    // files are attached; image data only when there is no text to paste (the Claude app's rule)
     if (fl.length > 0 && (!hasText || fl.some((f) => f.name !== '' && !/^image\.\w+$/.test(f.name)))) {
       e.preventDefault();
       void add(fl);
@@ -848,7 +922,6 @@ function makeComposer(parts: ComposerParts): Composer {
     file.value = '';
     void add(l);
   });
-  // the saved draft of the key: text and the attached files that are still on the server
   function loadDraft(): void {
     const k = draftKey;
     text.value = k === null ? '' : (stored(Restore.textKey(k)) ?? '');
@@ -857,13 +930,11 @@ function makeComposer(parts: ComposerParts): Composer {
     setFiles(saved);
     fit();
     if (saved.length === 0) return;
-    // a quiet check (no toast): an old server without the action keeps the files
     void post('attachmentsExist', { paths: saved })
       .then(async (r) => (r.ok ? ((await r.json()) as { paths?: unknown }) : null))
       .then((j) => {
         if (!j || !Array.isArray(j.paths)) return;
         const left = (j.paths as unknown[]).filter((x): x is string => typeof x === 'string');
-        // only when the box still shows these files (the user may have changed them meanwhile)
         if (draftKey !== k || files.join('\n') !== saved.join('\n') || left.length === saved.length) return;
         setFiles(saved.filter((f) => left.includes(f)));
         saveDraft();
@@ -878,7 +949,6 @@ function makeComposer(parts: ComposerParts): Composer {
     },
     submit,
     clear,
-    // replace the text (a command picked from the list); the cursor goes to the end
     setText(t) {
       text.value = t;
       text.setSelectionRange(t.length, t.length);
@@ -886,7 +956,6 @@ function makeComposer(parts: ComposerParts): Composer {
       saveDraft();
       fit();
     },
-    // another draft key (the Session page: one draft per session)
     setDraftKey(k) {
       if (k === draftKey) return;
       clearTimeout(draftTimer);
@@ -894,7 +963,6 @@ function makeComposer(parts: ComposerParts): Composer {
       draftKey = k;
       loadDraft();
     },
-    // Composer.moveDraft: keep the draft in the box under a new key (the session got its transcript id)
     moveDraft(k, afterRestart) {
       const old = draftKey;
       if (old === null) return;
@@ -908,7 +976,6 @@ function makeComposer(parts: ComposerParts): Composer {
       if (how === 'carry') saveDraft();
       else loadDraft();
     },
-    // a failed request goes back into the box, unless the user typed something new
     restore(t, att) {
       if (text.value.trim()) return;
       text.value = t;
@@ -937,7 +1004,6 @@ const ask = makeComposer({
   },
   interceptSend: (t, att) => picker.sending(t, att),
 });
-// "/" in the Ask box: Claude Code's commands; a command runs in the session the user chooses
 const picker = makeCommandMenu({
   text: $as('#ask-text', HTMLTextAreaElement),
   list: $('#ask-commands'),
@@ -952,21 +1018,41 @@ const picker = makeCommandMenu({
   },
 });
 
-/** An idle session that waits for the owner (server.ts Session.waits: its last reply asks a question, or
- * its input box holds text that was never sent) is shown like 'needs': first, notified, with the text and
- * no option buttons. Only the panel shows it so: the server keeps it 'idle' (it may receive messages). */
 function shown(s: Session): Session {
   if (s.state !== 'idle' || !s.waits) return s;
   const question = s.waits.kind === 'draft' ? `Not sent: ${s.waits.text}` : s.waits.text;
   return { ...s, state: 'needs', question, options: [] };
 }
-function onState(list: Session[], snapshot = false, early = false): void {
+let sessionsLoaded = false;
+function onState(all: Session[], snapshot = false, early = false): void {
+  if (!early) sessionsLoaded = true;
+  lastList = all;
+  pendingClose.seen(all.map((s) => s.id));
+  const list = all.filter((s) => !pendingClose.hides(s.id));
+  const openId = page.name === 'session' ? page.id : null;
   for (const s of list) {
-    const n = mayNotify(s) ? noticeFor(s, prev.get(s.id), agentName(s)) : null;
-    if (n) notify(n);
-    prev.set(s.id, s.state);
-    if (s.state !== 'working') stopSent.delete(s.id); // the next working turn may be stopped again
-    // Recent order: first seen = its last activity; leaving "working" = now (a running session keeps its place)
+    const before = prev.get(s.id);
+    if (s.state === 'working' && before !== 'working') lastAtTurnStart.set(s.id, s.last ?? '');
+    if (s.state !== 'idle') pendingDone.delete(s.id);
+    let n = mayNotify(s) ? noticeFor(s, before, agentName(s)) : null;
+    if (n && s.state !== 'needs') {
+      pendingDone.set(s.id, Date.now());
+      n = null;
+    }
+    const since = pendingDone.get(s.id);
+    if (since !== undefined && s.state === 'idle') {
+      if (doneReady(s.last ?? '', lastAtTurnStart.get(s.id), Date.now() - since)) {
+        pendingDone.delete(s.id);
+        n = noticeFor(s, 'working', agentName(s));
+      } else if (doneCheck === undefined)
+        doneCheck = setTimeout(() => {
+          doneCheck = undefined;
+          onState(lastList);
+        }, 500);
+    }
+    if (n) notify(n, openId, s.state === 'needs');
+    prev.set(s.id, noticeKey(s));
+    if (s.state !== 'working') stopSent.delete(s.id);
     if (!orderKey.has(s.id)) orderKey.set(s.id, s.activity ?? 0);
     else if (lastState.get(s.id) === 'working' && s.state !== 'working') orderKey.set(s.id, Date.now());
     lastState.set(s.id, s.state);
@@ -978,9 +1064,9 @@ function onState(list: Session[], snapshot = false, early = false): void {
       return rest;
     }),
   );
+  closeStaleNotices(list, openId);
   sessions = list;
   const open = page.name === 'session' ? page.id : null;
-  // a preparing row of a new session on a helper became that session: follow it (MainWindow.swift)
   const became = open === null ? null : preparedSession(sessions, open);
   if (became !== null) {
     stateKey = key;
@@ -988,28 +1074,21 @@ function onState(list: Session[], snapshot = false, early = false): void {
     render();
     return;
   }
-  // the open session: waits during a restore, found by transcript id, or All Sessions when it went away
-  // (MainWindow.swift); not on the empty snapshot a restarted server sends before its first poll
   if (!early && checkSessionPage(snapshot)) {
     stateKey = key;
     render();
     return;
   }
-  if (key === stateKey) return; // nothing visible changed: keep DOM (no lost clicks)
+  if (key === stateKey) return;
   stateKey = key;
   render();
 }
 
-// ---------- crash restore (MainWindow.swift refresh and LastPage; public/restore.ts) ----------
-// After a reload or a new tab on a saved session page: wait for that session while the server builds
-// the windows again, and find it by its transcript id when tmux gave it a new window id.
 let serverRestoring = false;
 let restoreWait: Restore.RestoreWait = { pending: false, until: null };
 let restoreRetry: ReturnType<typeof setTimeout> | undefined;
 const savedPage = (): Restore.LastPage | null => Restore.parseLastPage(stored(Restore.LAST_PAGE_KEY));
-// the last page saved before this page load (who owns a window-id draft: Restore.moveDraft)
 const launchPage = savedPage();
-// a page the user chose: always saved. From a state update (confirm): only when Restore.shouldSave
 function savePage(p: Page, fromState = false, launching = false): void {
   const known = p.name === 'session' ? (sessions.find((s) => s.id === p.id)?.sid ?? '') : '';
   const saved = savedPage();
@@ -1017,7 +1096,6 @@ function savePage(p: Page, fromState = false, launching = false): void {
   if (fromState && !Restore.shouldSave(next, saved, launching)) return;
   if (JSON.stringify(next) !== JSON.stringify(saved)) store(Restore.LAST_PAGE_KEY, JSON.stringify(next));
 }
-/** The Session page against the new state. True when it changed the page. */
 function checkSessionPage(snapshot = false): boolean {
   if (page.name !== 'session') return false;
   const id = page.id;
@@ -1043,47 +1121,59 @@ function checkSessionPage(snapshot = false): boolean {
     return false;
   }
   if (step.confirm) savePage(page, true, launching);
-  // the draft follows the conversation once the session has a transcript id
   const s = sessions.find((x) => x.id === id);
   if (s) detailComposer.moveDraft(Restore.draftKeyFor(id, s.sid), launching || serverRestoring);
   return false;
 }
 
-// ---------- notifications (main.swift: only when the app is not in front) ----------
-// The browser asks for permission on the first click on the page, or before the first notice.
 function askNotices(): void {
   if ('Notification' in window && mayAskNotices(Notification.permission))
     void Notification.requestPermission().catch(() => undefined);
 }
 document.addEventListener('pointerdown', askNotices, { once: true, capture: true });
-function notify(n: Notice): void {
-  if (!showNotice({ hidden: document.hidden, focused: document.hasFocus() })) return;
+const looking = (): boolean => !showNotice({ hidden: document.hidden, focused: document.hasFocus() });
+const shownNeeds = new Map<string, Notification>();
+const lastAtTurnStart = new Map<string, string>();
+const pendingDone = new Map<string, number>();
+let doneCheck: ReturnType<typeof setTimeout> | undefined;
+function notify(n: Notice, openId: string | null = null, needs = false): void {
+  if (noticePlace(looking(), openId, n.id) !== 'system') return;
   if (!('Notification' in window)) return;
   if (mayAskNotices(Notification.permission)) {
-    // a browser may ignore an ask without a click; the notice shows once the answer is yes
     void Notification.requestPermission()
       .then((p) => {
-        if (p === 'granted') postNotice(n);
+        if (p === 'granted') postNotice(n, needs);
       })
       .catch(() => undefined);
     return;
   }
-  if (Notification.permission === 'granted') postNotice(n);
+  if (Notification.permission === 'granted') postNotice(n, needs);
 }
-function postNotice(n: Notice): void {
+function closeStaleNotices(list: Session[], openId: string | null): void {
+  for (const [id, shown] of shownNeeds)
+    if (takeBack(list.find((x) => x.id === id)?.state, looking(), openId, id)) {
+      shown.close();
+      shownNeeds.delete(id);
+    }
+}
+for (const ev of ['focus', 'visibilitychange'])
+  window.addEventListener(ev, () => {
+    closeStaleNotices(sessions, page.name === 'session' ? page.id : null);
+  });
+function postNotice(n: Notice, needs: boolean): void {
   try {
-    const shown = new Notification(n.title, { body: n.body.slice(0, 180), tag: `${n.id}-${String(Date.now())}` });
+    shownNeeds.get(n.id)?.close();
+    shownNeeds.delete(n.id);
+    const shown = new Notification(n.title, { body: n.body.slice(0, 240), tag: `session-${n.id}`, silent: !needs });
+    if (needs) shownNeeds.set(n.id, shown);
     shown.addEventListener('click', () => {
       window.focus();
       go('session', n.id);
       shown.close();
     });
-  } catch {
-    /* some browsers allow notices only from a service worker */
-  }
+  } catch {}
 }
 
-// ---------- badge: count of sessions that need you ----------
 let favBase: string | null = null;
 let badgeN = 0;
 void fetch('/favicon.svg')
@@ -1092,9 +1182,7 @@ void fetch('/favicon.svg')
     favBase = t;
     badge(badgeN, true);
   })
-  .catch(() => {
-    /* no favicon */
-  });
+  .catch(() => {});
 function badge(n: number, force = false): void {
   if (n === badgeN && !force) return;
   badgeN = n;
@@ -1102,9 +1190,7 @@ function badge(n: number, force = false): void {
   try {
     if (n > 0) void navigator.setAppBadge(n).catch(() => undefined);
     else void navigator.clearAppBadge().catch(() => undefined);
-  } catch {
-    /* not an installed app */
-  }
+  } catch {}
   const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
   if (!link || favBase === null) return;
   link.href =
@@ -1116,45 +1202,89 @@ function badge(n: number, force = false): void {
       : '/favicon.svg';
 }
 
-// ---------- sidebar (MainWindow.swift SidebarController) ----------
-// select mode: tick sessions and close them together (public/select.ts)
 const sel = new SelectMode();
 const selHooks: SelectHooks = {
   sessions: () => sessions,
   render: () => {
     render();
   },
-  close: (ids) => {
-    for (const id of ids) void closeSession(sessions.find((s) => s.id === id));
-  },
+  close: (ids) =>
+    closeSessions(
+      sessions.filter((s) => ids.includes(s.id)),
+      true,
+    ),
 };
 const selBar = mountBar(sel, selHooks);
-const tidyHooks: TidyHooks = {
-  ask: async () =>
-    api('tidy').catch((error: unknown) => {
-      if (error instanceof TypeError) toast('The server does not answer'); // fetch failed: api() showed nothing
-      throw error;
-    }),
-  render: () => {
-    render();
-  },
-};
+const tidyFollow = new TidyFollow();
+let tidyFocus: string | null = null;
+function startTidy(scope: string): void {
+  if (tidyFollow.busy(scope)) return;
+  const focused = document.activeElement;
+  if (focused instanceof HTMLElement && focused.classList.contains('side-h-tidy')) tidyFocus = scope;
+  tidyFollow.starting.add(scope);
+  render();
+  api('tidyStart', scope === '' ? {} : { device: scope })
+    .then((r) => {
+      const id = (r as { id?: unknown } | null)?.id;
+      if (typeof id === 'string') {
+        tidyFollow.started(scope, id);
+        setTimeout(() => {
+          onTidy(lastTidy);
+          render();
+        }, PENDING_MS + 1000);
+      } else tidyFollow.startFailed(scope);
+    })
+    .catch(() => {
+      tidyFollow.startFailed(scope);
+    })
+    .finally(() => {
+      render();
+    });
+}
+let lastTidy: TidyJobView[] = [];
+function onTidy(jobs: TidyJobView[]): void {
+  lastTidy = jobs;
+  const before = tidyFollow.key();
+  const r = tidyFollow.update(jobs);
+  for (const e of r.errors) toastError(e);
+  for (const j of r.apply) {
+    const scope = jobScope(j);
+    if (!sel.selecting || sel.scope === scope) applyPick(sel, pick(j), scope);
+  }
+  if (r.apply.length > 0 || tidyFollow.key() !== before) stateKey = null;
+}
+function toggleSelect(scope: string): void {
+  sel.setSelecting(!(sel.selecting && sel.scope === scope), [], scope);
+  render();
+}
+function groupInfo(scope: string, offline: boolean, count: number): GroupInfo {
+  const older = scope !== '' && peers.find((p) => p.device === scope)?.tidy === false;
+  return { scope, offline, count, busy: tidyFollow.busy(scope), selecting: sel.selecting, current: sel.scope, older };
+}
+const groupHooks = { tidy: startTidy, select: toggleSelect };
 $('#rows').addEventListener('keydown', (e) => {
   onRowsKey(e, sel);
 });
 function render(): void {
+  timed('render', 'sidebar', renderRows, { n: sessions.length });
+}
+function renderRows(): void {
   const box = $('#rows');
-  // the rows are rebuilt: keep the keyboard focus on the same session row
   const focused = document.activeElement;
   const refocus = focused instanceof HTMLElement && box.contains(focused) ? focused.dataset['id'] : undefined;
-  const refocusSelect = focused instanceof HTMLElement && focused.classList.contains('side-h-btn');
+  const refocusBtn =
+    focused instanceof HTMLElement &&
+    (focused.classList.contains('side-h-btn') || focused.classList.contains('side-h-tidy'))
+      ? `.${focused.className}[data-scope="${CSS.escape(focused.dataset['scope'] ?? '')}"]`
+      : undefined;
   box.innerHTML = '';
   sel.reload(sessions);
-  // this Mac's sessions under Needs You / Recent; each helper computer's under its own name
   const local = sessions.filter((s) => !has(s.device));
+  const grouped = peers.length > 0 || sessions.some((s) => has(s.device));
+  if (grouped) box.append(localHeader(groupButtons(groupInfo('', false, local.length), groupHooks)));
   const needs = local.filter((s) => s.state === 'needs');
   if (needs.length > 0) {
-    box.append(header('Needs You'));
+    box.append(header('Needs you'));
     for (const s of needs) box.append(row(s));
   }
   const rest = local
@@ -1164,25 +1294,34 @@ function render(): void {
     box.append(header('Recent'));
     for (const s of rest) box.append(row(s));
   }
-  // every helper computer has a header (also one without sessions: it may need an update)
   for (const g of deviceGroups(peers, sessions, (id) => orderKey.get(id) ?? 0)) {
     box.append(
-      deviceHeader(g, DEV_IC.pc, {
-        menu: (x, y) => {
-          deviceMenu(x, y, g.device, g.peer);
+      deviceHeader(
+        g,
+        DEV_IC.pc,
+        {
+          menu: (x, y) => {
+            deviceMenu(x, y, g.device, g.peer);
+          },
+          update: () => {
+            updateHelper(g.device);
+          },
         },
-        update: () => {
-          updateHelper(g.device);
-        },
-      }),
+        groupButtons(groupInfo(g.device, g.offline, g.sessions.length), groupHooks),
+      ),
     );
     for (const s of g.sessions) box.append(row(s));
   }
-  // Select / Done on the first session header ("Needs You" when a session needs you; never a helper's header)
-  // with Tidy left of it (public/tidy.ts: the AI suggests which sessions to close)
-  box.querySelector('.side-h:not(.side-dev)')?.append(tidyButton(sel, tidyHooks), headerButton(sel, selHooks));
+  if (!grouped)
+    box.querySelector('.side-h')?.append(actions(groupButtons(groupInfo('', false, local.length), groupHooks)));
   if (refocus !== undefined) box.querySelector<HTMLElement>(`.row[data-id="${CSS.escape(refocus)}"]`)?.focus();
-  if (refocusSelect) box.querySelector<HTMLElement>('.side-h-btn')?.focus(); // Select / Done pressed
+  if (refocusBtn !== undefined) box.querySelector<HTMLElement>(refocusBtn)?.focus();
+  if (tidyFocus !== null && !tidyFollow.busy(tidyFocus)) {
+    const now = document.activeElement;
+    if (now === null || now === document.body)
+      box.querySelector<HTMLElement>(`.side-h-tidy[data-scope="${CSS.escape(tidyFocus)}"]`)?.focus();
+    tidyFocus = null;
+  }
   badge(sessions.filter((s) => s.state === 'needs').length);
   markSelection();
   selBar.update();
@@ -1190,6 +1329,24 @@ function render(): void {
   renderHome();
   jumpIfSent();
   if (selected !== null) renderDetail();
+}
+function localHeader(buttons: HTMLButtonElement[]): HTMLDivElement {
+  const h = document.createElement('div');
+  h.className = 'side-h side-dev side-local';
+  h.dataset['testid'] = 'sidebar.device.local';
+  const t = document.createElement('span');
+  t.className = 'dn';
+  t.textContent = sidebarLocalTitle(serverComputer);
+  t.setAttribute('role', 'heading');
+  t.setAttribute('aria-level', '3');
+  h.append(t, actions(buttons));
+  return h;
+}
+function actions(buttons: HTMLElement[]): HTMLSpanElement {
+  const s = document.createElement('span');
+  s.className = 'side-h-acts';
+  s.append(...buttons);
+  return s;
 }
 function header(t: string): HTMLDivElement {
   const h = document.createElement('div');
@@ -1199,7 +1356,7 @@ function header(t: string): HTMLDivElement {
   name.textContent = t;
   name.setAttribute('role', 'heading');
   name.setAttribute('aria-level', '3');
-  h.append(name); // Select / Done goes next to it, not inside the heading
+  h.append(name);
   return h;
 }
 function row(s: Session): HTMLButtonElement {
@@ -1209,7 +1366,7 @@ function row(s: Session): HTMLButtonElement {
   b.dataset['testid'] = `session.${s.name}`;
   b.setAttribute('aria-label', `${s.name}, ${label(s)}`);
   b.title = rowTip(s, short);
-  if (isOffline(s)) b.classList.add('offline'); // a helper computer that does not answer: grey
+  if (isOffline(s)) b.classList.add('offline');
   const needs = s.state === 'needs';
   b.innerHTML =
     `<span class="dot ${stateClass(s.state)}"></span><span class="rt"><span class="rn"><span class="nm">${esc(s.name)}</span>${agentBadge(s)}</span>${has(s.title) ? `<span class="sub">${esc(s.title)}</span>` : ''}</span>` +
@@ -1237,7 +1394,6 @@ for (const n of document.querySelectorAll<HTMLElement>('#sidebar .nav'))
     if (isPage(p)) go(p);
   });
 
-// ---------- helper computers: headers and "Update <device>" (helper_update.ts) ----------
 let peers: PeerInfo[] = [];
 let peersKey = '';
 function onPeers(list: PeerInfo[]): void {
@@ -1245,18 +1401,25 @@ function onPeers(list: PeerInfo[]): void {
   if (k === peersKey) return;
   peersKey = k;
   peers = list;
-  stateKey = null; // the sidebar draws again with the next sessions list
+  stateKey = null;
+  if (page.name === 'settings') drawSettings();
 }
-/** "Update <device>" (header menu and button): the server sends this Mac's Thoth to the helper. */
 function updateHelper(device: string): void {
   api('updateHelper', { device, updateId: newUpdateId() }).catch(() => {
-    // refused (toast shown): draw the sidebar again, so the greyed button can be clicked again
     stateKey = null;
     render();
+    if (page.name === 'settings') drawSettings();
   });
 }
-/** The header's menu: "Update <device>", greyed unless the helper is older (or failed) and online. */
+function updateAll(): void {
+  api('updateAll', {}).catch(() => {
+    stateKey = null;
+    render();
+    if (page.name === 'settings') drawSettings();
+  });
+}
 function deviceMenu(x: number, y: number, device: string, peer: PeerInfo | undefined): void {
+  const many = updateAllCount(peers);
   menuAt(x, y, [
     [
       `Update ${device}`,
@@ -1266,10 +1429,10 @@ function deviceMenu(x: number, y: number, device: string, peer: PeerInfo | undef
           }
         : null,
     ],
+    many > 0 && ([`Update All (${String(many)})`, updateAll] as const),
   ]);
 }
 
-// ---------- join requests at the top of the sidebar (MainWindow.swift .join rows): joins.ts ----------
 const joins = joinRequests($('#joins'), {
   esc,
   header,
@@ -1277,7 +1440,39 @@ const joins = joinRequests($('#joins'), {
   toast,
 });
 
-// ---------- All Sessions (SessionsViewController.swift): one section per project folder ----------
+let confirmsKey = '';
+function showConfirms(m: StateMessage): void {
+  const box = $('#confirms');
+  const cards = m.confirmPrompt === 'windows-hello' ? confirmCards(m.confirms) : [];
+  const open = m.confirmPrompting ?? '';
+  const k = JSON.stringify([cards, open]);
+  if (k === confirmsKey) return;
+  confirmsKey = k;
+  box.innerHTML = '';
+  if (cards.length === 0) return;
+  box.append(header(CARD_HEADER));
+  for (const c of cards) {
+    const el = document.createElement('div');
+    el.className = 'join';
+    el.dataset['testid'] = 'confirm.card';
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-label', `${CARD_HEADER}: ${c.label}`);
+    el.innerHTML = confirmCardHtml(c, open === c.id, esc);
+    const [ok, no] = el.querySelectorAll('button');
+    ok?.addEventListener('click', () => {
+      void helloPrompt(c.id).then((a) => {
+        const j = (a.json ?? {}) as ApiAnswer;
+        if (a.status !== 200) toastError(j.error ?? 'Failed');
+        else toast('Confirmed');
+      });
+    });
+    no?.addEventListener('click', () => {
+      void post('localAuthCancel', { id: c.id });
+    });
+    box.append(el);
+  }
+}
+
 const RANK: Record<string, number> = {
   needs: 0,
   failed: 0,
@@ -1295,7 +1490,6 @@ function renderSessionsPage(): void {
   const box = $('#sections'),
     empty = $('#s-empty');
   const f = $as('#filter', HTMLInputElement).value.trim().toLowerCase();
-  // the filter matches name, folder, title and last reply (SessionsViewController.render)
   const shown = sessions.filter(
     (s) => !f || [s.name, s.folder, s.title, s.last].some((x) => (x ?? '').toLowerCase().includes(f)),
   );
@@ -1307,16 +1501,16 @@ function renderSessionsPage(): void {
   }
   empty.classList.add('hidden');
   const groups = new Map<string, Session[]>();
-  // a helper computer's folder is its own group (same path, other computer)
   for (const s of shown) {
     const g = groups.get(groupKey(s));
     if (g) g.push(s);
     else groups.set(groupKey(s), [s]);
   }
-  // groups with the most urgent session first, then the newest activity
   const minRank = (l: Session[]): number => Math.min(...l.map((s) => rank(s)));
   const newest = (l: Session[]): number => Math.max(...l.map((x) => x.activity ?? 0));
-  const ordered = [...groups].toSorted(([, a], [, b]) => minRank(a) - minRank(b) || newest(b) - newest(a));
+  const ordered = [...groups].toSorted(
+    ([ka, a], [kb, b]) => minRank(a) - minRank(b) || newest(b) - newest(a) || (ka < kb ? -1 : ka > kb ? 1 : 0),
+  );
   for (const [, items] of ordered) box.append(folderSection(items[0]?.folder ?? '', items));
 }
 function folderSection(folder: string, items: Session[]): HTMLElement {
@@ -1329,8 +1523,8 @@ function folderSection(folder: string, items: Session[]): HTMLElement {
     `<div class="fsec-h">${FOLDER_IC}<span class="fsec-name">${esc(baseName(folder) || folder)}</span>` +
     `<span class="fsec-path" title="${esc(folder)}"${device ? ` data-testid="sessions.device.${esc(device)}"` : ''}>${esc(sectionPlace(folder, items, short) + (branch ? '  ·  ⎇ ' + branch : ''))}</span></div><div class="grid"></div>`;
   const grid = within(sec, '.grid');
-  for (const s of items.toSorted((a, b) => rank(a) - rank(b))) grid.append(sessionCard(s));
-  if (device) return sec; // a new session on a helper computer starts from New Session (Computer)
+  for (const s of folderOrder(items, rank)) grid.append(sessionCard(s));
+  if (device) return sec;
   const add = mkBtn(
     'New Session Here',
     'btn small',
@@ -1341,7 +1535,6 @@ function folderSection(folder: string, items: Session[]): HTMLElement {
   within(sec, '.fsec-h').append(add);
   return sec;
 }
-// a card, exactly 150 px high: dot, name, Codex badge, state; AI title; "You:" line; reply (3 lines)
 function sessionCard(s: Session): HTMLDivElement {
   const t = document.createElement('div');
   t.className = 'card click tile' + (s.state === 'needs' ? ' tint-red' : '') + (isOffline(s) ? ' offline' : '');
@@ -1375,7 +1568,6 @@ $('#s-new').addEventListener(
   run(() => openNew()),
 );
 
-// ---------- alert (NSAlert): resolves with the index of the button; -1 = Escape ----------
 interface AlertButton {
   label: string;
   cls?: string;
@@ -1395,7 +1587,6 @@ function alertBox(title: string, text: string, buttons: AlertButton[]): Promise<
       resolve(i);
     };
     alertDone = done;
-    // macOS order: the first (default) button is on the right
     let last: HTMLButtonElement | null = null;
     for (let i = buttons.length - 1; i >= 0; i--) {
       const def = buttons[i];
@@ -1411,30 +1602,50 @@ function alertBox(title: string, text: string, buttons: AlertButton[]): Promise<
     last?.focus();
   });
 }
+async function askText(q: {
+  title: string;
+  text: string;
+  placeholder: string;
+  button: string;
+}): Promise<string | null> {
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'al-input';
+  input.placeholder = q.placeholder;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.dataset['testid'] = 'settings.ask.field';
+  $('#al-btns').before(input);
+  const pressed = alertBox(q.title, q.text, [{ label: q.button, cls: 'primary' }, { label: 'Cancel' }]);
+  input.focus();
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') ($('#al-btns').lastElementChild as HTMLButtonElement | null)?.click();
+  });
+  const i = await pressed;
+  input.remove();
+  const text = input.value.trim();
+  return i === 0 && text !== '' ? text : null;
+}
 const okAlert = (title: string, text: string): void => {
   void alertBox(title, text, [{ label: 'OK', cls: 'primary' }]);
 };
-// a POST that does not show a toast: the caller puts the error text where the app puts it
 async function apiQuiet<T>(name: string, body?: Record<string, unknown>): Promise<T> {
-  let r: Response;
-  let j: unknown;
+  let r: { status: number; json: unknown };
   try {
-    r = await post(name, body);
-    j = await r.json().catch(() => ({}));
+    r = await postAction(name, body);
   } catch {
     throw new Error('The server does not answer');
   }
+  const j = r.json;
   const err = (j as { error?: string } | null)?.error;
-  if (!r.ok) throw new Error(has(err) ? err : `HTTP ${String(r.status)}`);
+  if (r.status !== 200) throw new Error(has(err) ? err : `HTTP ${String(r.status)}`);
   return (j ?? {}) as T;
 }
 async function copyText(t: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(t);
     return true;
-  } catch {
-    /* not a secure page: the old way */
-  }
+  } catch {}
   const ta = document.createElement('textarea');
   ta.value = t;
   ta.style.position = 'fixed';
@@ -1452,10 +1663,8 @@ async function copyText(t: string): Promise<boolean> {
   return ok;
 }
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-// the computer the server runs on ("this Mac" in the app)
 const here = (): string => (serverPlatform && serverPlatform !== 'darwin' ? 'this computer' : 'this Mac');
 
-// ---------- All Devices (EverywhereViewController.swift) ----------
 interface Device {
   name: string;
   transport?: string;
@@ -1466,8 +1675,10 @@ interface Device {
   sessions?: number;
   error?: string;
   os?: string;
-  online?: boolean | null; // the brain's heartbeat (brain/heartbeat.py)
+  online?: boolean | null;
   last_heartbeat?: number | null;
+  removed?: boolean;
+  canKeep?: boolean;
 }
 interface BrainSession {
   sid: string;
@@ -1510,14 +1721,28 @@ const devs = {
   agent: '',
   timer: undefined as ReturnType<typeof setTimeout> | undefined,
   seq: 0,
+  loading: { devices: false, sessions: false },
 };
 const devPick = $as('#dev-pick', HTMLSelectElement);
 const localDevice = (): string | null => devs.list.find((x) => x.transport === 'local')?.name ?? null;
 const devStatus = (t: string): void => {
   $('#dev-status').textContent = t;
 };
-// the brain sends ok as 1 or true
+function devLoading(): void {
+  const busy = devs.loading.devices || devs.loading.sessions;
+  $('#dev-loading').classList.toggle('hidden', !busy);
+  if (busy && $('#dev-status').textContent === '') devStatus('Loading devices and sessions…');
+}
 const devOk = (d: Device): boolean => d.ok === 1 || d.ok === true;
+let devicesRev: number | undefined;
+function onDevicesRev(rev: number | undefined): void {
+  const what = onRev(devicesRev, rev, page.name === 'devices');
+  if (rev !== undefined) devicesRev = rev;
+  if (what === 'reload') {
+    void loadDevices();
+    void runQuery();
+  } else if (what === 'later') devs.loadedOnce = false;
+}
 function devicesShown(): void {
   void loadDevices();
   if (!devs.loadedOnce) {
@@ -1525,8 +1750,15 @@ function devicesShown(): void {
     void runQuery();
   }
 }
+let devSeq = 0;
 async function loadDevices(): Promise<void> {
+  const seq = ++devSeq;
+  devs.loading.devices = true;
+  devLoading();
   const list = await getJson('/api/deviceList');
+  if (seq !== devSeq) return;
+  devs.loading.devices = false;
+  devLoading();
   if (!Array.isArray(list)) {
     devs.list = [];
     renderDevices();
@@ -1549,7 +1781,6 @@ function renderDevices(): void {
     box.append(deviceChip(d));
   }
   devPick.value = devs.list.some((d) => d.name === was) ? was : '';
-  // say it in words too: a quiet computer is easy to miss
   const quiet = devs.list.filter((d) => devOk(d) && d.silent === true);
   const note = $('#dev-silent');
   if (quiet.length === 0) {
@@ -1574,11 +1805,10 @@ function deviceChip(d: Device): HTMLDivElement {
   c.tabIndex = 0;
   c.setAttribute('aria-label', `Device ${d.name}`);
   const silent = devOk(d) && d.silent === true;
-  // the brain's own error stays the text; a stopped heartbeat says "Offline · last seen" (device_status.ts)
   const detail = chipText(d, ago);
   const win = (d.os ?? '').toLowerCase().includes('windows');
   c.innerHTML =
-    `<span class="dot ${detail.good ? 'idle' : 'needs'}"></span>${win ? DEV_IC.pc : DEV_IC.laptop}` +
+    `<span class="dot ${detail.dot}"></span>${win ? DEV_IC.pc : DEV_IC.laptop}` +
     `<span class="ct"><span class="cn">${esc(d.name + (d.transport === 'local' ? ` (${here()})` : ''))}</span>` +
     `<span class="cd${detail.warn ? ' warn' : ''}">${esc(detail.text)}</span></span>`;
   const only = (): void => {
@@ -1587,8 +1817,20 @@ function deviceChip(d: Device): HTMLDivElement {
   };
   c.addEventListener('click', only);
   c.addEventListener('keydown', onKeyOpen(c, only));
-  // every computer but this one can be removed
   if (d.transport === 'local') return c;
+  if (d.removed === true) {
+    const del = mkBtn('', 'icon-btn rm', () => {
+      void confirmRemove(d);
+    });
+    del.innerHTML = DEV_IC.minus;
+    del.title = `Delete what the brain keeps from ${d.name}`;
+    del.setAttribute('aria-label', `Delete what the brain keeps from ${d.name}`);
+    del.dataset['testid'] = `everywhere.deviceChip.${d.name}.remove`;
+    del.dataset['guarded'] = '';
+    guardTitle(del);
+    c.append(del);
+    return c;
+  }
   const reconnect = (): void => {
     addDev.open([], d.name);
   };
@@ -1600,6 +1842,8 @@ function deviceChip(d: Device): HTMLDivElement {
     again.insertAdjacentHTML('afterbegin', DEV_IC.again);
     again.title = `${d.name} sends nothing. Get a command that connects it again`;
     again.dataset['testid'] = `everywhere.deviceChip.${d.name}.reconnect`;
+    again.dataset['guarded'] = '';
+    guardTitle(again);
     c.append(again);
   }
   const rm = mkBtn('', 'icon-btn rm', remove);
@@ -1607,6 +1851,8 @@ function deviceChip(d: Device): HTMLDivElement {
   rm.title = `Remove ${d.name} from your brain`;
   rm.setAttribute('aria-label', `Remove ${d.name}`);
   rm.dataset['testid'] = `everywhere.deviceChip.${d.name}.remove`;
+  rm.dataset['guarded'] = '';
+  guardTitle(rm);
   c.append(rm);
   c.addEventListener('contextmenu', (e) => {
     e.preventDefault();
@@ -1640,8 +1886,12 @@ async function runQuery(): Promise<void> {
   if (devPick.value) q.set('device', devPick.value);
   if (devs.agent) q.set('agent', devs.agent);
   const seq = ++devs.seq;
+  devs.loading.sessions = true;
+  devLoading();
   const list = await getJson(`/api/brain/sessions?${q.toString()}`);
-  if (seq !== devs.seq) return; // a newer query was sent meanwhile
+  if (seq === devs.seq) devs.loading.sessions = false;
+  devLoading();
+  if (seq !== devs.seq) return;
   if (!Array.isArray(list)) {
     devStatus(BRAIN_DOWN);
     return;
@@ -1668,7 +1918,6 @@ function renderResults(): void {
       ? 'No session matches.'
       : `${plural(res.length, 'session')} on ${plural(hit.size, 'device')}` + (res.length >= 200 ? ' (first 200)' : ''),
   );
-  // group by project, keep the newest-first order of groups
   const groups = new Map<string, BrainSession[]>();
   for (const s of res) {
     const k = s.project ?? '';
@@ -1699,7 +1948,6 @@ function resultRow(s: BrainSession): HTMLDivElement {
     `<div class="rr-you">${has(s.last_prompt) ? 'You: ' + esc(s.last_prompt) : ''}</div>` +
     `<div class="rr-reply">${esc(s.last_reply)}</div><div class="rr-cwd">${esc(s.cwd)}</div>`;
   const top = within(c, '.rr-top');
-  // the browser cannot see the folder: a session of this computer may be opened; the server says if the folder is gone
   if (local !== null && s.device === local) {
     const openIt = (): void => {
       void openLocal(s);
@@ -1723,7 +1971,6 @@ function resultRow(s: BrainSession): HTMLDivElement {
   }
   return c;
 }
-// continue a session of this computer in the panel (opens it if it is already there)
 async function openLocal(s: BrainSession): Promise<void> {
   const open = sessions.find((x) => x.sid === s.sid);
   if (open) {
@@ -1731,7 +1978,6 @@ async function openLocal(s: BrainSession): Promise<void> {
     return;
   }
   const body: Record<string, unknown> = { folder: s.cwd ?? '', sid: s.sid };
-  // the server runs `codex resume <sid>` / `omp --resume <sid>`
   if (s.agent === 'codex' || s.agent === 'omp') body['agent'] = s.agent;
   try {
     const { id } = await api('new', body);
@@ -1739,9 +1985,7 @@ async function openLocal(s: BrainSession): Promise<void> {
       setTimeout(() => {
         go('session', id);
       }, 500);
-  } catch {
-    /* toast shown */
-  }
+  } catch {}
 }
 async function confirmHandoff(s: BrainSession): Promise<void> {
   const who = agentName(s);
@@ -1771,7 +2015,6 @@ async function pollHandoff(id: string, tries: number): Promise<void> {
   const h = Array.isArray(list) ? (list as Handoff[]).find((x) => x.id === id) : undefined;
   const st = h?.status;
   if (h && st === 'ran') {
-    // "prepared" comes first (code copied) and is not the end in panel mode
     let res: HandoffResult | null;
     try {
       res = JSON.parse(h.result ?? 'null') as HandoffResult | null;
@@ -1794,7 +2037,6 @@ async function pollHandoff(id: string, tries: number): Promise<void> {
       void pollHandoff(id, tries + 1);
     }, 2000);
 }
-// the panel state arrives every 1.5 s: open the new session once the page knows it
 function openWhenListed(id: string, tries: number): void {
   if (sessions.some((s) => s.id === id) || tries > 20) {
     go('session', id);
@@ -1805,18 +2047,24 @@ function openWhenListed(id: string, tries: number): void {
   }, 500);
 }
 async function confirmRemove(d: Device): Promise<void> {
-  const n = d.sessions ?? 0;
-  const i = await alertBox(
-    `Remove “${d.name}” from your brain?`,
-    `The brain deletes what it has from ${d.name}: ${plural(n, 'session')} and its memory files. ${d.name} can no longer send data to the brain.\n\n` +
-      `Nothing on ${d.name} itself changes. To connect it again, choose Add Computer.`,
-    [{ label: 'Remove', cls: 'danger' }, { label: 'Cancel' }],
-  );
+  const q = removeQuestion(d);
+  const box = document.createElement('label');
+  box.className = 'al-option';
+  const check = document.createElement('input');
+  check.type = 'checkbox';
+  check.checked = true;
+  check.dataset['testid'] = 'everywhere.remove.deleteData';
+  box.append(check, document.createTextNode(` ${q.option ?? ''}`));
+  if (q.option !== null) $('#al-btns').before(box);
+  const i = await alertBox(q.title, q.text, [{ label: q.button, cls: 'danger' }, { label: 'Cancel' }]);
+  box.remove();
   if (i !== 0) return;
+  const ticked = (): boolean => check.checked;
+  const keep = q.option !== null && !ticked();
   devStatus(`Removing ${d.name}…`);
   let r: { note?: string; sessions?: number | string };
   try {
-    r = await apiQuiet('deviceRemove', { name: d.name });
+    r = await apiQuiet('deviceRemove', { name: d.name, ...(keep ? { keep: true } : {}) });
   } catch (error) {
     devStatus(`${d.name} was not removed.`);
     okAlert(`“${d.name}” was not removed`, errText(error));
@@ -1824,16 +2072,14 @@ async function confirmRemove(d: Device): Promise<void> {
   }
   if (devPick.value === d.name) devPick.value = '';
   if (has(r.note)) okAlert(`“${d.name}” is disconnected`, r.note);
-  else toast(`Removed ${d.name}: ${plural(Number(r.sessions ?? 0), 'session')} deleted from the brain`);
+  else toast(removeDone(d.name, Number(r.sessions ?? 0), keep));
   void loadDevices();
   void runQuery();
 }
 $('#dev-sync').addEventListener('click', () => {
   devStatus('Syncing all devices…');
   void post('brain/sync')
-    .catch(() => {
-      /* the reload says it */
-    })
+    .catch(() => {})
     .finally(() => {
       void loadDevices();
       void runQuery();
@@ -1843,10 +2089,8 @@ $('#dev-add').addEventListener('click', () => {
   addDev.open(devs.list.map((d) => d.name));
 });
 
-// Add a Computer / Reconnect (AddDeviceController.swift)
 interface DeviceCommand {
   device?: string;
-  /** a computer on a cloud brain: one prompt for Claude Code there (lib/setup_prompt.ts) */
   prompt?: string;
   mode?: string;
   since?: number | string;
@@ -1877,7 +2121,7 @@ const addDev = (() => {
     since = 0,
     started = 0,
     timer: ReturnType<typeof setInterval> | undefined;
-  const CODE_MS = 15 * 60 * 1000; // the code in the command works for 15 minutes
+  const CODE_MS = 15 * 60 * 1000;
   const setCreate = (t: string): void => {
     within(create, 'span').textContent = t;
   };
@@ -1890,7 +2134,6 @@ const addDev = (() => {
   const msg = (t: string): void => {
     $('#ad-msg').textContent = t;
   };
-  // "Office PC" -> "office-pc": the brain's names are small letters, digits and "-"
   const tidy = (s: string): string =>
     s
       .trim()
@@ -1982,7 +2225,6 @@ const addDev = (() => {
       ? `Before you run it: ${cause} Allow it here, or the command gets no answer.`
       : '';
     $('#ad-fw').classList.toggle('hidden', !has(cause));
-    // the fix runs on the server's screen: only offered to a page opened on that computer
     $('#ad-allow').classList.toggle('hidden', !has(cause) || !local);
     name.disabled = true;
     os.disabled = true;
@@ -2011,7 +2253,6 @@ const addDev = (() => {
     }
     if (device !== n || r.joined !== true) return;
     if (reconnect !== null) {
-      // it was joined all the time: wait for the new join, then for data after it
       if (r.waiting === true) return;
       if (!(Number(r.lastSeen ?? 0) > since)) {
         state(`${n} ran the command. It is sending its sessions…`);
@@ -2038,9 +2279,8 @@ const addDev = (() => {
   }
   function close(): void {
     stop();
-    // cancelled before the computer joined: take it off the list, so its code stops working
     if (reconnect === null && localMode && device && !joined)
-      apiQuiet('deviceRemove', { name: device }).catch(() => undefined);
+      apiQuiet('deviceCancelCode', { name: device }).catch(() => undefined);
     closeDialog('#add-device');
     changed();
   }
@@ -2081,20 +2321,45 @@ const addDev = (() => {
   return { open, close };
 })();
 
-// ---------- session page (SessionDetailViewController.swift) ----------
 function cur(): Session | undefined {
   return sessions.find((s) => s.id === selected);
 }
 const chatFrame = $as('#chat', HTMLIFrameElement);
 const msgBox = $as('#msg', HTMLTextAreaElement);
 const nameEdit = $as('#d-name-edit', HTMLInputElement);
-// Chat | Terminal, remembered (detail.mode in the app); Chat is the default
-let mode: 'chat' | 'terminal' = stored('ccp.mode') === 'terminal' ? 'terminal' : 'chat';
-let chatWin: string | null = null; // the session the chat frame shows
-let inlineRename = false; // the name in the header is being edited
-// the view shown: a helper computer's session is always Chat (no terminal through the relay)
-// (one rule with detailView: the session's device; its id before the state lists it)
-const shownMode = (): 'chat' | 'terminal' => (isRemote(cur() ?? { device: helperOf(selected ?? '') }) ? 'chat' : mode);
+let mode: DetailMode = asMode(stored('ccp.mode'));
+const changesFrame = $as('#changes', HTMLIFrameElement);
+let changesWin: string | null = null;
+let chatWin: string | null = null;
+let inlineRename = false;
+const peerOf = (s: Session): PeerInfo | undefined => peers.find((p) => p.device === s.device);
+function shownMode(): DetailMode {
+  const s = cur();
+  if (!s) return helperOf(selected ?? '') === '' ? mode : 'chat';
+  return detailView(s, mode, peerOf(s)).shown;
+}
+let termFor: string | null = null;
+function syncRemoteTerm(): void {
+  if (selected === null || helperOf(selected) === '') return;
+  if (shownMode() !== 'terminal') {
+    if (termWs) detach();
+    return;
+  }
+  if (!termWs || termFor !== selected) attach(selected);
+}
+function openChanges(id: string | null): void {
+  if (shownMode() !== 'changes' || !has(id)) return;
+  const q = lookQuery();
+  const want = `/changes.html?win=${encodeURIComponent(id)}${q ? '&' + q : ''}`;
+  if (changesAction(changesWin, want) === 'reload') {
+    try {
+      changesFrame.contentWindow?.reloadChanges?.();
+    } catch {}
+    return;
+  }
+  changesWin = want;
+  changesFrame.src = want;
+}
 function openChat(id: string | null): void {
   if (shownMode() !== 'chat' || !has(id)) return;
   const q = lookQuery();
@@ -2103,7 +2368,6 @@ function openChat(id: string | null): void {
   chatWin = want;
   chatFrame.src = want;
 }
-// the chat frame asks for a toast (a file Claude sent on a helper computer: chat.ts)
 addEventListener('message', (e: MessageEvent<unknown>) => {
   if (e.origin !== location.origin || e.source !== chatFrame.contentWindow) return;
   const d = e.data as { type?: unknown; text?: unknown } | null;
@@ -2112,15 +2376,20 @@ addEventListener('message', (e: MessageEvent<unknown>) => {
 function pollChat(): void {
   try {
     chatFrame.contentWindow?.pollNow?.();
-  } catch {
-    /* another origin */
-  }
+  } catch {}
 }
 function focusMain(): void {
-  if (page.name !== 'session' || anyDialog() !== undefined) return;
+  if (anyDialog() !== undefined) pendingRename = null;
+  if (page.name !== 'session' || anyDialog() !== undefined || inlineRename) return;
+  if (pendingRename !== null && pendingRename === selected) {
+    pendingRename = null;
+    startInlineRename();
+    return;
+  }
   if (shownMode() === 'chat') {
     if (!$('#composer').classList.contains('hidden')) msgBox.focus();
-  } else term.focus();
+  } else if (shownMode() === 'terminal') term.focus();
+  else changesFrame.focus();
 }
 function applyMode(focus: boolean): void {
   const chat = shownMode() === 'chat';
@@ -2130,16 +2399,20 @@ function applyMode(focus: boolean): void {
     b.setAttribute('aria-checked', String(on));
     b.setAttribute('role', 'radio');
   }
+  const changes = shownMode() === 'changes';
   chatFrame.classList.toggle('hidden', !chat);
-  $('#term-wrap').classList.toggle('chat-mode', chat);
+  changesFrame.classList.toggle('hidden', !changes);
+  $('#term-wrap').classList.toggle('chat-mode', chat || changes);
   if (chat) openChat(selected);
+  if (changes) openChanges(selected);
+  syncRemoteTerm();
   renderDetail();
-  if (!chat) requestAnimationFrame(refit);
+  requestAnimationFrame(refit);
   if (focus) setTimeout(focusMain, 30);
 }
 for (const b of document.querySelectorAll<HTMLElement>('#d-mode [data-mode]')) {
   b.addEventListener('click', () => {
-    mode = b.dataset['mode'] === 'terminal' ? 'terminal' : 'chat';
+    mode = asMode(b.dataset['mode']);
     store('ccp.mode', mode);
     applyMode(true);
   });
@@ -2151,7 +2424,7 @@ function renderDetail(): void {
   const who = agentName(s);
   $('#d-dot').className = `dot ${stateClass(s.state)}`;
   if (!inlineRename) $('#d-name').textContent = s.name;
-  $('#d-title').textContent = s.title ?? '';
+  $('#d-name').title = `${s.name}\nDouble-click to rename`;
   const dAgent = $('#d-agent');
   const cli = CLI_AGENTS.find((c) => c.id === agentOf(s));
   dAgent.classList.toggle('hidden', !cli);
@@ -2163,32 +2436,34 @@ function renderDetail(): void {
   const pill = $('#d-state');
   pill.className = `pill ${stateClass(s.state)}`;
   pill.textContent = label(s);
-  const v = detailView(s, mode);
-  if (v.chatOnly && chatFrame.classList.contains('hidden')) {
-    applyMode(false); // calls renderDetail again with the chat shown
+  const v = detailView(s, mode, peerOf(s));
+  const onScreen: DetailMode = !chatFrame.classList.contains('hidden')
+    ? 'chat'
+    : changesFrame.classList.contains('hidden')
+      ? 'terminal'
+      : 'changes';
+  if (v.shown !== onScreen) {
+    applyMode(false);
     return;
   }
-  $('#d-path').textContent = placeText(s, short) + (has(s.branch) ? `  ·  ⎇ ${s.branch}` : '');
-  $('#d-path').title = s.folder;
-  // a helper computer's session: Chat only; its folder is on that computer (no Finder, VS Code)
+  const meta = metaText(s, placeText(s, short));
+  $('#d-path').textContent = meta;
+  $('#d-path').title = meta;
   $('#d-mode').classList.toggle('hidden', v.chatOnly);
-  for (const sel of ['#a-finder', '#a-code']) $(sel).classList.toggle('hidden', !v.localOnly);
-  $('#a-close').classList.toggle('hidden', !v.close); // a helper's session closes on the helper
-  $('#d-edit').classList.toggle('hidden', !v.rename);
+  for (const b of document.querySelectorAll<HTMLElement>('#d-mode [data-mode]'))
+    b.classList.toggle('hidden', !v.modes.includes(asMode(b.dataset['mode'])));
+  $('#a-more').classList.toggle('hidden', headerMore(s).length === 0);
+  $('#a-close').classList.toggle('hidden', !v.close);
   $('#a-start').classList.toggle('hidden', !v.start);
   $('#a-start span').textContent = has(s.sid) ? 'Resume' : 'Start';
   $('#a-stop').classList.toggle('hidden', !v.stop);
-  $('#a-fetch').classList.toggle('hidden', !canFetch(s));
-  $('#a-fetch span').textContent = isFetching(s) ? 'Cancel Fetch' : 'Fetch Result';
   renderChoices(s, who, v.choices);
   renderNotice(s, who);
-  // the composer only in Chat mode and only while the agent runs (not for a helper that does not answer)
   const composer = $('#composer');
   const wasHidden = composer.classList.contains('hidden');
   composer.classList.toggle('hidden', !v.composer);
   if (wasHidden !== composer.classList.contains('hidden')) requestAnimationFrame(refit);
 }
-// choice bar: Claude's menu as buttons, at the end of the chat (Chat mode only)
 function renderChoices(s: Session, who: string, show: boolean): void {
   const ch = $('#choice');
   const opts = s.options ?? [];
@@ -2210,9 +2485,7 @@ function renderChoices(s: Session, who: string, show: boolean): void {
     b.addEventListener('click', () => {
       b.disabled = true;
       api('choose', { id: s.id, n: o.n })
-        .catch(() => {
-          /* toast shown */
-        })
+        .catch(() => {})
         .finally(() => {
           b.disabled = false;
           pollChat();
@@ -2226,7 +2499,6 @@ function renderNotice(s: Session, who: string): void {
   const nt = $('#notice');
   let text = '';
   if (isOffline(s) && has(s.device)) {
-    // the last state the helper sent: this notice only
     nt.textContent = offlineNotice(s.device);
     nt.classList.remove('hidden');
     return;
@@ -2235,17 +2507,16 @@ function renderNotice(s: Session, who: string): void {
   else if (s.state === 'elsewhere')
     text =
       'This conversation is open in another window (VS Code or a terminal). Click Resume to move it here: the other copy is closed and the conversation continues in the panel. A message sent here does the same.';
+  else if (s.state === 'stopped' && has(s.folderBlocked)) text = s.folderBlocked;
   else if (s.state === 'stopped')
     text = has(s.sid)
       ? `${who} is not running here. Click Resume to continue this conversation.`
       : `${who} is not running here. Click Start.`;
-  // a helper session's recent "Fetch result" above the state notice (Models.swift FetchInfo)
   if (has(s.device) && s.fetch) text = fetchText(s.fetch, s.device) + (text ? `\n${text}` : '');
   nt.textContent = text;
   nt.classList.toggle('hidden', !text);
 }
 
-// ---------- terminal ----------
 const term = new Terminal({
   fontFamily: '"SF Mono", Menlo, "PingFang SC", monospace',
   fontSize: 13,
@@ -2262,27 +2533,45 @@ term.loadAddon(new WebLinksAddon.WebLinksAddon());
 let termWs: WebSocket | null = null;
 let opened = false;
 
+let sentSize: TermSize | undefined;
+function sizeTerm(): void {
+  const next = termSize(shownMode() === 'terminal', fit.proposeDimensions());
+  if (next.cols !== term.cols || next.rows !== term.rows) term.resize(next.cols, next.rows);
+}
 function attach(id: string): void {
   detach();
   if (!opened) {
     term.open($('#term'));
     opened = true;
   }
-  term.reset();
-  fit.fit();
+  sizeTerm();
+  sentSize = { cols: term.cols, rows: term.rows };
+  const remote = helperOf(id) !== '';
+  let fresh = remote;
+  if (!remote) term.reset();
   const ws = new WebSocket(
     `${wsBase()}/ws/term?win=${encodeURIComponent(id)}&cols=${String(term.cols)}&rows=${String(term.rows)}`,
   );
   ws.addEventListener('message', (e: MessageEvent<unknown>) => {
+    if (termWs !== ws) return;
+    if (fresh) {
+      fresh = false;
+      term.reset();
+    }
     term.write(typeof e.data === 'string' ? e.data : '');
   });
   ws.onclose = () => {
+    if (fresh) term.reset();
     if (selected === id && termWs === ws)
-      setTimeout(() => {
-        if (selected === id) attach(id);
-      }, 1000);
+      setTimeout(
+        () => {
+          if (selected === id && termWs === ws && (!remote || shownMode() === 'terminal')) attach(id);
+        },
+        remote ? 3000 : 1000,
+      );
   };
   termWs = ws;
+  termFor = id;
   setTimeout(focusMain, 50);
 }
 function detach(): void {
@@ -2290,14 +2579,18 @@ function detach(): void {
   termWs.onclose = null;
   termWs.close();
   termWs = null;
+  termFor = null;
 }
 term.onData((d) => {
   if (termWs?.readyState === WebSocket.OPEN) termWs.send(d);
 });
 function refit(): void {
   if (!opened || $('#detail').classList.contains('hidden')) return;
-  fit.fit();
-  if (termWs?.readyState === WebSocket.OPEN) termWs.send(`\u0000resize:${String(term.cols)},${String(term.rows)}`);
+  sizeTerm();
+  const next = { cols: term.cols, rows: term.rows };
+  if (termWs?.readyState !== WebSocket.OPEN || !sizeChanged(sentSize, next)) return;
+  sentSize = next;
+  termWs.send(`\u0000resize:${String(next.cols)},${String(next.rows)}`);
 }
 let refitTimer: ReturnType<typeof setTimeout> | undefined;
 new ResizeObserver(() => {
@@ -2305,8 +2598,6 @@ new ResizeObserver(() => {
   refitTimer = setTimeout(refit, 60);
 }).observe($('#term-wrap'));
 
-// ---------- pages and routing (MainWindow.swift Page): #/home #/sessions #/devices #/session/<id> ----------
-// go: change the page; the hash keeps reload, Back and Forward working
 function go(name: PageName, id?: string, replace = false): void {
   const p: Page = name === 'session' ? (has(id) ? { name, id } : { name: 'sessions' }) : { name };
   const h = hashFor(p);
@@ -2320,13 +2611,15 @@ function show(p: Page): void {
   const newSel = p.name === 'session' ? p.id : null;
   const same = p.name === page.name && newSel === (page.name === 'session' ? page.id : null);
   page = p;
+  closeStaleNotices(sessions, newSel);
   savePage(p);
   for (const n of PAGES) $(`#page-${n}`).classList.toggle('hidden', p.name !== n);
   $('#detail').classList.toggle('hidden', p.name !== 'session');
-  document.body.classList.remove('side-open'); // narrow window: the overlay closes after a choice
+  document.body.classList.remove('side-open');
   $('#scrim').classList.add('hidden');
   if (newSel !== selected || !same) {
     selected = newSel;
+    if (pendingRename !== newSel) pendingRename = null;
     if (inlineRename) {
       inlineRename = false;
       nameEdit.classList.add('hidden');
@@ -2334,20 +2627,25 @@ function show(p: Page): void {
     }
     if (newSel === null) detach();
     else {
-      $('#choice').dataset['key'] = '-'; // a new session: build the choice bar again
+      $('#choice').dataset['key'] = '-';
       detailComposer.setDraftKey(Restore.openKey(newSel, sessions.find((s) => s.id === newSel)?.sid, savedPage()));
       applyMode(false);
-      // a helper computer's session has no terminal on this Mac: only Chat
       if (helperOf(newSel) === '')
         requestAnimationFrame(() => {
           attach(newSel);
         });
-      else detach();
+      else {
+        if (termFor !== newSel) detach();
+        if (pendingRename === newSel) setTimeout(focusMain, 0);
+      }
     }
   }
-  if (p.name === 'devices') devicesShown(); // the app reloads the devices each time the page shows, the query once
+  if (p.name === 'devices') devicesShown();
+  if (p.name === 'settings') settingsShown();
+  if (p.name === 'setup') setupShown();
+  else setupLeft();
   if (p.name === 'home' && anyDialog() === undefined) {
-    ask.focus(); // viewDidAppear: the Ask box has focus
+    ask.focus();
     jumpIfSent();
   }
   markSelection();
@@ -2359,7 +2657,6 @@ addEventListener('hashchange', () => {
   show(parseHash(location.hash));
 });
 
-// ---------- session actions ----------
 $('#a-start').addEventListener('click', () => {
   const s = cur();
   if (!s) return;
@@ -2381,43 +2678,92 @@ $('#a-stop').addEventListener(
     if (cur()) await api('interrupt', { id: selected });
   }),
 );
-$('#a-finder').addEventListener(
-  'click',
-  run(async () => {
-    const s = cur();
-    if (s) await api('reveal', { folder: s.folder });
-  }),
-);
-$('#a-code').addEventListener(
-  'click',
-  run(async () => {
-    const s = cur();
-    if (s) await api('reveal', { folder: s.folder, app: 'code' });
-  }),
-);
-$('#a-fetch').addEventListener(
-  'click',
-  run(async () => {
-    const s = cur();
-    if (s) await fetchResult(s);
-  }),
-);
-$('#a-close').addEventListener('click', () => void closeSession(cur()));
-// Close at once, with no confirmation: the conversation is saved and can be resumed (SessionMenu.close)
-async function closeSession(s: Session | undefined): Promise<void> {
+const headerMore = (s: Session): string[] =>
+  moreItems(s, {
+    pending: isPending(s),
+    canFetch: canFetch(s),
+    fetching: isFetching(s),
+    reveal: revealLabel(serverPlatform),
+  });
+$('#a-more').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const s = cur();
   if (!s) return;
-  try {
-    await api('close', { id: s.id });
-  } catch {
-    return;
+  const r = $('#a-more').getBoundingClientRect();
+  const act: Record<string, () => void> = {
+    'Rename…': startInlineRename,
+    [revealLabel(serverPlatform)]: run(() => api('reveal', { folder: s.folder })),
+    'Open in VS Code': run(() => api('reveal', { folder: s.folder, app: 'code' })),
+    'Fetch Result': run(() => fetchResult(s)),
+    'Cancel Fetch': run(() => fetchResult(s)),
+  };
+  menuAt(
+    r.left,
+    r.bottom + 4,
+    headerMore(s).map((t) => [t, act[t] ?? null] as const),
+  );
+});
+$('#a-close').addEventListener('click', () => void closeSession(cur()));
+let lastList: Session[] = [];
+let undoNames: Session[] = [];
+let undoPage: string | null = null;
+const pendingClose = new PendingClose(
+  (ids) => {
+    for (const id of ids)
+      void post('close', { id }, true).then(
+        async (r) => {
+          if (r.ok) return;
+          pendingClose.failed(id);
+          toastError(((await r.json().catch(() => ({}))) as ApiAnswer).error ?? 'Could not close the session');
+        },
+        () => {
+          pendingClose.failed(id);
+          toastError('The server does not answer: the session was not closed');
+        },
+      );
+  },
+  () => {
+    onState(lastList);
+    showUndo();
+  },
+);
+function showUndo(): void {
+  const bar = $('#undo');
+  bar.classList.toggle('hidden', !pendingClose.active);
+  if (pendingClose.active) $('#undo-text').textContent = undoText(undoNames);
+}
+$('#undo-btn').addEventListener('click', () => {
+  pendingClose.undo();
+  if (undoPage !== null && page.name === 'sessions') go('session', undoPage);
+});
+addEventListener('pagehide', () => {
+  pendingClose.flush();
+});
+async function closeSession(s: Session | undefined): Promise<void> {
+  if (s) await closeSessions([s], false);
+}
+async function closeSessions(list: Session[], many: boolean): Promise<boolean> {
+  if (list.length === 0) return false;
+  const [one] = list;
+  if (list.length === 1 && one && isPending(one)) {
+    await api('close', { id: one.id }).catch(() => undefined);
+    if (selected === one.id) go('sessions');
+    return true;
   }
-  if (selected === s.id) go('sessions');
+  const q = closeQuestion(list, many);
+  if (q && (await alertBox(q.title, q.text, [{ label: 'Cancel' }, { label: q.button, cls: 'danger' }])) !== 1)
+    return false;
+  pendingClose.flush();
+  undoPage = selected !== null && list.some((s) => s.id === selected) ? selected : null;
+  if (undoPage !== null) go('sessions');
+  undoNames = list;
+  pendingClose.start(list.map((s) => s.id));
+  return true;
 }
 
-// inline rename in the header: double-click the name or click the pencil; Enter or leaving saves, Esc restores
 function startInlineRename(): void {
   const s = cur();
-  if (!s || inlineRename || isPending(s)) return; // a row still preparing cannot be renamed
+  if (!s || inlineRename || isPending(s)) return;
   inlineRename = true;
   nameEdit.value = s.name;
   $('#d-name').classList.add('hidden');
@@ -2434,10 +2780,10 @@ function endInlineRename(save: boolean): void {
   nameEdit.classList.add('hidden');
   shown.classList.remove('hidden');
   if (s && save && n && n !== s.name) {
-    shown.textContent = n;
+    shown.textContent = keptName(n);
     api('rename', { id: s.id, name: n })
       .then(() => {
-        toast(`Renamed to “${n}”`);
+        toast(renamedNote(n));
       })
       .catch(() => {
         shown.textContent = s.name;
@@ -2446,7 +2792,6 @@ function endInlineRename(save: boolean): void {
   focusMain();
 }
 $('#d-name').addEventListener('dblclick', startInlineRename);
-$('#d-edit').addEventListener('click', startInlineRename);
 nameEdit.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.isComposing) {
     e.preventDefault();
@@ -2467,34 +2812,16 @@ $('#d-name').addEventListener('contextmenu', (e) => {
   showMenu(e.clientX, e.clientY, s);
 });
 
-// Rename Session dialog (MainWindow.swift rename), from the context menu
-let renaming: Session | null = null;
-const renameInput = $as('#rename-input', HTMLInputElement);
+let pendingRename: string | null = null;
 function rename(s: Session): void {
-  renaming = s;
-  renameInput.value = s.name;
-  openDialog('#rename');
-  renameInput.focus();
-  renameInput.select();
+  if (selected === s.id) {
+    startInlineRename();
+    return;
+  }
+  pendingRename = s.id;
+  go('session', s.id);
 }
-$('#rename .rename-card').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const s = renaming,
-    name = renameInput.value.trim();
-  closeDialog('#rename');
-  if (!s || !name || name === s.name) return;
-  api('rename', { id: s.id, name })
-    .then(() => {
-      s.name = name;
-      stateKey = '';
-      render();
-    })
-    .catch(() => {
-      /* toast shown */
-    });
-});
 
-// composer of the Session page: the same box as the Ask box, a draft per session
 const detailComposer = makeComposer({
   box: $as('#composer', HTMLFormElement),
   text: msgBox,
@@ -2507,19 +2834,14 @@ const detailComposer = makeComposer({
   onSend: (t, att) => {
     const id = selected;
     if (id === null) return;
-    // the chat page shows the sent message at once (it is in the transcript only after the prompt hooks)
     api('send', { id, text: t, attachments: att })
       .then(pollChat)
-      .catch(() => {
-        /* toast shown */
-      });
+      .catch(() => {});
   },
 });
 
-// ---------- context menu (SessionMenu: same labels and order) ----------
-type MenuItem = readonly [string, (() => void) | null]; // null: shown greyed, does nothing
+type MenuItem = readonly [string, (() => void) | null];
 function showMenu(x: number, y: number, s: Session): void {
-  // a new session on a helper, not started: closing it cancels it there and removes its folder
   if (isPending(s)) {
     menuAt(x, y, [
       [
@@ -2550,7 +2872,6 @@ function showMenu(x: number, y: number, s: Session): void {
     ...(canFetch(s)
       ? (['-', [isFetching(s) ? 'Cancel Fetch' : 'Fetch Result', run(() => fetchResult(s))]] as (MenuItem | '-')[])
       : []),
-    // a helper computer's session (lib/peer.ts): its folder is on that computer; it closes there
     ...(has(s.device)
       ? isOffline(s)
         ? []
@@ -2558,14 +2879,13 @@ function showMenu(x: number, y: number, s: Session): void {
       : ([
           '-',
           ['New Session in This Folder', run(() => openNew(s.folder))],
-          ['Show in Finder', run(() => api('reveal', { folder: s.folder }))],
+          [revealLabel(serverPlatform), run(() => api('reveal', { folder: s.folder }))],
           ['Open in VS Code', run(() => api('reveal', { folder: s.folder, app: 'code' }))],
           '-',
           ['Close Session', () => void closeSession(s)],
         ] as (MenuItem | '-')[])),
   ]);
 }
-// a context menu at x, y: items are [label, fn], '-' (a separator) or false (left out)
 function menuAt(x: number, y: number, list: (MenuItem | '-' | false)[]): void {
   const m = $('#menu');
   m.innerHTML = '';
@@ -2601,31 +2921,211 @@ document.addEventListener('click', (e) => {
 });
 addEventListener('blur', hideMenu);
 
-// ---------- dialogs ----------
 function openDialog(sel: string): void {
   $(sel).classList.remove('hidden');
 }
 function closeDialog(sel: string): void {
   $(sel).classList.add('hidden');
 }
-for (const d of document.querySelectorAll<HTMLElement>('#settings, #rename, #route-failed')) {
+for (const d of document.querySelectorAll<HTMLElement>('#route-failed')) {
   d.addEventListener('click', (e) => {
     if (e.target === d || (e.target instanceof Element && e.target.closest('[data-close]'))) closeDialog(`#${d.id}`);
   });
 }
 
-// Settings: the look (SettingsWindow.swift)
-function openSettings(): void {
-  for (const c of document.querySelectorAll<HTMLElement>('.look-card'))
-    c.classList.toggle('on', c.dataset['look'] === look());
-  openDialog('#settings');
-}
-for (const c of document.querySelectorAll<HTMLElement>('.look-card'))
-  c.addEventListener('click', () => {
-    setLook(c.dataset['look'] ?? 'original');
+const settingsState: {
+  view: SettingsView | null;
+  raw: string;
+  key: { id: string; key: string } | null;
+  timer: number;
+} = {
+  view: null,
+  raw: '',
+  key: null,
+  timer: 0,
+};
+function drawSettings(): void {
+  const v = settingsState.view;
+  if (!v) return;
+  const want = v.recovery?.showsKey === true && isLocalPage(location.hostname) ? (v.recovery.keyId ?? '') : null;
+  if (want === null) settingsState.key = null;
+  $('#set-body').innerHTML = sectionsHtml(v, {
+    key: want !== null && settingsState.key?.id === want ? settingsState.key.key : '',
+    peers,
+    updateAll: updateAllCount(peers),
+    localPage: isLocalPage(location.hostname),
+    notices: 'Notification' in window ? Notification.permission : 'unsupported',
   });
-$('#btn-settings').addEventListener('click', openSettings);
-// ---------- New Session dialog (NewSessionController.swift) ----------
+  for (const c of document.querySelectorAll<HTMLElement>('#set-body .look-card'))
+    c.classList.toggle('on', c.dataset['look'] === look());
+  if (want !== null && settingsState.key?.id !== want)
+    void apiQuiet<{ key?: string; id?: string }>('setupRecoveryKey')
+      .then((k) => {
+        if (has(k.key) && k.id === want && settingsState.view?.recovery?.keyId === want) {
+          settingsState.key = { id: want, key: k.key };
+          drawSettings();
+        }
+      })
+      .catch(() => undefined);
+}
+async function loadSettings(force = false): Promise<void> {
+  const r = await fetch('/api/settings').catch(() => null);
+  if (r?.ok !== true) return;
+  const raw = await r.text();
+  const missingKey =
+    settingsState.view?.recovery?.showsKey === true && isLocalPage(location.hostname) && settingsState.key === null;
+  if (!force && raw === settingsState.raw && !missingKey) return;
+  settingsState.raw = raw;
+  settingsState.view = JSON.parse(raw) as SettingsView;
+  drawSettings();
+}
+function settingsShown(): void {
+  void loadSettings(true);
+  clearInterval(settingsState.timer);
+  settingsState.timer = window.setInterval(() => {
+    if (page.name === 'settings') void loadSettings();
+    else clearInterval(settingsState.timer);
+  }, 3000);
+}
+function settingsAction(a: SettingsAction, text = ''): void {
+  const after = (): void => {
+    void loadSettings(true);
+  };
+  const call = (name: string, body?: Record<string, unknown>): void => {
+    apiQuiet(name, body)
+      .catch((error: unknown) => {
+        okAlert('That did not work', errText(error));
+      })
+      .finally(after);
+  };
+  switch (a.id) {
+    case 'computer.add':
+      addDev.open(settingsState.view?.computers.map((c) => c.name) ?? []);
+      break;
+    case 'setup.open':
+      go('setup');
+      break;
+    case 'brain.join':
+      apiQuiet('setupCloudConnect', { link: text })
+        .then(() => {
+          toast('This computer joined the brain');
+        })
+        .catch((error: unknown) => {
+          okAlert('That did not work', errText(error));
+        })
+        .finally(after);
+      break;
+    case 'brain.leave':
+      apiQuiet('leaveBrain')
+        .then((r) => {
+          const note = typeof (r as { note?: unknown } | null)?.note === 'string' ? (r as { note: string }).note : '';
+          if (note === '') toast('This computer left the brain');
+          else okAlert('This computer left the brain', note);
+        })
+        .catch((error: unknown) => {
+          okAlert('That did not work', errText(error));
+        })
+        .finally(after);
+      break;
+    case 'recovery.make':
+      call('setupRecoveryMake');
+      break;
+    case 'recovery.replace':
+      call('setupRecoveryMake', { replace: true });
+      break;
+    case 'recovery.saved':
+      call('setupRecoverySaved');
+      break;
+    case 'recovery.cancel':
+      call('setupRecoveryCancel');
+      break;
+    case 'recovery.copy':
+    case 'recovery.copyCommand': {
+      const t =
+        a.id === 'recovery.copy' ? (settingsState.key?.key ?? '') : (settingsState.view?.recovery?.command ?? '');
+      if (t !== '')
+        void copyText(t).then((ok) => {
+          toast(ok ? 'Copied' : 'Could not copy');
+        });
+      break;
+    }
+    case 'notices.allow':
+      void Promise.resolve(Notification.requestPermission())
+        .catch(() => undefined)
+        .finally(drawSettings);
+      break;
+    default:
+      call('settingsAction', { id: a.id });
+      break;
+  }
+}
+$('#set-body').addEventListener('click', (e) => {
+  const t = e.target instanceof Element ? e.target : null;
+  const lookCard = t?.closest<HTMLElement>('.look-card');
+  if (lookCard) {
+    setLook(lookCard.dataset['look'] ?? 'original');
+    return;
+  }
+  const updAll = t?.closest<HTMLButtonElement>('button[data-update-all]');
+  if (updAll) {
+    updAll.disabled = true;
+    updateAll();
+    return;
+  }
+  const upd = t?.closest<HTMLButtonElement>('button[data-update]');
+  if (upd) {
+    upd.disabled = true;
+    updateHelper(upd.dataset['update'] ?? '');
+    return;
+  }
+  const id = t?.closest<HTMLElement>('button[data-act]')?.dataset['act'];
+  const v = settingsState.view;
+  if (id === undefined || !v) return;
+  const a = [
+    ...v.computerActions,
+    ...v.brainActions,
+    ...(v.recovery?.actions ?? []),
+    ...(v.agents ?? []).flatMap((x) => x.actions ?? []),
+  ].find((x) => x.id === id) ?? {
+    id,
+    title: '',
+  };
+  const c = a.confirm;
+  const q = a.ask;
+  if (q)
+    void askText(q).then((text) => {
+      if (text !== null) settingsAction(a, text);
+    });
+  else if (c)
+    void alertBox(c.title, c.text, [{ label: c.button, cls: 'primary' }, { label: 'Cancel' }]).then((i) => {
+      if (i === 0) settingsAction(a);
+    });
+  else settingsAction(a);
+});
+function setupFrame(): HTMLIFrameElement {
+  return $as('#setup-frame', HTMLIFrameElement);
+}
+function setupShown(): void {
+  if (!setupFrame().src.endsWith('/setup.html')) setupFrame().src = '/setup.html';
+}
+function setupLeft(): void {
+  if (setupFrame().src !== '' && setupFrame().src !== 'about:blank') setupFrame().src = 'about:blank';
+}
+setupFrame().addEventListener('load', () => {
+  let path = '';
+  try {
+    path = setupFrame().contentWindow?.location.pathname ?? '';
+  } catch {}
+  if (path !== '/') return;
+  setupFrame().src = 'about:blank';
+  go('settings');
+});
+$('#setup-back').addEventListener('click', () => {
+  go('settings');
+});
+$('#btn-settings').addEventListener('click', () => {
+  go('settings');
+});
 let modalRoute: string | null = null;
 const mFolder = $as('#m-folder', HTMLInputElement);
 const mRecent = $as('#m-recent', HTMLSelectElement);
@@ -2633,7 +3133,6 @@ const savedAgent = (): string => {
   const a = stored('ccp.agent') ?? '';
   return CLI_AGENTS.some((c) => c.id === a) ? a : 'claude';
 };
-// agent for "Start New Conversation": remembered (newSession.agent in the app); Codex is off when the server says it is not available
 let newAgent = savedAgent();
 function setAgent(a: string, save = true): void {
   newAgent = a;
@@ -2661,7 +3160,6 @@ async function loadAgents(): Promise<void> {
     btn.disabled = !ok;
     btn.title = ok ? `Start ${tool} in this folder` : reason;
     if (!ok) notes.push(`${name}: ${reason}`);
-    // the agent is off: use Claude Code now, but keep the saved choice for later
     if (!ok && newAgent === id) setAgent('claude', false);
   }
   const note = $('#m-agent-note');
@@ -2669,14 +3167,13 @@ async function loadAgents(): Promise<void> {
   note.classList.toggle('hidden', notes.length === 0);
 }
 setAgent(newAgent, false);
-let histSel: HistoryEntry | null = null; // the selected row's history item
+let histSel: HistoryEntry | null = null;
 let histSeq = 0;
-// "Computer:" (NewSessionController): where a new conversation starts; one request id per dialog
 const mComputer = $as('#m-computer', HTMLSelectElement);
 let newRequestId = '';
 let computersSeq = 0;
 async function loadComputers(): Promise<void> {
-  const seq = ++computersSeq; // only the newest load fills the list (a reopened dialog)
+  const seq = ++computersSeq;
   const here = serverPlatform && serverPlatform !== 'darwin' ? 'This computer' : 'This Mac';
   const fill = (list: { device: string; online: boolean }[]): void => {
     mComputer.innerHTML = '';
@@ -2693,17 +3190,15 @@ async function loadComputers(): Promise<void> {
   const r = (await getJson('/api/peers')) as { peers?: { device: string; online: boolean }[] } | null;
   if (seq !== computersSeq || $('#modal').classList.contains('hidden')) return;
   fill(Array.isArray(r?.peers) ? r.peers : []);
-  void loadHistory(); // the list starts at this Mac again: the history matches it
+  void loadHistory();
 }
 mComputer.addEventListener('change', () => void loadHistory());
 async function openNew(folder?: string, routeId?: string): Promise<void> {
   modalRoute = routeId ?? null;
   $('#m-title').textContent = modalRoute === null ? 'New Session' : 'Send Request to a New Session';
-  // a request the router already holds goes to this Mac's sessions
   $('#m-computer-wrap').classList.toggle('hidden', modalRoute !== null);
   newRequestId = randomHex(8);
   void loadComputers();
-  // "Choose…" opens a macOS folder dialog on the server's screen: only when the server runs on macOS
   $('#m-browse').classList.toggle('hidden', !canChooseFolder(serverPlatform));
   $('#modal').classList.remove('hidden');
   setAgent(savedAgent(), false);
@@ -2741,6 +3236,7 @@ async function loadHistory(): Promise<void> {
   const folder = mFolder.value.trim();
   const box = $('#m-history');
   histSel = null;
+  $as('#m-continue', HTMLButtonElement).disabled = true;
   const empty = (t: string): void => {
     box.innerHTML = `<div class="hist-empty">${esc(t)}</div>`;
   };
@@ -2749,14 +3245,14 @@ async function loadHistory(): Promise<void> {
     return;
   }
   if (mComputer.value !== '') {
-    histSeq++; // a history request on the way is not shown
+    histSeq++;
     empty(helperHistoryText(mComputer.value));
     return;
   }
   empty('Loading…');
   const seq = ++histSeq;
   const list = await getJson('/api/history?folder=' + encodeURIComponent(folder));
-  if (seq !== histSeq) return; // a newer folder was chosen meanwhile
+  if (seq !== histSeq) return;
   if (!Array.isArray(list) || list.length === 0) {
     empty('No previous conversations in this folder.');
     return;
@@ -2779,6 +3275,7 @@ function historyRow(box: HTMLElement, h: HistoryEntry, i: number, isOpen: boolea
     for (const r of box.querySelectorAll('.hist.sel')) r.classList.remove('sel');
     row.classList.add('sel');
     histSel = h;
+    $as('#m-continue', HTMLButtonElement).disabled = false;
   });
   row.addEventListener('dblclick', () => {
     histSel = h;
@@ -2801,6 +3298,7 @@ function continueSelected(): void {
   void create(mFolder.value.trim(), h.sid, agentOf(h));
 }
 $('#m-continue').addEventListener('click', continueSelected);
+$('#first-new').addEventListener('click', () => void openNew());
 mFolder.addEventListener('change', () => void loadHistory());
 mFolder.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.isComposing) {
@@ -2840,18 +3338,14 @@ async function create(folder: string, sid: string, agent?: string): Promise<void
     }
     const device = rid === null ? computer : '';
     const { id } = await api('new', newBody(folder, sid, chosen, device, requestId));
-    // a helper: the server answers at once with the preparing row; it becomes the session there
     if (has(id) && device !== '' && !sid) go('session', id);
     else if (has(id))
       setTimeout(() => {
         go('session', id);
       }, 500);
-  } catch {
-    /* toast shown */
-  }
+  } catch {}
 }
 
-// ---------- sidebar: '+', width, hide ----------
 $('#btn-new').addEventListener(
   'click',
   run(() => openNew()),
@@ -2894,16 +3388,13 @@ const clampW = (w: number): number => Math.max(230, Math.min(340, Math.round(w))
   });
 }
 
-// ---------- keyboard (main.swift menu keys) ----------
-// mod = Cmd on macOS, Ctrl elsewhere. A browser tab keeps some keys (Cmd/Ctrl+N, W, often L and 1-9),
-// so Alt+the same key also works outside text fields. All keys work when the page runs as an installed app.
 function editable(t: EventTarget | null): boolean {
   return t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 }
 function inTerminal(t: EventTarget | null): boolean {
   return t instanceof Element && t.closest('#term') !== null;
 }
-const DIALOGS = ['#alert', '#add-device', '#modal', '#settings', '#rename', '#route-failed'];
+const DIALOGS = ['#alert', '#add-device', '#modal', '#route-failed'];
 function anyDialog(): string | undefined {
   return DIALOGS.find((s) => !$(s).classList.contains('hidden'));
 }
@@ -2913,9 +3404,7 @@ function closeTopDialog(d: string): void {
   else if (d === '#add-device') addDev.close();
   else closeDialog(d);
 }
-// the action of a menu key, or null
 function keyAction(e: KeyboardEvent, code: string, viaMod: boolean): (() => void) | null {
-  // Linux and Windows: Ctrl+letter belongs to the terminal (Ctrl+E, Ctrl+L, Ctrl+N …) while it has focus
   const letterOk = !(viaMod && !isMac && inTerminal(e.target));
   const digit = /^Digit(\d)$/.exec(code);
   if (digit && !e.shiftKey) {
@@ -2924,14 +3413,17 @@ function keyAction(e: KeyboardEvent, code: string, viaMod: boolean): (() => void
       return () => {
         go('home');
       };
-    const s = sessions[i - 1]; // server order, as in the app
+    const s = sessions[i - 1];
     return s
       ? () => {
           go('session', s.id);
         }
       : null;
   }
-  if (code === 'Comma' && !e.shiftKey) return openSettings;
+  if (code === 'Comma' && !e.shiftKey)
+    return () => {
+      go('settings');
+    };
   if (!letterOk) return null;
   if (code === 'KeyN')
     return e.shiftKey
@@ -2969,7 +3461,6 @@ document.addEventListener(
         toggleSidebar();
         return;
       }
-      // Stop (Esc): the session menu's key, as in the app
       const openId = page.name === 'session' ? page.id : null;
       const s = sessions.find((x) => x.id === openId);
       const stops = escapeStops({
@@ -2988,7 +3479,6 @@ document.addEventListener(
       return;
     }
     const code = e.code;
-    // Toggle Sidebar: Ctrl+Cmd+S (macOS), Ctrl+Alt+S elsewhere
     if (code === 'KeyS' && e.ctrlKey && !e.shiftKey && (isMac ? e.metaKey && !e.altKey : e.altKey && !e.metaKey)) {
       e.preventDefault();
       e.stopPropagation();
@@ -3009,7 +3499,6 @@ document.addEventListener(
   true,
 );
 
-// refresh the "ago" labels in place: a rebuild would drop focus and clicks
 setInterval(() => {
   for (const el of document.querySelectorAll<HTMLElement>('#rows .row')) {
     const s = sessions.find((x) => x.id === el.dataset['id']);
@@ -3018,7 +3507,6 @@ setInterval(() => {
   }
 }, 30_000);
 
-// start: the page in the hash (a reload), else the page shown last (the app's LastPage), else Home
 if (!HASH_RE.test(location.hash)) history.replaceState(null, '', hashFor(Restore.startPage(savedPage())));
 restoreWait = { pending: parseHash(location.hash).name === 'session', until: null };
 show(parseHash(location.hash));
