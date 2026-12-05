@@ -21,6 +21,7 @@ final class SessionDetailViewController: NSViewController, NSTextFieldDelegate {
     private let noticeLabel = label("", .body, lines: 4)
     private let termHolder = NSView()
     private var composer: ComposerBox!
+    private let modeBar = ComposerModeBar()
     private let chatNav = ChatWebDelegate()
     private lazy var chat: WKWebView = {
         let cfg = WKWebViewConfiguration()
@@ -301,6 +302,9 @@ final class SessionDetailViewController: NSViewController, NSTextFieldDelegate {
     private func updateComposer() {
         let show = chatMode && (current?.running ?? false) && current?.isOffline != true
         composer.isHidden = !show
+        let modes = show && (current.map(ComposerModes.offered) ?? false)
+        composer.setAccessory(modes ? modeBar : nil)
+        if modes, let s = current { modeBar.show(s) }
         if show { toBottom.isActive = false; aboveComposer.isActive = true } else { aboveComposer.isActive = false; toBottom.isActive = true }
     }
 

@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 
 export interface Proc {
@@ -223,10 +224,14 @@ export function inPanes(pid: string, panes: ReadonlySet<string>, parent: Readonl
   return false;
 }
 
+const LSOF_PLACES = ['/usr/sbin/lsof', '/usr/bin/lsof'];
+let lsofFile: string | null = null;
+const lsofBin = (): string => (lsofFile ??= LSOF_PLACES.find((f) => fs.existsSync(f)) ?? 'lsof');
+
 export function openFiles(pid: number): string[] {
   if (isWin()) return [];
   try {
-    const out = execFileSync('lsof', ['-p', String(pid), '-Fn'], {
+    const out = execFileSync(lsofBin(), ['-p', String(pid), '-Fn'], {
       encoding: 'utf8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -243,7 +248,7 @@ export function openFiles(pid: number): string[] {
 export function cwdOf(pid: number): string {
   if (isWin()) return '';
   try {
-    const out = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+    const out = execFileSync(lsofBin(), ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
       encoding: 'utf8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],

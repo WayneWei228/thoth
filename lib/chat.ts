@@ -199,7 +199,13 @@ export function summarizeTool(name: string | undefined, input: Record<string, un
   return s.replaceAll(/\s+/g, ' ').slice(0, 160);
 }
 
-function toolDetail(name: string | undefined, input: Record<string, unknown> = {}, summary = ''): string | null {
+const FILE_TOOLS = new Set(['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
+export function toolDetail(name: string | undefined, input: Record<string, unknown> = {}, summary = ''): string | null {
+  if (name !== undefined && FILE_TOOLS.has(name)) {
+    const p = [input['file_path'], input['notebook_path']].find((v): v is string => typeof v === 'string' && v !== '');
+    return p !== undefined && p !== summary && p.length <= 4000 ? p : null;
+  }
   const command = input['command'];
   if (name !== 'Bash' || typeof command !== 'string') return null;
   const full = command.trim().slice(0, 4000);

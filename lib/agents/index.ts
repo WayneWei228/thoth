@@ -1,9 +1,10 @@
+import { agy } from './agy.ts';
 import { claude } from './claude.ts';
 import { codex } from './codex.ts';
 import { omp } from './omp.ts';
 import type { AgentProvider } from './types.ts';
 
-const PROVIDERS: AgentProvider[] = [claude, codex, omp];
+const PROVIDERS: AgentProvider[] = [claude, codex, omp, agy];
 
 export const providers = (): readonly AgentProvider[] => PROVIDERS;
 export const defaultProvider = (): AgentProvider => PROVIDERS[0] ?? claude;

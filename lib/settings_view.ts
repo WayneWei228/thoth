@@ -60,7 +60,7 @@ export interface Action {
   title: string;
   prominent?: boolean;
   confirm?: { title: string; text: string; button: string };
-  ask?: { title: string; text: string; placeholder: string; button: string };
+  ask?: { title: string; text: string; placeholder: string; button: string; secret?: { placeholder: string } };
 }
 export interface Computer {
   name: string;
@@ -81,6 +81,11 @@ export interface Recovery {
   keyId?: string;
   actions: Action[];
 }
+export interface Speech {
+  title: string;
+  detail: string;
+  actions: Action[];
+}
 export interface SettingsView {
   sections: { id: SectionId; title: string }[];
   computers: Computer[];
@@ -92,6 +97,7 @@ export interface SettingsView {
   approvals: string;
   agents: AgentLine[];
   agentsNote: string;
+  speech: Speech | null;
 }
 
 export interface AgentLine {
@@ -105,6 +111,7 @@ export interface SettingsExtra {
   computerAgents?: ReadonlyMap<string, readonly AgentReport[]>;
   now?: number;
   order?: readonly string[];
+  speech?: { url: string } | null;
 }
 
 export { CLOUD };
@@ -320,6 +327,50 @@ export function settingsView(s: SetupLike, extra: SettingsExtra = {}): SettingsV
     agents: agentLines(extra.agents ?? [], extra.order ?? [], now),
     agentsNote:
       'When the agent a request needs has reached its limit, Thoth starts the next one in this order (on this computer or another), with the first session as background.',
+    speech: extra.speech === undefined || extra.speech === null ? null : speech(extra.speech.url),
+  };
+}
+
+const speechAsk = (title: string, again = ''): NonNullable<Action['ask']> => ({
+  title,
+  text: `${again}The address of a server with the OpenAI speech routes (/v1/realtime and /v1/audio/transcriptions), and its access token. The token is kept in the Keychain of this Mac.`,
+  placeholder: 'https://speech.example.com',
+  button: 'Save',
+  secret: { placeholder: 'Access token' },
+});
+
+export function speech(url: string): Speech {
+  if (url === '')
+    return {
+      title: 'No speech server',
+      detail:
+        'With a speech server, dictation on this Mac is sent to it.',
+      actions: [{ id: 'speech.set', title: 'Set a Speech Server…', ask: speechAsk('Set a speech server') }],
+    };
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch {}
+  return {
+    title: `Speech server at ${host}`,
+    detail:
+      'Dictation on this Mac is sent to it.',
+    actions: [
+      {
+        id: 'speech.set',
+        title: 'Change…',
+        ask: speechAsk('Change the speech server', 'Type the address and the token again. '),
+      },
+      {
+        id: 'speech.clear',
+        title: 'Remove…',
+        confirm: {
+          title: `Remove the speech server at ${host}?`,
+          text: 'Its address and token are removed from the Keychain of this Mac, and this Mac shows no microphone button.',
+          button: 'Remove',
+        },
+      },
+    ],
   };
 }
 

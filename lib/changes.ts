@@ -44,6 +44,26 @@ export interface FileSides {
   hidden?: boolean;
 }
 
+export class GitError extends Error {
+  readonly exit: number | null;
+  constructor(message: string, exit: number | null) {
+    super(message);
+    this.exit = exit;
+  }
+}
+
+export const gitLocaleEnv = (): NodeJS.ProcessEnv => gitEnv({ LC_ALL: 'C', LANGUAGE: 'C' });
+
+export function gitEntryAbove(dir: string): boolean {
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, '.git'))) return true;
+    if (path.dirname(d) === d) return false;
+  }
+}
+
+export const notARepository = (message: string, exit: number | null, folder: string): boolean =>
+  /not a git repository/i.test(message) || (exit === 128 && !gitEntryAbove(folder));
+
 function run(args: readonly string[], cwd: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const git = programPath('git');
@@ -54,9 +74,15 @@ function run(args: readonly string[], cwd: string): Promise<Buffer> {
     execFile(
       git,
       ['-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${os.devNull}`, ...args],
-      { cwd, env: gitEnv(), encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 20_000 },
+      { cwd, env: gitLocaleEnv(), encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 20_000 },
       (err, stdout, stderr) => {
-        if (err) reject(new Error(`git ${args[0] ?? ''}: ${(stderr.toString() || err.message).trim().slice(0, 300)}`));
+        if (err)
+          reject(
+            new GitError(
+              `git ${args[0] ?? ''}: ${(stderr.toString() || err.message).trim().slice(0, 300)}`,
+              typeof err.code === 'number' ? err.code : null,
+            ),
+          );
         else resolve(stdout);
       },
     );
@@ -153,9 +179,30 @@ export interface NoChanges {
   why?: string;
 }
 
+export interface Scope {
+  onlyFolder?: boolean;
+}
+
+const NOTHING = '\0';
+
+function folderPrefix(root: string, folder: string): string {
+  let real: string;
+  try {
+    real = fs.realpathSync.native(folder);
+  } catch {
+    return NOTHING;
+  }
+  const rel = path.relative(root, real).split(path.sep).join('/');
+  return rel === '..' || rel.startsWith('../') || path.isAbsolute(rel) ? NOTHING : rel;
+}
+
+const under = (prefix: string, p: string | undefined): boolean =>
+  p === undefined || prefix === '' || p.startsWith(prefix + '/');
+
 async function changedPaths(
   folder: string,
   home: string,
+  scope: Scope = {},
 ): Promise<
   NoChanges | { root: string; base: { sha: string; ref: string }; files: ChangedFile[]; untracked: string[] }
 > {
@@ -168,9 +215,24 @@ async function changedPaths(
     raw(diffArgs('--name-status', base.sha), root),
     raw(['ls-files', '--others', '--exclude-standard', '-z'], root),
   ]);
-  const files: ChangedFile[] = parseNameStatus(names).map((f) => ({ ...f, added: null, removed: null }));
-  const untracked = untrackedOut.split('\0').filter((p) => p !== '');
+  const prefix = scope.onlyFolder === true ? folderPrefix(root, folder) : '';
+  const files: ChangedFile[] = parseNameStatus(names)
+    .flatMap((f) => inFolder(prefix, f))
+    .map((f) => ({ ...f, added: null, removed: null }));
+  const untracked = untrackedOut.split('\0').filter((p) => p !== '' && under(prefix, p));
   return { root, base, files, untracked };
+}
+
+type Named = ReturnType<typeof parseNameStatus>[number];
+
+function inFolder(prefix: string, f: Named): Named[] {
+  const nowIn = under(prefix, f.path);
+  if (f.oldPath === undefined) return nowIn ? [f] : [];
+  const wasIn = under(prefix, f.oldPath);
+  if (nowIn && wasIn) return [f];
+  if (nowIn) return [{ status: 'added', path: f.path }];
+  if (wasIn && f.status === 'renamed') return [{ status: 'deleted', path: f.oldPath }];
+  return [];
 }
 
 const diffArgs = (kind: string, sha: string): string[] => [
@@ -196,8 +258,41 @@ function withUntracked(files: ChangedFile[], untracked: readonly string[]): Chan
   return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
-export async function listChanges(folder: string, home: string = os.homedir()): Promise<ChangeList | NoChanges> {
-  const c = await changedPaths(folder, home);
+export async function changedSet(
+  folder: string,
+  home: string = os.homedir(),
+  scope: Scope = {},
+): Promise<{ root: string; paths: Set<string> } | null> {
+  const c = await changedPaths(folder, home, scope);
+  if ('git' in c) return null;
+  return { root: c.root, paths: new Set(withUntracked(c.files, c.untracked).map((f) => f.path)) };
+}
+
+export async function isIgnored(root: string, rel: string): Promise<boolean> {
+  try {
+    await run(['check-ignore', '-q', '--', `./${rel}`], root);
+    return true;
+  } catch (error) {
+    return !(error instanceof GitError && error.exit === 1);
+  }
+}
+
+export async function repoRootStrict(folder: string): Promise<string | null | false> {
+  try {
+    const top = (await run(['rev-parse', '--show-toplevel'], folder)).toString().trim();
+    return top === '' ? false : top;
+  } catch (error) {
+    if (!(error instanceof GitError)) return false;
+    return notARepository(error.message, error.exit, folder) ? null : false;
+  }
+}
+
+export async function listChanges(
+  folder: string,
+  home: string = os.homedir(),
+  scope: Scope = {},
+): Promise<ChangeList | NoChanges> {
+  const c = await changedPaths(folder, home, scope);
   if ('git' in c) return c;
   const [nums, branch] = await Promise.all([
     raw(diffArgs('--numstat', c.base.sha), c.root),
@@ -249,8 +344,9 @@ export async function fileSides(
   folder: string,
   p: string,
   home: string = os.homedir(),
+  scope: Scope = {},
 ): Promise<FileSides | { error: string; code: number }> {
-  const c = await changedPaths(folder, home);
+  const c = await changedPaths(folder, home, scope);
   if ('git' in c) return { error: c.why ?? 'Not a git repository', code: 404 };
   const f = withUntracked(c.files, c.untracked).find((x) => x.path === p);
   if (!f) return { error: 'No such changed file', code: 404 };

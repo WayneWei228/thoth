@@ -279,12 +279,22 @@ export interface RelayClient {
   sync: (home: string, enabled: boolean) => void;
   stop: () => void;
   dropTunnels: () => number;
+  push: (msg: Record<string, unknown>, timeoutMs?: number) => Promise<PushReply>;
   status: RelayStatus;
   tunnels: Set<WebSocket>;
 }
 
+export interface PushReply {
+  ok: boolean;
+  status: number;
+  reason: string;
+}
+
 interface RelayMessage {
   t?: unknown;
+  id?: unknown;
+  ok?: unknown;
+  status?: unknown;
   refused?: unknown[];
   cid?: unknown;
   reason?: unknown;
@@ -311,6 +321,12 @@ export function createRelayClient({
     watchdog: NodeJS.Timeout | undefined,
     limitTimer: NodeJS.Timeout | undefined;
   const tunnels = new Set<WebSocket>();
+  const pushes = new Map<number, (r: PushReply) => void>();
+  let pushId = 0;
+  const endPushes = (reason: string): void => {
+    for (const done of [...pushes.values()]) done({ ok: false, status: 0, reason });
+    pushes.clear();
+  };
   const status: RelayStatus = { state: 'off', url: '', since: 0, error: '', reason: '', retryAt: 0 };
   const set = (state: RelayStatus['state'], error = '', reason = ''): void => {
     status.state = state;
@@ -379,6 +395,14 @@ export function createRelayClient({
           set('connected');
           log(`relay connected (${c.url})`);
         }
+      } else if (msg.t === 'pushed' && typeof msg.id === 'number') {
+        const done = pushes.get(msg.id);
+        if (done)
+          done({
+            ok: msg.ok === true,
+            status: typeof msg.status === 'number' ? msg.status : 0,
+            reason: typeof msg.reason === 'string' ? msg.reason.replaceAll(/[^\w-]/g, '').slice(0, 64) : '',
+          });
       } else if (msg.t === 'open') openTunnel(c, truthy(msg.cid) ? String(msg.cid) : '');
       else if (msg.t === 'limit' && typeof msg.reason === 'string' && status.state !== 'error') {
         const reason = reasonKey(msg.reason);
@@ -414,6 +438,7 @@ export function createRelayClient({
     w.on('close', (code) => {
       if (ws !== w) return;
       ws = null;
+      endPushes('relay-lost');
       clearTimeout(limitTimer);
       if (stopped) return;
       if (code === 4000) {
@@ -462,6 +487,7 @@ export function createRelayClient({
     clearTimeout(timer);
     clearTimeout(limitTimer);
     clearInterval(watchdog);
+    endPushes('relay-off');
     if (ws) {
       const w = ws;
       ws = null;
@@ -491,5 +517,30 @@ export function createRelayClient({
     return n;
   }
 
-  return { sync, stop, dropTunnels, status, tunnels };
+  function push(msg: Record<string, unknown>, timeoutMs = 15_000): Promise<PushReply> {
+    const w = ws;
+    if (!w || w.readyState !== WebSocket.OPEN || (status.state !== 'connected' && status.state !== 'limited'))
+      return Promise.resolve({ ok: false, status: 0, reason: 'relay-off' });
+    pushId = (pushId % 1_000_000_000) + 1;
+    const id = pushId;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pushes.delete(id);
+        resolve({ ok: false, status: 0, reason: 'relay-timeout' });
+      }, timeoutMs);
+      timer.unref();
+      pushes.set(id, (r) => {
+        clearTimeout(timer);
+        pushes.delete(id);
+        resolve(r);
+      });
+      try {
+        w.send(JSON.stringify({ ...msg, id }));
+      } catch {
+        pushes.get(id)?.({ ok: false, status: 0, reason: 'send-error' });
+      }
+    });
+  }
+
+  return { sync, stop, dropTunnels, push, status, tunnels };
 }

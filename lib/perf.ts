@@ -155,7 +155,7 @@ export class PerfLog {
 }
 
 const SOURCES = new Set(['mac', 'web', 'ios']);
-const KINDS = new Set(['hang', 'render', 'open', 'request', 'scroll', 'decode', 'longtask', 'apply']);
+const KINDS = new Set(['hang', 'render', 'open', 'request', 'scroll', 'decode', 'longtask', 'apply', 'connect']);
 const NAME_RE = /^[A-Za-z0-9 ._:/@-]{1,60}$/;
 export const MAX_REPORT = 50;
 

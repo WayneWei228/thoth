@@ -18,6 +18,7 @@ export interface StartContext {
   hookPort: number | null;
   hookHost: string;
   inst: { test?: string; home: string };
+  fork?: boolean;
 }
 
 export interface StartPlan {
@@ -44,6 +45,7 @@ export interface SessionInfo {
   lastMsg: number;
   busy?: boolean;
   final?: string;
+  model?: string;
 }
 
 export interface SessionChat {
@@ -91,12 +93,15 @@ export interface Capabilities {
   transcript: boolean;
   migrate: boolean;
   folderTrust: boolean;
+  fork: boolean;
 }
 
 export interface InputRules {
   clearKey: string;
   clearAlways: boolean;
+  clearUntilEmpty: boolean;
   pasteOver: number;
+  pastedCount: 'newlines' | 'lines';
   exitCommand: string;
   settleMs: number;
   menuGuardMs: number;
@@ -154,6 +159,7 @@ export interface AgentProvider {
   readonly recordsDir: string;
   dialogue: (sid: string, folder: string) => Turn[];
   history: (folder: string) => HistoryItem[];
+  newestSid?: (folder: string, sid: string) => string;
   ownQueue?: (sid: string, folder: string) => number;
   recentFolders?: () => { folder: string; mtime: number }[];
   outside?: (o: OutsideScan) => { records: ProcessRecord[]; paneSids?: Map<string, string> };

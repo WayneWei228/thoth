@@ -54,7 +54,7 @@ struct Session: Codable, Hashable {
 
     var agentId: String { agent ?? "claude" }
     var isCodex: Bool { agentId == "codex" }
-    var isOtherAgent: Bool { Agents.ids.contains(agentId) && agentId != "claude" }
+    var isOtherAgent: Bool { Agents.isOther(agentId) }
     var agentName: String { Agents.name(agentId) }
     var isRemote: Bool { device != nil }
     var isOffline: Bool { offline == true }
@@ -191,11 +191,14 @@ struct HistoryItem: Codable, Hashable {
 }
 
 enum Agents {
-    static let ids = ["claude", "codex", "omp"]
+    static let ids = ["claude", "codex", "omp", "agy"]
+    static func isOther(_ id: String) -> Bool { ids.contains(id) && id != "claude" }
+    static func filter(segment: Int) -> String? { ids.indices.contains(segment - 1) ? ids[segment - 1] : nil }
     static func name(_ id: String) -> String {
         switch id {
         case "codex": return "Codex"
         case "omp": return "oh-my-pi"
+        case "agy": return "Antigravity"
         default: return "Claude"
         }
     }
@@ -204,6 +207,7 @@ enum Agents {
         switch id {
         case "codex": return "the Codex CLI"
         case "omp": return "oh-my-pi (omp)"
+        case "agy": return "Antigravity (agy)"
         default: return "Claude Code"
         }
     }

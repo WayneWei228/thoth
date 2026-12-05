@@ -28,7 +28,8 @@ def limited(p):
         pass
     if not error:
         return False
-    return bool(re.search(r'rate_limit|usage_limit|insufficient_quota|\b429\b|'
+    return bool(re.search(r'rate_limit|usage_limit|insufficient_quota|429 too many requests|'
+                          r'''(?:\bhttp(?:/[\d.]+)?|(?:\b|_)status(?:[ _]?code)?["']?\s*[:=]?|(?:\b|_)code["']?\s*[:=]|\berror:?)\s*429\b|'''
                           r"(?:you.ve hit|reached|exceeded) (?:your |the )?(?:weekly |daily |usage |rate )?limit|"
                           r'usage limit (?:reached|exceeded)', diagnostic, re.I))
 
@@ -96,7 +97,7 @@ def invoke(provider, args, cwd, timeout):
         env.pop(key, None)
     env.pop('CLAUDECODE', None)
     if provider == 'claude':
-        return subprocess.run(['claude', *args], cwd=cwd, env=env, capture_output=True,
+        return subprocess.run([os.environ.get('THOTH_AI_CLAUDE') or 'claude', *args], cwd=cwd, env=env, capture_output=True,
                               text=True, timeout=timeout)
     with tempfile.TemporaryDirectory(prefix='thoth-ai-') as directory:
         command = codex_command(args, directory)

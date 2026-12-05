@@ -16,8 +16,8 @@ usage() {
 #                  no questions asked: join the cloud brain (safe to run again; --role main|helper is accepted
 #                  and changes nothing; exit 6: waiting for Approve, run it again after that)
 #   thoth always-on [--undo] [--status]   keep this computer on (services; no sleep, lid closed too)
-#   thoth adopt    move the Claude Code or Codex session of this terminal into the panel
-#                     (Claude: the /panel command; Codex: type !thoth adopt; or: thoth adopt <session-id>)
+#   thoth adopt    move the Claude Code, Codex, oh-my-pi or Antigravity session of this terminal into the panel
+#                     (Claude: the /panel command; Codex, oh-my-pi, Antigravity: type !thoth adopt; or: thoth adopt <session-id>)
 USAGE
 }
 set -u
@@ -106,6 +106,7 @@ agent_pid() {
       claude|claude.exe) echo "claude $p"; return 0 ;;
       codex|codex.exe) echo "codex $p"; return 0 ;;
       omp|omp.exe) echo "omp $p"; return 0 ;;
+      agy|agy.exe|antigravity|antigravity.exe) echo "agy $p"; return 0 ;;
     esac
     p=$(ps -o ppid= -p "$p" | tr -d ' ')
   done
@@ -135,14 +136,27 @@ omp_sid() {
   basename "$f" .jsonl | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 }
 
+agy_sid() {
+  [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] && { echo "$ANTIGRAVITY_CONVERSATION_ID"; return 0; }
+  local f
+  f=$(ps -o args= -p "$1" 2>/dev/null | grep -oE '(--conversation|--resume|-r)[ =][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | grep -oE '[0-9a-f-]{36}$' | head -1)
+  [ -n "$f" ] && { echo "$f"; return 0; }
+  f=$(lsof -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p' | grep -E '/presence/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.lock$' | sort -u)
+  [ -n "$f" ] || return 1
+  [ "$(printf '%s\n' "$f" | wc -l | tr -d ' ')" = 1 ] || return 1
+  basename "$f" .lock
+}
+
 adopt() {
   local sid="${1:-}" found agent pid folder="$PWD" resp id
-  found=$(agent_pid) || { echo "thoth adopt: run this from inside Claude Code (type /panel), Codex or oh-my-pi (type !thoth adopt)"; exit 1; }
+  found=$(agent_pid) || { echo "thoth adopt: run this from inside Claude Code (type /panel), Codex, oh-my-pi or Antigravity (type !thoth adopt)"; exit 1; }
   agent=${found% *}; pid=${found#* }
   if [ "$agent" = codex ]; then
     [ -n "$sid" ] || sid=$(codex_sid "$pid") || { echo "thoth adopt: this Codex has no conversation yet; send it a message first"; exit 1; }
   elif [ "$agent" = omp ]; then
     [ -n "$sid" ] || sid=$(omp_sid "$pid") || { echo "thoth adopt: this oh-my-pi has no conversation yet (send it a message first), or its session cannot be told; run: thoth adopt <session id> (omp shows it with /session info)"; exit 1; }
+  elif [ "$agent" = agy ]; then
+    [ -n "$sid" ] || sid=$(agy_sid "$pid") || sid=""
   else
     sid="${sid:-${CLAUDE_CODE_SESSION_ID:-}}"
     [ -n "$sid" ] || { echo "thoth adopt: no session id (CLAUDE_CODE_SESSION_ID is not set)"; exit 1; }
@@ -154,9 +168,9 @@ adopt() {
   [ -n "$id" ] || { echo "thoth adopt failed: $resp"; exit 1; }
   if [ -x "$NATIVE_APP/Contents/MacOS/ClaudePanel" ]; then open "$SCHEME://session/${id/@/%40}"; else open_window; fi
   if printf '%s' "$resp" | grep -q '"already":true'; then echo "This session is already in Thoth."; return; fi
-  local who=Claude; [ "$agent" = codex ] && who=Codex; [ "$agent" = omp ] && who=oh-my-pi
+  local who=Claude; [ "$agent" = codex ] && who=Codex; [ "$agent" = omp ] && who=oh-my-pi; [ "$agent" = agy ] && who=Antigravity
   echo "Moving this session to Thoth. This terminal's $who will exit now; the conversation continues in the panel."
-  if [ "$agent" = omp ]; then
+  if [ "$agent" = omp ] || [ "$agent" = agy ]; then
     perl -e 'setpgrp(0, 0); exit 0 if fork(); sleep 1; kill "TERM", $ARGV[0]' "$pid" >/dev/null 2>&1
   else
     ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &

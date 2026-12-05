@@ -166,7 +166,7 @@ final class Pill: NSTextField {
         invalidateIntrinsicContentSize()
     }
     static func agent(_ agent: String) -> Pill? {
-        guard Agents.ids.contains(agent), agent != "claude" else { return nil }
+        guard Agents.isOther(agent) else { return nil }
         let p = Pill()
         p.setMuted(Agents.name(agent))
         p.toolTip = "Runs \(Agents.tool(agent))"
@@ -529,4 +529,15 @@ final class ClosureMenuItem: NSMenuItem {
     }
     required init(coder: NSCoder) { fatalError() }
     @objc private func fire() { handler() }
+}
+
+extension Agents {
+    static func color(_ id: String) -> NSColor {
+        switch id {
+        case "codex": return .systemPurple
+        case "omp": return .systemOrange
+        case "agy": return .systemTeal
+        default: return Theme.accent
+        }
+    }
 }

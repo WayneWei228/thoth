@@ -101,11 +101,26 @@ enum TestDriver {
                 }
             }
             return fail("no row starting with \"\(p)\"")
+        case "doubleClickRow":
+            let p = cmd["prefix"] ?? ""
+            for t in all(NSTableView.self) {
+                for r in 0..<t.numberOfRows {
+                    guard let cell = t.view(atColumn: 0, row: r, makeIfNecessary: true),
+                          texts(in: cell).first?.hasPrefix(p) == true, let w = t.window else { continue }
+                    t.scrollRowToVisible(r)
+                    let target = firstText(in: cell) ?? cell
+                    let point = target.convert(NSPoint(x: min(20, target.bounds.midX), y: target.bounds.midY), to: nil)
+                    later { postClicks(at: point, in: w, count: 2) }
+                    return ["ok": true]
+                }
+            }
+            return fail("no row starting with \"\(p)\"")
         case "exists":
             return ["ok": true, "exists": view(id: cmd["id"] ?? "") != nil]
         case "value":
             guard let v = view(id: cmd["id"] ?? "") else { return fail("no view #\(cmd["id"] ?? "")") }
-            return ["ok": true, "value": (v as? NSControl)?.stringValue ?? v.accessibilityValue() as? String ?? ""]
+            let stated = (v as? NSButton)?.accessibilityValue() as? String
+            return ["ok": true, "value": stated ?? (v as? NSControl)?.stringValue ?? v.accessibilityValue() as? String ?? ""]
         case "texts":
             var r: [String: [String]] = [:]
             for w in NSApp.windows where w.isVisible { r[w.title.isEmpty ? "#\(w.windowNumber)" : w.title, default: []] += texts(in: w.contentView) }
@@ -160,7 +175,7 @@ enum TestDriver {
                 main = vw
             }
             guard let w = main else { return fail("no main window") }
-            let named: [String: (UInt16, Int)] = ["down": (125, NSDownArrowFunctionKey), "up": (126, NSUpArrowFunctionKey), "return": (36, 13)]
+            let named: [String: (UInt16, Int)] = ["down": (125, NSDownArrowFunctionKey), "up": (126, NSUpArrowFunctionKey), "return": (36, 13), "escape": (53, 27)]
             var keys: [(UInt16, String)] = []
             if let k = cmd["key"] {
                 guard let n = named[k], let u = UnicodeScalar(n.1) else { return fail("unknown key \(k)") }
@@ -236,6 +251,25 @@ enum TestDriver {
 
     private static func later(_ fn: @escaping () -> Void) { onMain(fn) }
 
+    private static func firstText(in root: NSView) -> NSTextField? {
+        if let t = root as? NSTextField, !t.stringValue.isEmpty { return t }
+        for v in root.subviews { if let t = firstText(in: v) { return t } }
+        return nil
+    }
+
+    private static func postClicks(at point: NSPoint, in w: NSWindow, count: Int) {
+        let start = ProcessInfo.processInfo.systemUptime
+        for n in 1...count {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let at = start + Double(n - 1) * 0.08 + (type == .leftMouseUp ? 0.03 : 0)
+                if let e = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: at, windowNumber: w.windowNumber,
+                                              context: nil, eventNumber: 0, clickCount: n, pressure: type == .leftMouseDown ? 1 : 0) {
+                    NSApp.postEvent(e, atStart: false)
+                }
+            }
+        }
+    }
+
     private static func checkBox(in root: NSView) -> NSButton? {
         var found: NSButton?
         func walk(_ v: NSView) {
@@ -277,7 +311,7 @@ enum TestDriver {
         }
         for w in NSApp.windows where w.isVisible {
             if let c = w.contentView { walk(c) }
-            w.titlebarAccessoryViewControllers.forEach { walk($0.view) }
+            if w.styleMask.contains(.titled) { w.titlebarAccessoryViewControllers.forEach { walk($0.view) } }
         }
         return r
     }

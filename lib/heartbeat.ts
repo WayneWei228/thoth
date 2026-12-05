@@ -47,6 +47,7 @@ export interface Heartbeat {
   claude: boolean;
   codex: boolean;
   omp: boolean;
+  agy: boolean;
   agents: AgentReport[];
   thoth_version: string;
   thoth_commit: string;
@@ -83,6 +84,7 @@ export function build(i: HeartbeatInput): Heartbeat {
     claude: installed(i.agents, 'claude'),
     codex: installed(i.agents, 'codex'),
     omp: installed(i.agents, 'omp'),
+    agy: installed(i.agents, 'agy'),
     agents: [...i.agents],
     thoth_version: i.version,
     thoth_commit: /^[\da-f]{40}$/.test(i.commit) ? i.commit : '',

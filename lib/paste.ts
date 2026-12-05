@@ -1,6 +1,7 @@
 import * as Commands from './commands.ts';
 
 export const PASTE_OVER = 512;
+export const MAX_CLEAR_KEYS = 40;
 
 export function inputMethod(text: string, pasteOver: number): 'paste' | 'type' {
   if (Commands.parse(text) !== null) return 'type';
@@ -14,14 +15,14 @@ export function forTyping(text: string): string {
 
 const PLACEHOLDER = /^\[Pasted (?:text #\d+(?: \+(\d+) lines?)?|Content (\d+) chars)\]/;
 
-export function stillInBox(box: string, text: string): boolean {
+export function stillInBox(box: string, text: string, pastedCount: 'newlines' | 'lines' = 'newlines'): boolean {
   const ph = PLACEHOLDER.exec(box);
   if (ph) {
     const pasted = forPaste(text);
     if (!pasted.includes('\n')) return Buffer.byteLength(text, 'utf8') > PASTE_OVER;
     const lines = ph[1] === undefined ? null : Number(ph[1]);
     const chars = ph[2] === undefined ? null : Number(ph[2]);
-    if (lines !== null) return lines === pasted.split('\n').length - 1;
+    if (lines !== null) return lines === pasted.split('\n').length - (pastedCount === 'lines' ? 0 : 1);
     if (chars !== null)
       return chars === pasted.length || chars === pasted.replaceAll(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '_').length;
     return false;
@@ -54,4 +55,22 @@ export function unwrapPastes(text: string): string {
     from = end + close.length;
   }
   return out + text.slice(from);
+}
+
+export interface ClearIo {
+  box: () => Promise<string>;
+  press: () => Promise<void>;
+  wait: (ms: number) => Promise<void>;
+}
+
+export async function clearBox(io: ClearIo, untilEmpty: boolean, maxKeys: number = MAX_CLEAR_KEYS): Promise<number> {
+  await io.press();
+  let pressed = 1;
+  while (untilEmpty && pressed < maxKeys) {
+    await io.wait(60);
+    if (!(await io.box())) break;
+    await io.press();
+    pressed++;
+  }
+  return pressed;
 }

@@ -36,6 +36,7 @@ export const FIXES: Record<string, Fix> = {
   'codex-login': { kind: 'terminal', cmd: 'codex login' },
   'install-omp': { kind: 'terminal', cmd: 'curl -fsSL https://omp.sh/install | sh && omp' },
   'omp-login': { kind: 'terminal', cmd: 'omp' },
+  'install-agy': { kind: 'terminal', cmd: 'brew install --cask antigravity-cli && agy' },
 };
 
 const asq = (s: string): string => s.replaceAll('\\', '\\\\').replaceAll('"', String.raw`\"`);

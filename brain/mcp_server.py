@@ -60,7 +60,7 @@ TOOLS = [
          "folder": {"type": "string", "description": "project folder (default: current folder)"},
          "project": {"type": "string", "description": "project key from brain_search results, e.g. 'git:github.com/a/b' or 'folder:name'"}}}},
     {"name": "brain_list_devices",
-     "description": ABOUT + "List the user's devices the brain knows: name, OS, sessions, last sync, and the newest heartbeat (online or offline, role main/helper, AC power, CPU load, running sessions, projects, claude/codex/oh-my-pi available, Thoth version). Use it to "
+     "description": ABOUT + "List the user's devices the brain knows: name, OS, sessions, last sync, and the newest heartbeat (online or offline, role main/helper, AC power, CPU load, running sessions, projects, claude/codex/oh-my-pi/Antigravity available, Thoth version). Use it to "
                     "check whether a device exists before answering about it.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "brain_grep",
@@ -250,6 +250,7 @@ def fmt_heartbeat(d, now=None):
         parts.append(f"{d['running_sessions']} running sessions ({d.get('working_sessions') or 0} working)")
     parts += [f"claude {yn(d.get('claude'))}", f"codex {yn(d.get('codex'))}",
               f"oh-my-pi {yn(d.get('omp'))}",
+              f"Antigravity {yn(d.get('agy'))}",
               f"Thoth {d.get('thoth_version') or '?'}"]
     ps = d.get("projects") or []
     if ps:

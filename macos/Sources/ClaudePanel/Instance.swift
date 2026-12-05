@@ -15,6 +15,10 @@ enum Instance {
         ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
     static let isTest = value("CCPanelInstance", "CC_PANEL_INSTANCE") != nil
 
+    static let dictationFile: String? = isTest
+        ? (Bundle.main.object(forInfoDictionaryKey: "CCPanelEnv") as? [String: String])?["CC_PANEL_DICTATION_WAV"]
+        : nil
+
     static var tmuxArgs: [String] { tmuxSocket.map { ["-L", $0] } ?? [] }
 
     static let background = isTest && value("CCPanelBackground", "CC_PANEL_BACKGROUND") == "1"

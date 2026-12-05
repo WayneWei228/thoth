@@ -13,6 +13,8 @@ import { WebSocketServer, type WebSocket } from 'ws';
 
 import * as Attachments from './lib/attachments.ts';
 import * as Brief from './lib/brief.ts';
+import * as Closed from './lib/closed.ts';
+import * as GitPlace from './lib/git_place.ts';
 import * as Changes from './lib/changes.ts';
 import * as Commands from './lib/commands.ts';
 import {
@@ -39,6 +41,7 @@ import type { AgentReport } from './lib/agents/report.ts';
 import { AgentReports } from './lib/agents/reports.ts';
 import type { SessionChat } from './lib/agents/types.ts';
 import * as DiffView from './lib/diff_view.ts';
+import * as SessionFile from './lib/session_file.ts';
 import * as Copies from './lib/copies.ts';
 import * as Desktop from './lib/desktop.ts';
 import * as DevicePick from './lib/device_pick.ts';
@@ -47,6 +50,7 @@ import * as CreateBrain from './lib/create_brain.ts';
 import * as FirstDevice from './lib/first_device.ts';
 import * as Devices from './lib/devices.ts';
 import * as SettingsView from './lib/settings_view.ts';
+import * as Speech from './lib/speech.ts';
 import { FRAME_HEADERS } from './lib/frame_guard.ts';
 import * as Joins from './lib/join_requests.ts';
 import { BrainEvents } from './lib/brain_events.ts';
@@ -75,7 +79,9 @@ import * as PeerTidy from './lib/peer_tidy.ts';
 import * as Permissions from './lib/permissions.ts';
 import * as PermNeed from './lib/permneed.ts';
 import * as FolderAccess from './lib/folder_access.ts';
+import * as FileSearch from './lib/file_search.ts';
 import * as RelayConfig from './lib/relay_client.ts';
+import * as PhonePush from './lib/phone_push.ts';
 import * as Remote from './lib/remote.ts';
 import * as Once from './lib/once.ts';
 import * as RemoteNew from './lib/remote_new.ts';
@@ -105,6 +111,8 @@ import * as StaticCache from './lib/static_cache.ts';
 import * as TidyJobs from './lib/tidy_jobs.ts';
 import * as Trust from './lib/trust.ts';
 import * as WindowTarget from './lib/window_target.ts';
+import * as ModeKeys from './lib/mode_keys.ts';
+import * as AskMulti from './lib/ask_multi.ts';
 import * as WslHost from './lib/wsl_host.ts';
 
 const ROOT = import.meta.dirname;
@@ -220,6 +228,7 @@ interface NewWindow {
   mcp?: string;
   agent?: string;
   keepBlocked?: boolean;
+  forkFrom?: string;
 }
 async function folderCheck(folder: string, session = false): Promise<{ code: FolderAccess.FolderBlock; text: string }> {
   const code = await FolderAccess.folderBlock(folder);
@@ -244,6 +253,7 @@ async function createWindow({
   mcp = '',
   agent: agentIn = '',
   keepBlocked = false,
+  forkFrom = '',
 }: NewWindow): Promise<string> {
   const agent = agentOf(agentIn);
   const wp = FolderAccess.windowPlan({
@@ -293,7 +303,7 @@ async function createWindow({
   if (run) {
     starting.add(id);
     setTimeout(() => starting.delete(id), 30000);
-    await startAgent(id, sid, agent);
+    await (forkFrom ? startAgent(id, forkFrom, agent, true) : startAgent(id, sid, agent));
   }
   return id;
 }
@@ -323,7 +333,7 @@ async function brainSessionFiles(): Promise<{ mcp: string; settings: string } | 
     : null;
 }
 
-async function startAgent(id: string, sid: string, agent: unknown): Promise<string> {
+async function startAgent(id: string, sid: string, agent: unknown, fork = false): Promise<string> {
   const { code, text: blocked } = await folderCheck(await windowFolder(id), true);
   if (blocked) {
     await tmux(['set-option', '-w', '-t', id, '@blocked', blocked]);
@@ -340,6 +350,7 @@ async function startAgent(id: string, sid: string, agent: unknown): Promise<stri
     hookPort: env('CC_PANEL_NO_HOOKS') ? null : PORT,
     hookHost: HOST,
     inst: INST,
+    ...(fork ? { fork: true } : {}),
   });
   if (plan.markStarted) await tmux(['set-option', '-w', '-t', id, '@started', String(Date.now())]);
   if (plan.gate) startGate.starting(id);
@@ -486,18 +497,17 @@ const echoes = new Echoes.EchoStore();
 const ATTACH_DIR = path.join(INST.home, 'attachments');
 const { IMAGE_EXT, ATTACH_EXT, withAttachments } = Attachments;
 
-const branchCache = new Map<string, { t: number; v: string }>();
-function gitBranch(folder: string): string {
+const branchCache = new Map<string, { t: number; v: GitPlace.GitPlace }>();
+function gitPlace(folder: string): GitPlace.GitPlace {
   const c = branchCache.get(folder);
   if (c && Date.now() - c.t < 30000) return c.v;
-  let v: string;
+  let v: GitPlace.GitPlace;
   try {
-    v = execFileSync('git', ['-C', folder, 'rev-parse', '--abbrev-ref', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+    v = GitPlace.parse(
+      execFileSync('git', GitPlace.args(folder), { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }),
+    );
   } catch {
-    v = '';
+    v = { branch: '', repo: '' };
   }
   branchCache.set(folder, { t: Date.now(), v });
   return v;
@@ -574,6 +584,8 @@ interface ScreenParse {
   live?: string;
   selected?: number;
   background?: boolean;
+  multi?: boolean;
+  onSubmit?: boolean;
 }
 interface Session {
   id: string;
@@ -584,6 +596,9 @@ interface Session {
   running: boolean;
   agent: Agent;
   started: number;
+  created: number;
+  model?: string;
+  repo?: string;
   state: string;
   last: string;
   options: ScreenOption[];
@@ -946,6 +961,7 @@ interface TInfo {
   lastMsg: number;
   busy?: boolean;
   final?: string;
+  model?: string;
 }
 
 const poll = PollGate.serial(pollOnce, {
@@ -1104,11 +1120,12 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
     if (running && !prov.can.asks && prov.inputBoxText(screen) !== '') unsentBox.add(id);
     else unsentBox.delete(id);
     if (!run.current()) return;
-    const branch = timed(
+    const place = timed(
       'branch',
       performance.now(),
-      Perf.during('poll branch', () => gitBranch(folder)),
+      Perf.during('poll branch', () => gitPlace(folder)),
     );
+    const branch = place.branch;
     const folderBlocked = FolderAccess.shownBlock(running, folderBlockedOpt);
     sessions.push({
       id,
@@ -1119,6 +1136,9 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
       running,
       agent,
       started: Number(started) || 0,
+      created: Number(created) * 1000 || 0,
+      ...(place.repo === '' ? {} : { repo: place.repo }),
+      ...(tinfo?.model !== undefined && tinfo.model !== '' ? { model: tinfo.model } : {}),
       state: blocked ? 'elsewhere' : state,
       ...(background && !blocked ? { background: true } : {}),
       last,
@@ -1158,6 +1178,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
     Restore.save(WINDOWS_FILE, Restore.record(sessions, lastRun));
     void tccTmuxMove(sessions);
   }
+  pushToPhones(sessions);
   const pollMs = performance.now() - pollStart;
   perfStats.add('poll', pollMs);
   for (const [k, v] of Object.entries(took)) perfStats.add(`poll ${k}`, v);
@@ -1322,7 +1343,16 @@ async function typeMessage(
   if ((await screenState(id, agent)) !== 'idle') return 'menu';
   const prov = Agents.provider(agent);
   if (prov.input.clearAlways || boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '')) {
-    await tmux(['send-keys', '-t', id, prov.input.clearKey]);
+    await Paste.clearBox(
+      {
+        box: async () => boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? ''),
+        press: async () => {
+          await tmux(['send-keys', '-t', id, prov.input.clearKey]);
+        },
+        wait: sleep,
+      },
+      prov.input.clearUntilEmpty,
+    );
   }
   await typeText(id, text, agentOf(agent));
   onTyped?.();
@@ -1358,7 +1388,7 @@ async function typeMessage(
       continue;
     }
     echoed = true;
-    if (!Paste.stillInBox(box, text)) return 'sent';
+    if (!Paste.stillInBox(box, text, prov.input.pastedCount)) return 'sent';
   }
   return 'stuck';
 }
@@ -1466,6 +1496,7 @@ try {
   routes = [];
 }
 const commandLists = Commands.cache();
+const folderLists = FileSearch.sharedLister();
 let routeSeq = Date.now();
 const nextRouteId = (): string => `r${String(++routeSeq)}`;
 function saveRoutes(): void {
@@ -2421,6 +2452,25 @@ function history(folder: string): HistoryItem[] {
   }
   return all.sort((a, b) => b.mtime - a.mtime).slice(0, 30);
 }
+const closedScan = Closed.cachedScan(
+  () =>
+    Closed.scan(
+      recentFolders().map((f) => f.folder),
+      Agents.providers().map((p) => ({
+        id: p.id,
+        history: (folder: string) => p.history(folder),
+        ...(p.newestSid ? { newest: p.newestSid } : {}),
+      })),
+    ),
+  { key: () => openSids().sort().join(',') },
+);
+function openSids(): string[] {
+  return snapshot.sessions.map((s) => s.sid).filter(Boolean);
+}
+async function closedSessions(): Promise<Closed.ClosedItem[]> {
+  await poll();
+  return Closed.withoutOpen(closedScan(), new Set(openSids()));
+}
 function isMainCheckout(folder: string): boolean {
   try {
     return fs.statSync(path.join(folder, '.git')).isDirectory();
@@ -2812,6 +2862,8 @@ const LOCAL_ONLY = new Set([
   'pairPhoneReload',
   'pairRelayOff',
   'pairRelayOn',
+  'speechSet',
+  'speechClear',
 ]);
 function relayView(): object {
   const st = relayClient.status;
@@ -2881,6 +2933,7 @@ interface NewSessionArgs {
   name?: unknown;
   mcp?: unknown;
   agent?: unknown;
+  fork?: unknown;
 }
 async function newSession({
   folder,
@@ -2888,6 +2941,7 @@ async function newSession({
   name,
   mcp,
   agent,
+  fork,
 }: NewSessionArgs): Promise<{ id: string; already?: boolean }> {
   if (typeof folder !== 'string' || !folder) throw new Error('Folder not found');
   const blocked = await folderBlockedText(folder);
@@ -2898,6 +2952,12 @@ async function newSession({
   if (!Agents.validChoice(agent)) throw new Error('Unknown agent');
   const label = (asText(name) || path.basename(folder)).slice(0, 30);
   const cli = agentOf(agent);
+  if (fork === true) {
+    if (!sidText) throw new Error('Fork needs the conversation to copy');
+    if (!Agents.provider(cli).can.fork) throw new Error(`${agentLabel(cli)} cannot fork a conversation`);
+    requireAgent(cli);
+    return { id: await createWindow({ name: label, folder, run: true, agent: cli, forkFrom: sidText }) };
+  }
   if (!Agents.provider(cli).can.migrate) {
     requireAgent(cli);
     if (sidText) {
@@ -2944,8 +3004,43 @@ async function newSession({
   const id = await createWindow({ name: label, folder, sid: sidText, run: true, mcp: mcp === 'brain' ? 'brain' : '' });
   return { id };
 }
+const phoneNotices = new PhonePush.PushNotices();
+const phonePush = new PhonePush.PushSender({
+  store: {
+    read: () => PhonePush.readTokens(INST.home),
+    save: (list) => {
+      PhonePush.saveTokens(INST.home, list);
+    },
+    stamp: () => PhonePush.pairingStamp(INST.home),
+  },
+  send: (msg) => relayClient.push(msg),
+  log: (line) => {
+    console.log(line);
+  },
+});
+function pushToPhones(sessions: Session[]): void {
+  phonePush.offer(phoneNotices.next(sessions, Date.now(), thisComputer()), Date.now()).catch((e: unknown) => {
+    console.log(`push to phones failed: ${errMsg(e)}`);
+  });
+}
 type Action = (body: Body) => unknown;
 const actions: Record<string, Action> = {
+  pushRegister({ token, env }) {
+    try {
+      phonePush.register(token, env, Date.now());
+    } catch (e) {
+      throw fail(errMsg(e), errMsg(e) === 'Not paired' ? 409 : 400);
+    }
+    return { relay: relayClient.status.state };
+  },
+  pushUnregister({ token }) {
+    try {
+      phonePush.unregister(token);
+    } catch (e) {
+      throw fail(errMsg(e), 400);
+    }
+    return {};
+  },
   pairPhone() {
     const s = setupState();
     if (Setup.phonePaired(s)) Setup.save(INST.home, s);
@@ -2991,6 +3086,14 @@ const actions: Record<string, Action> = {
     syncDeviceListener();
     ensureBrainEvents();
   }),
+  async speechSet({ url, token }) {
+    const s = await speechStore.set(url, token);
+    return { url: s.url };
+  },
+  async speechClear() {
+    await speechStore.clear();
+    return { url: '' };
+  },
   settingsAction({ id }) {
     const a = orderAction(asText(id));
     if (!a) throw new Error('Unknown setting');
@@ -3365,12 +3468,14 @@ const actions: Record<string, Action> = {
     if (typeof code !== 'string' || code.length > 200000) throw new Error('Bad code');
     return { html: await highlight(code, asText(lang)) };
   },
-  async adopt({ sid, folder, pid, name, agent: agentIn }) {
-    if (!isUuid(sid)) throw new Error('Bad session id');
+  async adopt({ sid: sidIn, folder, pid, name, agent: agentIn }) {
+    const sid = sidIn === '' ? '' : isUuid(sidIn) ? sidIn : null;
+    if (sid === null) throw new Error('Bad session id');
     if (!Agents.validChoice(agentIn)) throw new Error('Unknown agent');
     const agent = agentOf(agentIn);
     const prov = Agents.provider(agent);
-    if (!prov.can.migrate) {
+    if (sid === '') requireAgent(agent);
+    else if (!prov.can.migrate) {
       requireAgent(agent);
       if (!has(prov.sessionFile(sid, asText(folder))))
         throw new Error(`No ${prov.name} conversation ${sid} in ${prov.recordsDir}`);
@@ -3380,11 +3485,11 @@ const actions: Record<string, Action> = {
     const outside = Number(pid);
     if (!Number.isInteger(outside) || outside <= 1) throw new Error('Bad pid');
     await poll();
-    const s = snapshot.sessions.find((x) => x.sid === sid);
+    const s = sid === '' ? undefined : snapshot.sessions.find((x) => x.sid === sid);
     if (s?.running === true) return { id: s.id, already: true };
     let id = s?.id;
     if (!has(id)) {
-      const info = prov.info(sid, folder);
+      const info = sid === '' ? null : prov.info(sid, folder);
       const label = (asText(name) || (info ? info.title : '') || path.basename(folder)).slice(0, 30);
       id = await createWindow({ name: label, folder, sid, run: false, agent });
     }
@@ -3517,6 +3622,30 @@ const actions: Record<string, Action> = {
     await tmux(['send-keys', '-t', asText(id), 'Escape']);
     return {};
   },
+  async permissionMode({ id, mode }) {
+    const s = await findSession(id);
+    if (!s) throw new Error('No such session');
+    const refused = ModeKeys.refuseSwitch(
+      s.options.length > 0 ? 'needs' : s.state,
+      Agents.provider(s.agent).can.commands,
+    );
+    if (refused !== null) throw new Error(refused);
+    const read = async (): Promise<string> => (await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? '';
+    if (mode === undefined || mode === null || mode === '') {
+      const screen = await read();
+      return { mode: ModeKeys.modeOfScreen(screen), effort: ModeKeys.effortOfScreen(screen) };
+    }
+    if (!ModeKeys.isPickableMode(mode)) throw new Error('Unknown permission mode');
+    const reached = await ModeKeys.switchMode(mode, {
+      read,
+      press: async () => {
+        await tmux(['send-keys', '-t', s.id, ModeKeys.CYCLE_KEY]);
+      },
+      wait: sleep,
+    });
+    if (reached !== mode) throw new Error(`Claude Code did not switch to ${mode}; it shows ${reached ?? 'no mode'}`);
+    return { mode: reached, effort: ModeKeys.effortOfScreen(await read()) };
+  },
   async choose({ id, n }) {
     const s = await findSession(id);
     if (!s || !s.options.length) throw new Error('No choice is waiting');
@@ -3570,6 +3699,32 @@ const actions: Record<string, Action> = {
     );
     choosing.set(s.id, job);
     await job.first;
+    return {};
+  },
+  async toggle({ id, n }) {
+    const s = await findSession(id);
+    if (!s) throw new Error('No such session');
+    const key = AskMulti.toggleKey(
+      screenOf(s.agent).parse((await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? ''),
+      Number(n),
+    );
+    await tmux(['send-keys', '-t', s.id, key]);
+    pollSoon(300);
+    return {};
+  },
+  async submitAnswers({ id }) {
+    const s = await findSession(id);
+    if (!s) throw new Error('No such session');
+    await AskMulti.submitAnswers({
+      read: async () => (await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? '',
+      send: async (key) => {
+        if (key === 'Enter') lastEnterAt.set(s.id, Date.now());
+        await tmux(['send-keys', '-t', s.id, key]);
+      },
+      now: () => Date.now(),
+      sleep,
+    });
+    pollSoon(300);
     return {};
   },
   async send({ id: idIn, text, attachments }) {
@@ -3821,6 +3976,8 @@ function errorReply(e: unknown): { error: string; problem?: unknown } {
 const LOCAL_ADDRESS = /^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/;
 const fromThisMac = (req: http.IncomingMessage): boolean => LOCAL_ADDRESS.test(req.socket.remoteAddress ?? '');
 const viaRemote = new WeakSet<http.IncomingMessage>();
+const phoneRequests = new WeakSet<http.IncomingMessage>();
+const speechStore = new Speech.Store(INST.home);
 const ownAppArgs = new WeakSet<object>();
 
 const confirms = new LocalAuth.Confirmations();
@@ -4236,6 +4393,15 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
     sendJson(res, 200, Peer.linksAnswer(peerSet.links(), peerFetch.synced));
     return;
   }
+  if (url.pathname === '/api/closed') {
+    if (!Closed.mayRead({ host: req.headers.host, viaRemote: viaRemote.has(req) })) {
+      sendJson(res, 403, { error: 'Only this computer and your paired devices can read closed sessions' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    sendJson(res, 200, { closed: await closedSessions() });
+    return;
+  }
   if (url.pathname === '/api/folders') {
     sendJson(res, 200, recentFolders());
     return;
@@ -4286,8 +4452,27 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
         agents: reportsNow(),
         computerAgents,
         order: readOrder(AGENT_ORDER_FILE),
+        speech: speechStore.available ? { url: (await speechStore.get())?.url ?? '' } : null,
       }),
     );
+    return;
+  }
+  if (url.pathname === '/api/speech') {
+    if (
+      !Speech.mayRead({
+        viaRemote: viaRemote.has(req),
+        phone: phoneRequests.has(req),
+        thisMac: fromThisMac(req),
+        host: req.headers.host,
+        origin: req.headers.origin,
+        origins: ORIGINS,
+      })
+    ) {
+      sendJson(res, 403, { error: 'Only this computer and its paired phone read the speech server' });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(Speech.reply(await speechStore.get())));
     return;
   }
   if (url.pathname === '/api/deviceList') {
@@ -4314,20 +4499,27 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
     return;
   }
   if (Peer.READS.has(url.pathname) && Peer.isRemoteId(url.searchParams.get('win'))) {
-    if (fromOwnComputer(req)) {
+    const decision = PeerMux.remoteRead({
+      gated: Peer.CHANGES_READS.has(url.pathname),
+      fromOwnComputer: fromOwnComputer(req),
+      changesOk: PeerMux.changesAllowed({
+        viaRemote: viaRemote.has(req),
+        fromThisMac: fromThisMac(req),
+        headersOk: Changes.requestAllowed(req.headers, PORT),
+      }),
+    });
+    if (decision === 'loop') {
       sendJson(res, 404, { error: 'No such session' });
       return;
     }
-    const own = PeerMux.localPage({
-      viaRemote: viaRemote.has(req),
-      fromThisMac: fromThisMac(req),
-      headersOk: Changes.requestAllowed(req.headers, PORT),
-    });
-    if (Peer.LOCAL_READS.has(url.pathname) && !own) {
+    if (decision === 'refuse') {
       sendJson(res, 403, { error: 'Bad origin' });
       return;
     }
-    await peerRead(url, res);
+    const scope = PeerMux.forwardScope({ viaRemote: viaRemote.has(req) });
+    const scoped = Peer.CHANGES_READS.has(url.pathname) && scope !== null;
+    if (scoped) url.searchParams.set('scope', scope);
+    await peerRead(url, res, scoped);
     return;
   }
   if (url.pathname === '/api/chat') {
@@ -4504,13 +4696,64 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
     fs.createReadStream('', { fd: r.fd, autoClose: true }).pipe(res);
     return;
   }
+  if (url.pathname === '/api/sessionFile') {
+    const allowed = PeerMux.changesAllowed({
+      viaRemote: viaRemote.has(req),
+      fromThisMac: fromThisMac(req),
+      headersOk: Changes.requestAllowed(req.headers, PORT),
+    });
+    if (!allowed) {
+      sendJson(res, 403, { error: 'Bad origin' });
+      return;
+    }
+    const s = snapshot.sessions.find((x) => x.id === (url.searchParams.get('win') ?? ''));
+    if (!s) {
+      sendJson(res, 404, { error: 'No such session' });
+      return;
+    }
+    try {
+      const r = await SessionFile.readSessionFile(s.folder, url.searchParams.get('path') ?? '');
+      if ('error' in r) sendJson(res, r.code, { error: r.error });
+      else sendJson(res, 200, PeerMux.markScoped(r, true));
+    } catch (error) {
+      sendJson(res, 500, { error: errMsg(error) });
+    }
+    return;
+  }
+  if (url.pathname === '/api/files') {
+    const allowed = PeerMux.changesAllowed({
+      viaRemote: viaRemote.has(req),
+      fromThisMac: fromThisMac(req),
+      headersOk: Changes.requestAllowed(req.headers, PORT),
+    });
+    if (!allowed) {
+      sendJson(res, 403, { error: 'Bad origin' });
+      return;
+    }
+    const s = snapshot.sessions.find((x) => x.id === (url.searchParams.get('win') ?? ''));
+    if (!s) {
+      sendJson(res, 404, { error: 'No such session' });
+      return;
+    }
+    const onlyFolder = PeerMux.onlyFolder({
+      viaRemote: viaRemote.has(req),
+      fromOwnComputer: fromOwnComputer(req),
+      scope: url.searchParams.get('scope'),
+    });
+    try {
+      const r = await folderLists(s.folder);
+      if ('error' in r) sendJson(res, r.code, { error: r.error });
+      else sendJson(res, 200, PeerMux.markScoped(r, onlyFolder));
+    } catch (error) {
+      sendJson(res, 500, { error: errMsg(error) });
+    }
+    return;
+  }
   if (url.pathname === '/api/changes') {
     const allowed = PeerMux.changesAllowed({
       viaRemote: viaRemote.has(req),
       fromThisMac: fromThisMac(req),
       headersOk: Changes.requestAllowed(req.headers, PORT),
-      header: req.headers[Peer.PEER_HEADER],
-      secret: viaRemote.has(req) ? RemoteNew.loadSecret(INST.home) : '',
     });
     if (!allowed) {
       sendJson(res, 403, { error: 'Bad origin' });
@@ -4522,12 +4765,21 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
       return;
     }
     const p = url.searchParams.get('path');
+    const scope = {
+      onlyFolder: PeerMux.onlyFolder({
+        viaRemote: viaRemote.has(req),
+        fromOwnComputer: fromOwnComputer(req),
+        scope: url.searchParams.get('scope'),
+      }),
+    };
     try {
-      if (p === null) sendJson(res, 200, { folder: s.folder, ...(await Changes.listChanges(s.folder)) });
+      const mark = (v: object): object => PeerMux.markScoped(v, scope.onlyFolder);
+      if (p === null)
+        sendJson(res, 200, mark({ folder: s.folder, ...(await Changes.listChanges(s.folder, undefined, scope)) }));
       else {
-        const r = await Changes.fileSides(s.folder, p);
+        const r = await Changes.fileSides(s.folder, p, undefined, scope);
         if ('error' in r) sendJson(res, r.code, { error: r.error });
-        else if (r.old === null && r.new === null) sendJson(res, 200, r);
+        else if (r.old === null && r.new === null) sendJson(res, 200, mark(r));
         else {
           const { old, new: now, ...meta } = r;
           const wantColors = url.searchParams.get('colors') === '1';
@@ -4537,7 +4789,7 @@ async function serveRequest(req: http.IncomingMessage, res: http.ServerResponse)
           res.on('close', job.cancel);
           try {
             const out = await job.done;
-            sendJson(res, 200, wantColors ? { colors: out } : { ...meta, ...(out as DiffView.FileDiff) });
+            sendJson(res, 200, mark(wantColors ? { colors: out } : { ...meta, ...(out as DiffView.FileDiff) }));
           } catch (error) {
             sendJson(res, error instanceof DiffView.QueueFull ? 503 : 500, { error: errMsg(error) });
           }
@@ -5054,7 +5306,10 @@ function logRemote(via: string, req: http.IncomingMessage): void {
 function remoteGate(req: http.IncomingMessage): boolean {
   const phone = Remote.authorized(req, remote.token);
   if (!phone && !Remote.authorized(req, peerToken())) return false;
-  if (phone) remote.phoneSeen = Date.now();
+  if (phone) {
+    remote.phoneSeen = Date.now();
+    phoneRequests.add(req);
+  }
   const u = requestUrl(req.url, 'http://x');
   if (u === null) return false;
   u.searchParams.delete('token');
@@ -5438,7 +5693,7 @@ async function forwardToPeer(d: {
     return { status: 502, json: { error: `${d.device} does not answer: ${errMsg(e)}` } };
   }
 }
-async function peerRead(url: URL, res: http.ServerResponse): Promise<void> {
+async function peerRead(url: URL, res: http.ServerResponse, mustScope = false): Promise<void> {
   const rid = Peer.parseRemoteId(url.searchParams.get('win'));
   const p = rid ? peerSet.get(rid.device) : undefined;
   if (!rid || !p || rid.id.startsWith('p-')) {
@@ -5452,6 +5707,10 @@ async function peerRead(url: URL, res: http.ServerResponse): Promise<void> {
   }
   try {
     const r = await p.request('GET', pathQ);
+    if (mustScope && !PeerMux.scopedReply(r.status, r.body)) {
+      sendJson(res, 403, { error: `Update Thoth on ${rid.device} to see its changes on the phone` });
+      return;
+    }
     res.writeHead(Peer.readStatus(r.status), Peer.readHeaders(r.type));
     res.end(r.body);
   } catch (e) {

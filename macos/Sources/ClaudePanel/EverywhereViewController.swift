@@ -124,7 +124,7 @@ struct EverywhereCache {
 final class EverywhereViewController: NSViewController {
     private let search = LiveSearchField()
     private let devicePopup = NSPopUpButton()
-    private let agentControl = NSSegmentedControl(labels: ["All", "Claude", "Codex", "oh-my-pi"], trackingMode: .selectOne, target: nil, action: nil)
+    private let agentControl = NSSegmentedControl(labels: ["All"] + Agents.ids.map { Agents.name($0) }, trackingMode: .selectOne, target: nil, action: nil)
     private let devicesRow = NSStackView()
     private let stripScroll = NSScrollView()
     private let fade = FadeView()
@@ -529,9 +529,7 @@ final class EverywhereViewController: NSViewController {
         let text = search.stringValue.trimmingCharacters(in: .whitespaces)
         if !text.isEmpty { q["q"] = text }
         if devicePopup.indexOfSelectedItem > 0, let d = devicePopup.titleOfSelectedItem { q["device"] = d }
-        if agentControl.selectedSegment == 1 { q["agent"] = "claude" }
-        if agentControl.selectedSegment == 2 { q["agent"] = "codex" }
-        if agentControl.selectedSegment == 3 { q["agent"] = "omp" }
+        if let agent = Agents.filter(segment: agentControl.selectedSegment) { q["agent"] = agent }
         loadingSessions = true
         showLoading()
         querySeq += 1
@@ -686,8 +684,7 @@ final class EverywhereViewController: NSViewController {
         let deviceTag = Pill()
         deviceTag.set(text: s.device, color: s.device == localDevice ? Theme.green : .systemBlue)
         let agentTag = Pill()
-        let agentColor: NSColor = s.agent == "codex" ? .systemPurple : s.agent == "omp" ? .systemOrange : Theme.accent
-        agentTag.set(text: Agents.name(s.agent), color: agentColor)
+        agentTag.set(text: Agents.name(s.agent), color: Agents.color(s.agent))
         let title = label(s.displayTitle, .body, weight: .semibold)
         let when = label(s.mtime.map { ago($0 * 1000) } ?? "", .caption, color: .tertiaryLabelColor)
         when.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -805,7 +802,7 @@ final class EverywhereViewController: NSViewController {
             return
         }
         var body: [String: Any] = ["folder": s.cwd ?? "", "sid": s.sid]
-        if s.agent == "codex" || s.agent == "omp" { body["agent"] = s.agent }
+        if Agents.isOther(s.agent) { body["agent"] = s.agent }
         Backend.shared.post("new", body) { r in
             if let id = r["id"] as? String {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { AppDelegate.shared.window.show(.session(id)) }

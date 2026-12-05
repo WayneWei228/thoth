@@ -213,6 +213,7 @@ html.website .fsec-h .fic .fill { fill: var(--amber); stroke: var(--ink); stroke
 .pill.ag-claude { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 .pill.ag-codex { color: #af52de; background: color-mix(in srgb, #af52de 15%, transparent); }
 .pill.ag-omp { color: #ff9f0a; background: color-mix(in srgb, #ff9f0a 15%, transparent); }
+.pill.ag-agy { color: #30b0c7; background: color-mix(in srgb, #30b0c7 15%, transparent); }
 
 .mode-seg { display: inline-flex; flex: none; height: 24px; padding: 2px; gap: 0; border-radius: 7px; background: var(--quaternary); }
 .mode-seg button { border: 0; background: none; color: var(--ink); padding: 0 12px; border-radius: 5px; cursor: pointer; font: 400 13px/1 var(--sans); }

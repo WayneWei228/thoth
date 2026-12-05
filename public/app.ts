@@ -228,10 +228,11 @@ function stored(k: string): string | null {
     return null;
   }
 }
-const AGENT_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi' };
+const AGENT_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', omp: 'oh-my-pi', agy: 'Antigravity' };
 const CLI_AGENTS: readonly { id: string; tool: string }[] = [
   { id: 'codex', tool: 'the Codex CLI' },
   { id: 'omp', tool: 'oh-my-pi (omp)' },
+  { id: 'agy', tool: 'Antigravity (agy)' },
 ];
 const agentOf = (x: { agent?: string | undefined } | undefined): string => (has(x?.agent) ? x.agent : 'claude');
 const agentName = (x: { agent?: string | undefined } | undefined): string => AGENT_NAME[agentOf(x)] ?? 'Claude';
@@ -1978,7 +1979,7 @@ async function openLocal(s: BrainSession): Promise<void> {
     return;
   }
   const body: Record<string, unknown> = { folder: s.cwd ?? '', sid: s.sid };
-  if (s.agent === 'codex' || s.agent === 'omp') body['agent'] = s.agent;
+  if (CLI_AGENTS.some((c) => c.id === s.agent)) body['agent'] = s.agent;
   try {
     const { id } = await api('new', body);
     if (has(id))

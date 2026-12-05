@@ -184,6 +184,12 @@ final class ComposerBox: NSView {
     let scroll = NSScrollView()
     let send: ActionButton
     let attach: ActionButton
+    let mic: ActionButton
+    private let dictation: MacDictation
+    private let dictationSource: () -> DictationSource
+    private var dictationDraft = ""
+    private var speechWatch: NSObjectProtocol?
+    private var closeWatch: NSObjectProtocol?
     private let strip = NSStackView()
     private var heightC: NSLayoutConstraint!
     private(set) var attachments: [URL] = []
@@ -195,14 +201,21 @@ final class ComposerBox: NSView {
     private var dragging = false { didSet { refreshColors() } }
     private var draftWork: DispatchWorkItem?
     var draftKey: String? {
-        willSet { if newValue != draftKey, draftWork?.isCancelled == false { draftWork?.cancel(); saveDraftNow() } }
+        willSet {
+            if newValue != draftKey, !sameSession { dictation.cancel() }
+            if newValue != draftKey, draftWork?.isCancelled == false { draftWork?.cancel(); saveDraftNow() }
+        }
         didSet { if !withoutLoad { loadDraft() } }
     }
 
-    init(placeholder: String, fontSize: CGFloat = 15, idPrefix: String, onSend: @escaping (String, [String]) -> Void) {
+    init(placeholder: String, fontSize: CGFloat = 15, idPrefix: String, dictation: MacDictation? = nil,
+         dictationSource: @escaping () -> DictationSource = MacDictation.defaultSource, onSend: @escaping (String, [String]) -> Void) {
         self.idPrefix = idPrefix
+        self.dictation = dictation ?? MacDictation()
+        self.dictationSource = dictationSource
         send = ActionButton("", symbol: "arrow.up", prominent: true) {}
         attach = ActionButton("", symbol: "paperclip") {}
+        mic = ActionButton("", symbol: "mic") {}
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 16
@@ -244,7 +257,12 @@ final class ComposerBox: NSView {
         attach.setAccessibilityLabel("Attach files")
         attach.setAccessibilityIdentifier("\(idPrefix).attach")
 
-        [strip, scroll, attach, send].forEach { addSubview($0) }
+        mic.isBordered = false
+        mic.isHidden = true
+        mic.setAccessibilityIdentifier("\(idPrefix).mic")
+        showDictation(.idle)
+
+        [strip, scroll, mic, attach, send].forEach { addSubview($0) }
         heightC = scroll.heightAnchor.constraint(equalToConstant: minHeight)
         NSLayoutConstraint.activate([
             strip.topAnchor.constraint(equalTo: topAnchor, constant: 8),
@@ -252,14 +270,19 @@ final class ComposerBox: NSView {
             strip.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
             scroll.topAnchor.constraint(equalTo: strip.bottomAnchor, constant: 2),
             scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            scroll.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -6),
-            scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
             heightC,
             send.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             send.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
             attach.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -4),
             attach.centerYAnchor.constraint(equalTo: send.centerYAnchor),
+            mic.trailingAnchor.constraint(equalTo: attach.leadingAnchor, constant: -4),
+            mic.centerYAnchor.constraint(equalTo: send.centerYAnchor),
         ])
+        compact = [scroll.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -6),
+                   scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6)]
+        tall = [scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+                scroll.bottomAnchor.constraint(equalTo: send.topAnchor, constant: -4)]
+        NSLayoutConstraint.activate(compact)
         stripHeight = strip.heightAnchor.constraint(equalToConstant: 0)
         stripHeight.isActive = true
 
@@ -267,6 +290,7 @@ final class ComposerBox: NSView {
             guard let self else { return }
             let t = self.text.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !t.isEmpty || !self.attachments.isEmpty else { return }
+            self.dictation.cancel()
             if self.interceptSend?(t, self.attachments.map(\.path)) == true { return }
             onSend(t, self.attachments.map(\.path))
             self.clear()
@@ -276,6 +300,17 @@ final class ComposerBox: NSView {
         send.handler = submit
         text.onImages = { [weak self] urls in self?.add(urls) }
         attach.handler = { [weak self] in self?.pickImages() }
+        mic.handler = { [weak self] in self?.toggleDictation() }
+        self.dictation.onPhase = { [weak self] in self?.showDictation($0) }
+        self.dictation.onText = { [weak self] spoken in
+            guard let self else { return }
+            self.setText(DictationText.join(self.dictationDraft, spoken))
+        }
+        self.dictation.onProblem = { Toast.show($0) }
+        speechWatch = NotificationCenter.default.addObserver(forName: SpeechSettings.changed, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshMic()
+        }
+        refreshMic()
         NotificationCenter.default.addObserver(forName: NSText.didChangeNotification, object: text, queue: .main) { [weak self] _ in
             self?.fit(); self?.scheduleDraft()
         }
@@ -283,6 +318,74 @@ final class ComposerBox: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
     private var stripHeight: NSLayoutConstraint!
+    private var compact: [NSLayoutConstraint] = []
+    private var tall: [NSLayoutConstraint] = []
+    private(set) var accessory: NSView?
+
+    func setAccessory(_ view: NSView?) {
+        guard view !== accessory else { return }
+        accessory?.removeFromSuperview()
+        accessory = view
+        if let view {
+            addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+                view.centerYAnchor.constraint(equalTo: send.centerYAnchor),
+                view.trailingAnchor.constraint(lessThanOrEqualTo: attach.leadingAnchor, constant: -8),
+            ])
+            NSLayoutConstraint.deactivate(compact)
+            NSLayoutConstraint.activate(tall)
+        } else {
+            NSLayoutConstraint.deactivate(tall)
+            NSLayoutConstraint.activate(compact)
+        }
+    }
+
+    deinit {
+        if let speechWatch { NotificationCenter.default.removeObserver(speechWatch) }
+        if let closeWatch { NotificationCenter.default.removeObserver(closeWatch) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let closeWatch { NotificationCenter.default.removeObserver(closeWatch) }
+        closeWatch = nil
+        guard let window else { return dictation.cancel() }
+        closeWatch = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            self?.dictation.cancel()
+        }
+        SpeechSettings.shared.refresh()
+    }
+
+    private func refreshMic() {
+        let set = SpeechSettings.shared.server != nil
+        mic.isHidden = !set
+        if !set { dictation.cancel() }
+    }
+
+    private func showDictation(_ phase: MacDictation.Phase) {
+        let recording = phase == .recording
+        mic.image = Theme.icon(recording ? "stop.circle.fill" : "mic", recording ? "Stop dictation" : "Dictate")
+        mic.contentTintColor = recording ? .systemRed : nil
+        mic.isEnabled = phase != .finishing
+        text.isEditable = phase == .idle
+        mic.toolTip = recording ? "Stop dictation" : phase == .finishing ? "Turning your words into text…" : "Dictate"
+        mic.setAccessibilityLabel(recording ? "Stop dictation" : "Dictate")
+        mic.setAccessibilityValue(phase == .idle ? "idle" : recording ? "recording" : "finishing")
+    }
+
+    private func toggleDictation() {
+        switch dictation.phase {
+        case .idle:
+            guard let server = SpeechSettings.shared.server else { return }
+            dictationDraft = text.string
+            dictation.start(server: server, source: dictationSource())
+        case .recording:
+            dictation.stop()
+        case .finishing:
+            break
+        }
+    }
 
     func add(_ urls: [URL]) { setAttachments(attachments + urls) }
 
@@ -306,6 +409,7 @@ final class ComposerBox: NSView {
     func setDraft(_ t: String, files: [URL]) {
         guard text.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         text.string = t
+        if dictation.phase != .idle { dictationDraft = t }
         setAttachments(files.filter { FileManager.default.fileExists(atPath: $0.path) })
         saveDraftNow()
         fit()
@@ -317,6 +421,7 @@ final class ComposerBox: NSView {
         if key == draftKey {
             let now = text.string
             text.string = Self.joinDraft(t, now)
+            if dictation.phase != .idle { dictationDraft = Self.joinDraft(t, dictationDraft) }
             setAttachments((keep + attachments.map(\.path).filter { !keep.contains($0) }).map { URL(fileURLWithPath: $0) })
             text.setSelectedRange(NSRange(location: (text.string as NSString).length, length: 0))
             saveDraftNow()
@@ -400,7 +505,10 @@ final class ComposerBox: NSView {
     func moveDraft(to key: String) {
         guard let old = draftKey, old != key else { return }
         draftWork?.cancel()
-        if text.string.isEmpty && attachments.isEmpty { draftKey = key; return }
+        if text.string.isEmpty && attachments.isEmpty {
+            sameSession = true; draftKey = key; sameSession = false
+            return
+        }
         let d = UserDefaults.standard
         if d.string(forKey: "draft.\(key)") != nil || d.stringArray(forKey: "draftFiles.\(key)") != nil {
             if old.hasPrefix("@") { d.removeObject(forKey: "draft.\(old)"); d.removeObject(forKey: "draftFiles.\(old)") }
@@ -408,10 +516,11 @@ final class ComposerBox: NSView {
         }
         UserDefaults.standard.removeObject(forKey: "draft.\(old)")
         UserDefaults.standard.removeObject(forKey: "draftFiles.\(old)")
-        withoutLoad = true; draftKey = key; withoutLoad = false
+        withoutLoad = true; sameSession = true; draftKey = key; withoutLoad = false; sameSession = false
         saveDraftNow()
     }
     private var withoutLoad = false
+    private var sameSession = false
 
     private func fit() {
         guard let lm = text.layoutManager, let tc = text.textContainer else { return }

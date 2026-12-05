@@ -214,6 +214,11 @@ const $dialog = (id: string): HTMLDialogElement => typed(id, HTMLDialogElement);
 const $details = (id: string): HTMLDetailsElement => typed(id, HTMLDetailsElement);
 const $textarea = (id: string): HTMLTextAreaElement => typed(id, HTMLTextAreaElement);
 const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const AGENT_PILL: Record<string, string> = { codex: 'Codex', omp: 'oh-my-pi', agy: 'Antigravity' };
+const agentPill = (agent: string | undefined): string => {
+  const name = AGENT_PILL[agent ?? ''];
+  return name === undefined ? '' : ` <span class="pill">${name}</span>`;
+};
 const esc = (t: string | number | null | undefined): string =>
   String(t ?? '').replaceAll(/[&<>"']/g, (c) => ESC[c] ?? c);
 const store = {
@@ -1255,7 +1260,7 @@ function outRow(r: OutsideRow): string {
   else if (!r.ok) msg = `<div class="msg bad">${esc(r.problem)}</div>`;
   else if (r.move === 'attach') msg = `<div class="msg muted">${esc(r.moveText)}</div>`;
   return `<div class="item"><div class="ico">${glyph('session')}</div>
-      <div class="grow"><div class="dname">${esc(r.name)}${r.agent === 'codex' ? ' <span class="pill">Codex</span>' : r.agent === 'omp' ? ' <span class="pill">oh-my-pi</span>' : ''}</div>
+      <div class="grow"><div class="dname">${esc(r.name)}${agentPill(r.agent)}</div>
         ${has(r.title) ? `<div class="dmeta" style="color:var(--text)">${esc(r.title)}</div>` : ''}
         <div class="dmeta">${esc((r.shown ?? '') || r.folder)}. ${r.kind === 'background' ? 'Background job' : esc(r.status)}.</div></div>
       <div class="dact">${act}</div>${msg}</div>`;

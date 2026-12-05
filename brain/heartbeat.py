@@ -122,6 +122,7 @@ def clean(body):
         "claude": _bool(b.get("claude")),
         "codex": _bool(b.get("codex")),
         "omp": _bool(b.get("omp")),
+        "agy": _bool(b.get("agy")),
         "can_confirm": b.get("can_confirm") is True,
         "thoth_version": v if isinstance(v := b.get("thoth_version"), str) and _VERSION.match(v) else "",
         "thoth_commit": c if isinstance(c := b.get("thoth_commit"), str) and _COMMIT.match(c) else "",

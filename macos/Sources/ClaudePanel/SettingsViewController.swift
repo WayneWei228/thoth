@@ -11,7 +11,15 @@ struct SettingsInfo: Decodable, Equatable {
         var confirm: Confirm? = nil
         var ask: Ask? = nil
     }
-    struct Ask: Decodable, Equatable { let title: String; let text: String; let placeholder: String; let button: String }
+    struct Secret: Decodable, Equatable { let placeholder: String }
+    struct Ask: Decodable, Equatable {
+        let title: String
+        let text: String
+        let placeholder: String
+        let button: String
+        var secret: Secret? = nil
+    }
+    struct Speech: Decodable, Equatable { let title: String; let detail: String; let actions: [Action] }
     struct Computer: Decodable, Equatable { let name: String; let os: String; let detail: String; let on: Bool }
     struct Line: Decodable, Equatable { let title: String; let detail: String }
     struct Recovery: Decodable, Equatable {
@@ -33,6 +41,7 @@ struct SettingsInfo: Decodable, Equatable {
     let approvals: String
     var agents: [AgentLine]? = nil
     var agentsNote: String? = nil
+    var speech: Speech? = nil
     struct AgentLine: Decodable, Equatable {
         let title: String
         let detail: String
@@ -50,6 +59,7 @@ final class SettingsViewController: NSViewController {
     private let brainBox = NSStackView()
     private let thisBox = NSStackView()
     private let updatesBox = NSStackView()
+    private let speechBox = NSStackView()
     private var info: SettingsInfo?
     private var peersKey = ""
     private var key: (id: String, key: String)?
@@ -127,7 +137,7 @@ final class SettingsViewController: NSViewController {
     private func build() {
         header("Computers", "The computers that send their sessions to your brain.")
             .setAccessibilityIdentifier("settings.section.computers")
-        for b in [computersBox, updatesBox, brainBox, thisBox] { vertical(b) }
+        for b in [computersBox, updatesBox, brainBox, thisBox, speechBox] { vertical(b) }
         add(computersBox)
         add(updatesBox)
         header("The brain", "Where the sessions of all your computers are collected.")
@@ -136,6 +146,9 @@ final class SettingsViewController: NSViewController {
         header("This computer", "How your decisions are confirmed on this computer, and its coding agents.")
             .setAccessibilityIdentifier("settings.section.thisComputer")
         add(thisBox)
+        header("Dictation", "Where what you dictate is turned into text.")
+            .setAccessibilityIdentifier("settings.section.speech")
+        add(speechBox)
 
         header("Appearance", "How Thoth looks. It changes at once; your sessions keep running.")
             .setAccessibilityIdentifier("settings.section.appearance")
@@ -262,6 +275,8 @@ final class SettingsViewController: NSViewController {
         switch a.id {
         case "computer.add": b.setAccessibilityIdentifier("settings.computer.add")
         case "setup.open": b.setAccessibilityIdentifier("settings.setup.open")
+        case "speech.set": b.setAccessibilityIdentifier("settings.speech.set")
+        case "speech.clear": b.setAccessibilityIdentifier("settings.speech.clear")
         case "recovery.make": b.setAccessibilityIdentifier("settings.recovery.make")
         case "recovery.copy": b.setAccessibilityIdentifier("settings.recovery.copy")
         case "recovery.copyCommand": b.setAccessibilityIdentifier("settings.recovery.copyCommand")
@@ -387,6 +402,16 @@ final class SettingsViewController: NSViewController {
             c.setAccessibilityIdentifier("settings.agents")
             put(c, in: thisBox)
         }
+        renderSpeech(v.speech)
+    }
+
+    private func renderSpeech(_ s: SettingsInfo.Speech?) {
+        speechBox.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard let s else { return }
+        let (t, d) = line(s.title, s.detail)
+        t.setAccessibilityIdentifier("settings.speech")
+        d.setAccessibilityIdentifier("settings.speech.detail")
+        put(card([t, d, buttons(s.actions)]), in: speechBox)
     }
 
     private func fetchKey(_ id: String) {
@@ -406,13 +431,28 @@ final class SettingsViewController: NSViewController {
             let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
             field.placeholderString = q.placeholder
             field.setAccessibilityIdentifier("settings.ask.field")
-            alert.accessoryView = field
+            var hidden: NSSecureTextField?
+            if let s = q.secret {
+                let h = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+                h.placeholderString = s.placeholder
+                h.setAccessibilityIdentifier("settings.ask.secret")
+                field.frame.origin.y = 32
+                let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
+                box.addSubview(field)
+                box.addSubview(h)
+                field.nextKeyView = h
+                alert.accessoryView = box
+                hidden = h
+            } else {
+                alert.accessoryView = field
+            }
             alert.addButton(withTitle: q.button)
             alert.addButton(withTitle: "Cancel")
             alert.window.initialFirstResponder = field
             alert.beginSheetModal(for: w) { [weak self] r in
                 let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                if r == .alertFirstButtonReturn, !text.isEmpty { self?.perform(a.id, text: text) }
+                let secret = hidden?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if r == .alertFirstButtonReturn, !text.isEmpty { self?.perform(a.id, text: text, secret: secret) }
             }
             return
         }
@@ -442,7 +482,7 @@ final class SettingsViewController: NSViewController {
         Toast.show(secret ? "Copied. The clipboard is cleared in a minute." : "Copied")
     }
 
-    private func perform(_ id: String, text: String = "") {
+    private func perform(_ id: String, text: String = "", secret: String = "") {
         let after: ([String: Any]) -> Void = { [weak self] _ in self?.info = nil; self?.fetch() }
         let fail: (String) -> Void = { [weak self] message in
             self?.info = nil
@@ -475,6 +515,18 @@ final class SettingsViewController: NSViewController {
                     a.beginSheetModal(for: w)
                 }
             }
+        case "speech.set":
+            Backend.shared.send("speechSet", ["url": text, "token": secret], fail: fail) { r in
+                after(r)
+                Toast.show("The speech server is saved")
+                SpeechSettings.shared.refresh()
+            }
+        case "speech.clear":
+            Backend.shared.send("speechClear", [:], fail: fail) { r in
+                after(r)
+                Toast.show("The speech server is removed")
+                SpeechSettings.shared.refresh()
+            }
         case "recovery.make": Backend.shared.send("setupRecoveryMake", [:], fail: fail, done: after)
         case "recovery.replace": Backend.shared.send("setupRecoveryMake", ["replace": true], fail: fail, done: after)
         case "recovery.saved": Backend.shared.send("setupRecoverySaved", [:], fail: fail, done: after)
@@ -496,7 +548,7 @@ final class SettingsViewController: NSViewController {
     }
 
     private func refreshNoticeStatus() {
-        guard Bundle.main.bundleIdentifier != nil, !Instance.isTest else {
+        guard Bundle.main.bundleIdentifier != nil, Bundle.main.bundleURL.pathExtension == "app", !Instance.isTest else {
             noticeStatus.stringValue = "A test instance shows no notifications."
             openSystem.isHidden = true
             return

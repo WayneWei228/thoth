@@ -247,9 +247,30 @@ export function parseRemoteId(s: unknown): { device: string; id: string } | null
 }
 export const isRemoteId = (s: unknown): boolean => typeof s === 'string' && s.startsWith('r:');
 
-export const ACTIONS = new Set(['send', 'queue', 'unqueue', 'choose', 'interrupt', 'start', 'rename', 'close']);
-export const READS = new Set(['/api/chat', '/api/media', '/api/toolResult', '/api/sent', '/api/file', '/api/changes']);
-export const LOCAL_READS = new Set(['/api/changes']);
+export const ACTIONS = new Set([
+  'send',
+  'queue',
+  'unqueue',
+  'choose',
+  'toggle',
+  'submitAnswers',
+  'interrupt',
+  'permissionMode',
+  'start',
+  'rename',
+  'close',
+]);
+export const READS = new Set([
+  '/api/chat',
+  '/api/media',
+  '/api/toolResult',
+  '/api/sent',
+  '/api/file',
+  '/api/changes',
+  '/api/files',
+  '/api/sessionFile',
+]);
+export const CHANGES_READS = new Set(['/api/changes', '/api/files', '/api/sessionFile']);
 
 export type Decision =
   | { forward: true; device: string; path: string; body: Record<string, unknown> }

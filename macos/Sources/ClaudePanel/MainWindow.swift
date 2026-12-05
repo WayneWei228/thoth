@@ -34,8 +34,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         w.delegate = self
 
         let sideItem = NSSplitViewItem(sidebarWithViewController: sidebar)
-        sideItem.minimumThickness = 230
-        sideItem.maximumThickness = 340
+        sideItem.minimumThickness = SidebarWidth.minimum
+        sideItem.maximumThickness = SidebarWidth.maximum(windowWidth: w.frame.width)
         sideItem.canCollapse = true
         let contentItem = NSSplitViewItem(viewController: content)
         split.addSplitViewItem(sideItem)
@@ -49,6 +49,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             let size = NSSize(width: min(1320, vis.width - 80), height: min(860, vis.height - 60))
             w.setFrame(NSRect(x: vis.midX - size.width / 2, y: vis.midY - size.height / 2, width: size.width, height: size.height), display: true)
         }
+        fitSidebarLimit()
 
         sidebar.onSelect = { [weak self] page in self?.show(page, focus: false) }
         sidebar.onClickSession = { [weak self] id in
@@ -64,6 +65,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var restoreUntil: Date?
     private var retryQueued = false
     required init?(coder: NSCoder) { fatalError() }
+
+    func windowDidResize(_ notification: Notification) { fitSidebarLimit() }
+
+    private func fitSidebarLimit() {
+        guard let w = window, let item = split.splitViewItems.first else { return }
+        item.maximumThickness = SidebarWidth.maximum(windowWidth: w.frame.width)
+    }
 
     private func addSidebarButton(_ w: NSWindow) {
         let b = NSButton(image: Theme.icon("sidebar.left", "Show or Hide Sidebar")!, target: split,
@@ -159,6 +167,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
 extension NSLayoutConstraint.Priority {
     static let pageFill = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 1)
+    static let belowSidebarHold = NSLayoutConstraint.Priority(255)
     static let belowPageFill = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.pageFill.rawValue - 1)
 }
 
@@ -235,6 +244,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     var onClickSession: ((String) -> Void)?
     private let table = SidebarTable()
     private var rows: [SideRow] = []
+    private var sections: [String?] = []
+    private var manualOrder = SidebarOrder.load()
+    private var pinned = SidebarPins.load()
+    private static let dragType = NSPasteboard.PasteboardType("build.thoth.sidebar.session")
     private var orderKey: [String: Double] = [:]
     private var lastState: [String: SessionState] = [:]
     private var selectedPage: Page = .home
@@ -246,6 +259,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     private var hints: [String: String] { sel.hints }
     private let tidyFollow = TidyFollow()
     private var deciding: Set<String> = []
+    private var renaming: InlineRenameField?
+    private var pendingNames: [String: String] = [:]
+    private var reloadWaiting = false
     private static let joinHeader = "Wants to join"
     private static let confirmHeader = "Needs your confirmation"
     private let bar = NSView()
@@ -284,6 +300,10 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         table.delegate = self
         table.target = self
         table.action = #selector(rowClicked)
+        table.doubleAction = #selector(rowDoubleClicked)
+        table.registerForDraggedTypes([Self.dragType])
+        table.setDraggingSourceOperationMask(.move, forLocal: true)
+        table.draggingDestinationFeedbackStyle = .gap
         table.menu = NSMenu()
         table.menu?.delegate = self
         scroll.documentView = table
@@ -422,7 +442,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     func reload() {
+        if renaming != nil { reloadWaiting = true; return }
         let sessions = Backend.shared.sessions
+        for s in sessions where pendingNames[s.id] == s.name { pendingNames[s.id] = nil }
         followTidy()
         sel.reconcile(sessions.map(Self.item))
         let local = sessions.filter { !$0.isRemote }
@@ -453,11 +475,20 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             else if lastState[s.id] == .working && state != .working { orderKey[s.id] = Date().timeIntervalSince1970 * 1000 }
             lastState[s.id] = state
         }
-        let rest = local.filter { $0.sessionState != .needs }
-            .sorted { (orderKey[$0.id] ?? 0, $0.id) > (orderKey[$1.id] ?? 0, $1.id) }
+        if !sessions.isEmpty {
+            let kept = SidebarOrder.prune(manualOrder, keep: Set(sessions.map(\.id)))
+            if kept != manualOrder { manualOrder = kept; SidebarOrder.store(kept) }
+            let pins = SidebarOrder.prune(pinned, keep: Set(sessions.map(\.id)))
+            if pins != pinned { pinned = pins; SidebarPins.store(pins) }
+        }
+        var sec: [String?] = Array(repeating: nil, count: r.count)
+        let rest = ordered(local.filter { $0.sessionState != .needs }
+            .sorted { (orderKey[$0.id] ?? 0, $0.id) > (orderKey[$1.id] ?? 0, $1.id) })
         if !rest.isEmpty {
             r.append(.header("Recent"))
             r += rest.map { .session($0) }
+            sec.append(nil)
+            sec += rest.map { _ in "recent" }
         }
         let peers = Backend.shared.peers
         var devices: [String] = peers.map(\.device)
@@ -466,14 +497,54 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             let items = sessions.filter { $0.device == d }
             let peer = peers.first { $0.device == d }
             r.append(.device(d, peer.map { !$0.online } ?? items.allSatisfy(\.isOffline), peer))
-            r += items.sorted { ($0.sessionState.rank, -(orderKey[$0.id] ?? 0), $0.id) < ($1.sessionState.rank, -(orderKey[$1.id] ?? 0), $1.id) }.map { .session($0) }
+            let sorted = ordered(items.sorted { ($0.sessionState.rank, -(orderKey[$0.id] ?? 0), $0.id) < ($1.sessionState.rank, -(orderKey[$1.id] ?? 0), $1.id) })
+            r += sorted.map { .session($0) }
+            sec.append(nil)
+            sec += sorted.map { _ in "device:" + d }
         }
         rows = r
+        sections = sec + Array(repeating: nil, count: max(0, r.count - sec.count))
         if isViewLoaded { updateBar() }
         suppress = true
         table.reloadData()
         select(selectedPage)
         suppress = false
+    }
+
+    private func ordered(_ list: [Session]) -> [Session] {
+        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return SidebarPins.first(SidebarOrder.apply(manual: manualOrder, to: list.map(\.id)), pinned: pinned).compactMap { byId[$0] }
+    }
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard !selecting, renaming == nil, sections.indices.contains(row), sections[row] != nil,
+              case .session(let s) = rows[row] else { return nil }
+        let item = NSPasteboardItem()
+        item.setString(s.id, forType: Self.dragType)
+        return item
+    }
+
+    private func dragSource(_ info: NSDraggingInfo) -> Int? {
+        guard let id = info.draggingPasteboard.string(forType: Self.dragType) else { return nil }
+        return rows.firstIndex { if case .session(let s) = $0 { return s.id == id } else { return false } }
+    }
+
+    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
+                   proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
+        guard op == .above, let src = dragSource(info), SidebarOrder.gap(from: src, to: row, sections: sections) != nil else { return [] }
+        return .move
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        guard let src = dragSource(info), let gap = SidebarOrder.gap(from: src, to: row, sections: sections),
+              case .session(let moved) = rows[src], let sec = sections[src] else { return false }
+        let ids = rows.indices.compactMap { i -> String? in
+            if sections[i] == sec, case .session(let s) = rows[i] { return s.id } else { return nil }
+        }
+        manualOrder = SidebarOrder.save(section: SidebarOrder.move(moved.id, toGap: gap, in: ids), into: manualOrder)
+        SidebarOrder.store(manualOrder)
+        reload()
+        return true
     }
 
     func select(_ p: Page) {
@@ -683,13 +754,27 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             } else {
                 let d = StatusDot(); d.state = s.sessionState; dot = d
             }
-            let name = label(s.name, .body, weight: .medium)
+            let name: NSTextField = renaming?.sessionId == s.id ? renaming! : label(pendingNames[s.id] ?? s.name, .body, weight: .medium)
             let time = label(s.sessionState == .needs ? "Needs you" : ago(s.activity), .caption, color: s.sessionState == .needs ? Theme.red : .tertiaryLabelColor)
             time.setContentCompressionResistancePriority(.required, for: .horizontal)
             v.addSubview(dot); v.addSubview(name); v.addSubview(time)
-            var cons = [
+            var lead: NSView = dot
+            var cons: [NSLayoutConstraint] = []
+            if pinned.contains(s.id) {
+                let pin = NSImageView(image: NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "Pinned")!)
+                pin.symbolConfiguration = .init(pointSize: 9, weight: .regular)
+                pin.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(0.8)
+                pin.toolTip = "Pinned: stays on top and is not closed by Close Other / Below / Above"
+                pin.setAccessibilityIdentifier("sidebar.pinned.\(s.name)")
+                pin.translatesAutoresizingMaskIntoConstraints = false
+                v.addSubview(pin)
+                cons += [pin.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: selecting ? 6 : 8),
+                         pin.centerYAnchor.constraint(equalTo: name.centerYAnchor)]
+                lead = pin
+            }
+            cons += [
                 dot.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: selecting ? 6 : 10),
-                name.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: selecting ? 6 : 10),
+                name.leadingAnchor.constraint(equalTo: lead.trailingAnchor, constant: lead === dot ? (selecting ? 6 : 10) : 4),
                 time.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -8),
                 time.firstBaselineAnchor.constraint(equalTo: name.firstBaselineAnchor),
             ]
@@ -840,7 +925,52 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         return rv
     }
 
+    @objc private func rowDoubleClicked() {
+        let row = table.clickedRow
+        guard !selecting, row >= 0, row < rows.count, case .session(let s) = rows[row] else { return }
+        DispatchQueue.main.async { [weak self] in self?.beginRename(s) }
+    }
+
+    func beginRename(_ s: Session) {
+        guard InlineRename.allowed(s), renaming == nil, isViewLoaded else { return }
+        let field = InlineRenameField(s)
+        field.stringValue = pendingNames[s.id] ?? s.name
+        field.delegate = self
+        reload()
+        renaming = field
+        reloadWaiting = false
+        if let row = rows.firstIndex(where: { if case .session(let x) = $0 { return x.id == s.id } else { return false } }) {
+            suppress = true
+            table.reloadData(forRowIndexes: [row], columnIndexes: [0])
+            _ = table.view(atColumn: 0, row: row, makeIfNecessary: true)
+            select(selectedPage)
+            suppress = false
+        }
+        guard field.window != nil else { renaming = nil; return }
+        field.window?.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+    }
+
+    private func endRename(commit: Bool) {
+        guard let field = renaming else { return }
+        renaming = nil
+        let draft = field.currentEditor()?.string ?? field.stringValue
+        field.delegate = nil
+        if commit, let s = Backend.shared.sessions.first(where: { $0.id == field.sessionId }),
+           let name = InlineRename.nameToCommit(draft: draft, current: pendingNames[s.id] ?? s.name) {
+            pendingNames[s.id] = SessionMenu.keptName(name)
+            InlineRename.send(s, name) { [weak self] in
+                self?.pendingNames[s.id] = nil
+                self?.reload()
+            }
+        }
+        if view.window?.firstResponder === field.currentEditor() { view.window?.makeFirstResponder(table) }
+        reloadWaiting = false
+        reload()
+    }
+
     @objc private func rowClicked() {
+        if renaming != nil { return }
         let row = table.clickedRow
         guard row >= 0, row < rows.count, case .session(let s) = rows[row] else { return }
         if selecting {
@@ -858,6 +988,22 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
         case .session(let s): selectedPage = .session(s.id); onSelect?(.session(s.id))
         case .header, .device, .join, .confirm: break
         }
+    }
+}
+
+extension SidebarViewController: NSTextFieldDelegate {
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === renaming, !textView.hasMarkedText() else { return false }
+        switch InlineRename.action(for: commandSelector) {
+        case .commit: endRename(commit: true); return true
+        case .cancel: endRename(commit: false); return true
+        case .passThrough: return false
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? InlineRenameField, field === renaming else { return }
+        endRename(commit: true)
     }
 }
 
@@ -882,8 +1028,47 @@ extension SidebarViewController: NSMenuDelegate {
         }
         guard row >= 0, case .session(let s) = rows[row] else { return }
         let m = SessionMenu.make(for: s, open: { [weak self] in self?.onSelect?(.session(s.id)) },
-                                 rename: { SessionMenu.askRename(s) })
+                                 rename: { [weak self] in DispatchQueue.main.async { self?.beginRename(s) } })
         for item in m.items { m.removeItem(item); menu.addItem(item) }
+        addGroupItems(menu, s, row: row)
+    }
+
+    private func addGroupItems(_ menu: NSMenu, _ s: Session, row: Int) {
+        let kinds: [SidebarMenu.Kind] = rows.map { if case .session(let x) = $0 { return .session(x.id) } else { return .other } }
+        let ids = SidebarMenu.group(at: row, kinds: kinds)
+        if sections.indices.contains(row), sections[row] != nil {
+            menu.addItem(.separator())
+            for (title, move) in [("Move to Top", SidebarMenu.Move.top), ("Move Up", .up), ("Move Down", .down)] {
+                let next = SidebarMenu.moved(s.id, move, in: ids)
+                menu.addItem(SidebarMenu.item(title, enabled: next != nil) { [weak self] in
+                    guard let self, let next else { return }
+                    self.manualOrder = SidebarOrder.save(section: next, into: self.manualOrder)
+                    SidebarOrder.store(self.manualOrder)
+                    self.reload()
+                })
+            }
+        }
+        guard !s.isPending else { return }
+        let isPinned = pinned.contains(s.id)
+        menu.addItem(.separator())
+        menu.addItem(SidebarMenu.item(isPinned ? "Unpin Session" : "Pin Session") { [weak self] in
+            guard let self else { return }
+            self.pinned = SidebarPins.toggled(s.id, in: self.pinned)
+            SidebarPins.store(self.pinned)
+            self.reload()
+        })
+        let n = SidebarMenu.neighbours(of: s.id, in: ids)
+        let byId = Dictionary(Backend.shared.sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        menu.addItem(.separator())
+        for (title, list) in [("Close Other Sessions", n.others), ("Close Sessions Below", n.below), ("Close Sessions Above", n.above)] {
+            let targets = SidebarPins.closable(list, pinned: pinned).compactMap { byId[$0] }.filter { !$0.isOffline || $0.isPending }
+            menu.addItem(SidebarMenu.item(title, enabled: !targets.isEmpty) { _ = Closing.request(targets, many: true) })
+        }
+        menu.addItem(.separator())
+        menu.addItem(SidebarMenu.item("Copy Session ID") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(s.id, forType: .string)
+        })
     }
 }
 

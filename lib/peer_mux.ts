@@ -170,13 +170,40 @@ export const fromOwnComputer = (o: { viaRemote: boolean; header: unknown; secret
 export const localPage = (o: { viaRemote: boolean; fromThisMac: boolean; headersOk: boolean }): boolean =>
   !o.viaRemote && o.fromThisMac && o.headersOk;
 
-export const changesAllowed = (o: {
-  viaRemote: boolean;
-  fromThisMac: boolean;
-  headersOk: boolean;
-  header: unknown;
-  secret: string;
-}): boolean => localPage(o) || fromOwnComputer(o);
+export const changesAllowed = (o: { viaRemote: boolean; fromThisMac: boolean; headersOk: boolean }): boolean =>
+  o.viaRemote || localPage(o);
+
+export function remoteRead(o: {
+  gated: boolean;
+  fromOwnComputer: boolean;
+  changesOk: boolean;
+}): 'loop' | 'refuse' | 'forward' {
+  if (o.fromOwnComputer) return 'loop';
+  if (o.gated && !o.changesOk) return 'refuse';
+  return 'forward';
+}
+
+export const onlyFolder = (o: { viaRemote: boolean; fromOwnComputer: boolean; scope: string | null }): boolean =>
+  (o.viaRemote && !o.fromOwnComputer) || o.scope === 'folder';
+
+export const forwardScope = (o: { viaRemote: boolean }): 'folder' | null => (o.viaRemote ? 'folder' : null);
+
+export function scopedReply(status: number, body: Buffer): boolean {
+  if (status !== 200) return true;
+  try {
+    const v: unknown = JSON.parse(body.toString());
+    return typeof v === 'object' && v !== null && (v as { onlyFolder?: unknown }).onlyFolder === true;
+  } catch {
+    return false;
+  }
+}
+
+export function markScoped(v: object, onlyFolder: boolean): object {
+  if (!onlyFolder) return v;
+  const rest: Record<string, unknown> = { ...v };
+  delete rest['root'];
+  return { ...rest, onlyFolder: true };
+}
 
 export function remoteUpgrade(o: {
   pathname: string;

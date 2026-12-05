@@ -33,6 +33,8 @@ const slugOf = (folder: string): string => {
   } catch {}
   return real.replaceAll(/[^A-Za-z0-9]/g, '-');
 };
+const newestTranscript = (folder: string, sid: string): string =>
+  newestSid(path.join(projectsDir(), slugOf(folder)), sid);
 const transcriptPath = (folder: string, sid: string): string =>
   path.join(projectsDir(), slugOf(folder), sid + '.jsonl');
 
@@ -43,7 +45,7 @@ interface TranscriptLine {
   aiTitle?: string;
   lastPrompt?: string;
   timestamp?: string;
-  message?: { content?: string | ({ type?: string; text?: string } | null)[] };
+  message?: { model?: string; content?: string | ({ type?: string; text?: string } | null)[] };
 }
 function messageText(content: NonNullable<TranscriptLine['message']>['content']): unknown {
   if (Array.isArray(content))
@@ -74,8 +76,9 @@ function transcriptInfo(folder: string, sid: string): SessionInfo | null {
   let prompt = '';
   let title = '';
   let lastMsg = 0;
+  let model = '';
   const lines = buf.toString('utf8').split('\n');
-  for (let i = lines.length - 1; i >= 0 && (!reply || !prompt || !title); i--) {
+  for (let i = lines.length - 1; i >= 0 && (!reply || !prompt || !title || !model); i--) {
     let j: TranscriptLine;
     try {
       j = JSON.parse(lines[i] ?? '') as TranscriptLine;
@@ -90,13 +93,22 @@ function transcriptInfo(folder: string, sid: string): SessionInfo | null {
       lastMsg = Date.parse(j.timestamp) || 0;
     const m = j.message;
     if (!m) continue;
+    if (!model && j.type === 'assistant' && ne(m.model) && m.model !== '<synthetic>') model = m.model;
     const raw = messageText(m.content);
     if (typeof raw !== 'string' || !raw.trim()) continue;
     const text = raw.replaceAll(/\s+/g, ' ').trim();
     if (!reply && j.type === 'assistant') reply = text.slice(0, 300);
     if (!prompt && j.type === 'user' && !/^<|^\[Request interrupted/.test(text)) prompt = text.slice(0, 200);
   }
-  const v = { reply, prompt, title, mtime: st.mtimeMs, lastMsg, final: Asks.finalText(lines) };
+  const v = {
+    reply,
+    prompt,
+    title,
+    mtime: st.mtimeMs,
+    lastMsg,
+    final: Asks.finalText(lines),
+    ...(model ? { model } : {}),
+  };
   tailCache.set(file, { mtime: st.mtimeMs, v });
   return v;
 }
@@ -229,11 +241,22 @@ export const claude: AgentProvider = {
   short: 'Claude',
   bin: 'claude',
   sessionEnv: 'CLAUDE_CODE_SESSION_ID',
-  can: { resume: true, images: true, commands: true, asks: true, transcript: true, migrate: true, folderTrust: true },
+  can: {
+    resume: true,
+    images: true,
+    commands: true,
+    asks: true,
+    transcript: true,
+    migrate: true,
+    folderTrust: true,
+    fork: true,
+  },
   input: {
     clearKey: 'C-u',
     clearAlways: true,
+    clearUntilEmpty: false,
     pasteOver: Paste.PASTE_OVER,
+    pastedCount: 'newlines',
     exitCommand: '/exit',
     settleMs: 0,
     menuGuardMs: 0,
@@ -253,7 +276,7 @@ export const claude: AgentProvider = {
       line && project ? createHash('sha256').update(JSON.stringify(project)).digest('hex').slice(0, 12) : '';
     const extra = claudeArgs(c.brain, c.inst, hooks, line, variant);
     return {
-      command: (c.sid ? `claude --resume ${c.sid}` : 'claude') + extra,
+      command: (c.sid ? `claude --resume ${c.sid}${c.fork === true ? ' --fork-session' : ''}` : 'claude') + extra,
       gate: hooks !== null,
       markStarted: false,
     };
@@ -276,6 +299,7 @@ export const claude: AgentProvider = {
   },
   recordsDir: '~/.claude/projects',
   history,
+  newestSid: newestTranscript,
   ownQueue: (sid, folder) => (isUuid(sid) ? claudeQueue(readTail(transcriptPath(folder, sid), 512 * 1024)) : 0),
   recentFolders,
   outside: (o) => {

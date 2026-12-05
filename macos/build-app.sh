@@ -51,6 +51,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSDesktopFolderUsageDescription</key><string>Your Claude sessions in Thoth work in the folders you choose. Allow this so sessions in your Desktop folder can read and change their files.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>Your Claude sessions in Thoth work in the folders you choose. Allow this so sessions in your Documents folder can read and change their files.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>Your Claude sessions in Thoth work in the folders you choose. Allow this so sessions in your Downloads folder can read and change their files.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Thoth uses the microphone so you can dictate a message. The recording is sent to the speech server you set in Settings.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Thoth lets your other devices reach this Mac on the same Wi-Fi (only when you turn on remote access).</string>
   <key>CCPanelRepo</key><string>$( [ -z "$BUNDLE" ] && printf '%s' "$REPO" )</string>
   <key>CCPanelSource</key><string>${SOURCE#-}</string>

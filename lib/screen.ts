@@ -4,6 +4,8 @@ export const ANSI = new RegExp(String.raw`${ESC}\[[\d;?]*[A-Za-z]`, 'g');
 export interface MenuOption {
   n: number;
   label: string;
+  description?: string;
+  checked?: boolean;
 }
 
 export interface ScreenState {
@@ -14,9 +16,16 @@ export interface ScreenState {
   question: string;
   live: string;
   background: boolean;
+  multi: boolean;
+  onSubmit: boolean;
 }
 
 const at0 = (lines: readonly string[], i: number): string => lines[i] ?? '';
+const joinWrapped = (x: string, y: string): string =>
+  /\P{ASCII}$/u.test(x) || /^\P{ASCII}/u.test(y) ? x + y : `${x} ${y}`;
+const BOX = /^\[(.)\]\s+/u;
+const SUBMIT_CURSOR = /^[\s│]*❯\s+Submit\s*$/;
+const TAB_ROW = /^←\s.*\bSubmit\s+→$/;
 
 const WIDE =
   /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u;
@@ -82,8 +91,9 @@ export function parseScreen(text: string): ScreenState {
   let start = -1;
   let numbered = false;
   let described = false;
+  let onSubmit = false;
   for (let i = menu.length - 1; i >= 0; i--) {
-    if (/^[\s│]*❯ \S/.test(at0(menu, i))) {
+    if (/^[\s│]*❯ \S/.test(at0(menu, i)) || SUBMIT_CURSOR.test(at0(menu, i))) {
       at = i;
       break;
     }
@@ -123,11 +133,22 @@ export function parseScreen(text: string): ScreenState {
       const line = at0(menu, i);
       const prev = options.at(-1);
       if (isRule(line)) continue;
+      if (i === at && SUBMIT_CURSOR.test(line)) {
+        onSubmit = true;
+        labelEnd = '';
+        continue;
+      }
       if (isOpt(line)) {
         const text = clean(line.slice(col + 2));
         if (!text.startsWith(`${String(options.length + 1)}. `)) numbered = false;
-        const head = text.replace(/^\d+\.\s+/, '');
-        options.push({ n: options.length + 1, label: head });
+        const numberless = text.replace(/^\d+\.\s+/, '');
+        const box = BOX.exec(numberless);
+        const head = box ? numberless.slice(box[0].length) : numberless;
+        options.push(
+          box
+            ? { n: options.length + 1, label: head, checked: box[1] !== ' ' }
+            : { n: options.length + 1, label: head },
+        );
         heads.push(head);
         labelEnd = line;
         if (i === at) selected = options.length;
@@ -137,14 +158,16 @@ export function parseScreen(text: string): ScreenState {
       } else {
         labelEnd = '';
         described = true;
+        const words = clean(line);
+        const submitRow = words === 'Submit' && options.some((o) => o.checked !== undefined);
+        if (prev && !submitRow)
+          prev.description = prev.description === undefined ? words : joinWrapped(prev.description, words);
       }
     }
     let q0 = a - 1;
     while (q0 >= 0 && !at0(menu, q0).trim()) q0--;
     const boxed: string[] = [];
     for (let i = q0; i >= 0 && /^\s*│/.test(at0(menu, i)); i--) boxed.unshift(clean(at0(menu, i)));
-    const joinWrapped = (x: string, y: string): string =>
-      /\P{ASCII}$/u.test(x) || /^\P{ASCII}/u.test(y) ? x + y : `${x} ${y}`;
     if (options.length >= 2 && boxed.length > 0) {
       question = boxed.reduce(joinWrapped);
       for (const [i, o] of options.entries()) o.label = heads[i] ?? o.label;
@@ -167,6 +190,8 @@ export function parseScreen(text: string): ScreenState {
   const ruleAbove = start >= 0 && menu.slice(Math.max(0, start - 4), start).some((l) => /^\s*─{10,}\s*$/.test(l));
   const below = menu.slice(end + 1);
   let hinted = numbered && ruleAbove && !below.some((l) => /^[\s│─]*❯/.test(l) || /^[⏺●]/.test(l.trim()));
+  if (!hinted && numbered && start >= 0)
+    hinted = menu.slice(Math.max(0, start - 12), start).some((l) => TAB_ROW.test(l.trim()));
   if (!hinted && options.length > 0) {
     for (let i = at + 1; i < Math.min(menu.length, end + 6); i++) {
       if (/Esc to cancel|Enter to confirm|Enter to select|to navigate/i.test(at0(menu, i))) {
@@ -176,7 +201,8 @@ export function parseScreen(text: string): ScreenState {
     }
   }
   const aboveInput = at >= 0 && menu.slice(at + 1).some((l) => /^[\s│]*❯\u00A0/.test(l));
-  const validMenu = options.length >= 2 && selected > 0 && hinted && !aboveInput;
+  const multi = options.some((o) => o.checked !== undefined);
+  const validMenu = options.length >= 2 && (selected > 0 || (onSubmit && multi)) && hinted && !aboveInput;
 
   let zone = tail;
   const boxAt = tail.findLastIndex((l) => /^[\s│]*❯\u00A0/.test(l));
@@ -238,12 +264,21 @@ export function parseScreen(text: string): ScreenState {
   return {
     state,
     last,
-    options: validMenu ? options.map(({ n, label }) => ({ n, label })) : [],
+    options: validMenu ? options.map(menuOption) : [],
     selected,
     question: state === 'needs' ? question : '',
     live: state === 'working' ? live : '',
     background,
+    multi: validMenu && multi,
+    onSubmit: validMenu && onSubmit,
   };
+}
+
+function menuOption(o: MenuOption): MenuOption {
+  const out: MenuOption = { n: o.n, label: o.label };
+  if (o.description !== undefined && o.description !== '') out.description = o.description;
+  if (o.checked !== undefined) out.checked = o.checked;
+  return out;
 }
 
 export function inputBoxText(screen: string): string {

@@ -396,6 +396,25 @@ function ompCheck(o: string, env: NodeJS.ProcessEnv): Check {
   };
 }
 
+function agyCheck(o: string, env: NodeJS.ProcessEnv): Check {
+  const agy = which('agy', env);
+  const cause = ne(agy)
+    ? ''
+    : 'Antigravity is not installed. The panel works without it; you need it only to start Antigravity sessions.';
+  const fix = ne(agy)
+    ? ''
+    : `Install it, then run agy once and sign in with Google:   ${
+        o === 'macos'
+          ? 'brew install --cask antigravity-cli'
+          : 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+      }`;
+  const actions: { actions?: Action[] } =
+    o === 'macos' && !ne(agy)
+      ? { actions: [{ id: 'install-agy', label: 'Install Antigravity', note: 'opens Terminal with the command' }] }
+      : {};
+  return { id: 'agy', title: 'Antigravity (optional)', optional: true, ok: ne(agy), cause, fix, ...actions };
+}
+
 function firewallCheck(blocked: boolean): Check {
   return {
     id: 'firewall',
@@ -487,6 +506,7 @@ export function checks({
   });
   out.push(codexCheck(o, env));
   out.push(ompCheck(o, env));
+  out.push(agyCheck(o, env));
   if (o === 'windows') out.push(...winRows.filter((r) => r.id === 'python3'));
   else {
     const py = ne(which('python3', env));

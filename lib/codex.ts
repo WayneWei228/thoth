@@ -222,6 +222,8 @@ export function parseScreen(text: string | null | undefined): ScreenState {
     question,
     live: state === 'working' ? live : '',
     background: false,
+    multi: false,
+    onSubmit: false,
   };
 }
 
