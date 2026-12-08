@@ -3007,6 +3007,11 @@ function settingsAction(a: SettingsAction, text = ''): void {
     case 'setup.open':
       go('setup');
       break;
+    case 'brain.copy':
+      void copyText(settingsState.view?.brain.address ?? '').then((ok) => {
+        toast(ok ? 'Copied' : 'Copy did not work');
+      });
+      break;
     case 'brain.join':
       apiQuiet('setupCloudConnect', { link: text })
         .then(() => {

@@ -443,6 +443,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
             .nav(.home, "New Request", "square.and.pencil"),
             .nav(.sessions, "All Sessions", "square.grid.2x2"),
             .nav(.everywhere, "All Devices", "desktopcomputer"),
+            .nav(.setup, "Setup", "link"),
         ]
         let joins = Backend.shared.joins
         deciding.formIntersection(joins.map(\.id))
@@ -1024,7 +1025,8 @@ func navID(_ p: Page) -> String {
     case .home: return "nav.home"
     case .sessions: return "nav.sessions"
     case .everywhere: return "nav.everywhere"
-    case .settings, .setup: return "nav.settings"
+    case .settings: return "nav.settings"
+    case .setup: return "nav.setup"
     case .session(let id): return "nav.session.\(id)"
     }
 }
@@ -1038,7 +1040,8 @@ enum LastPage {
         case .home: v = ["page": "home"]
         case .sessions: v = ["page": "sessions"]
         case .everywhere: v = ["page": "everywhere"]
-        case .settings, .setup: v = ["page": "settings"]
+        case .settings: v = ["page": "settings"]
+        case .setup: v = ["page": "setup"]
         case .session(let id):
             let known = Backend.shared.session(id)?.sid ?? ""
             v = ["page": "session", "id": id, "sid": !known.isEmpty ? known : (saved["id"] == id ? saved["sid"] ?? "" : "")]
@@ -1054,6 +1057,7 @@ enum LastPage {
         case "sessions": return .sessions
         case "everywhere": return .everywhere
         case "settings": return .settings
+        case "setup": return .setup
         case "session": if let id = v["id"], id.hasPrefix("@") { return .session(id) }
         default: break
         }

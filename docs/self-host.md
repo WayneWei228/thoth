@@ -57,14 +57,15 @@ sudo brain-server first-device
 ```
 
 `brain-server first-device` prints a one-time **first-device link** `ccbrain://<server>/#code=…`. It
-works once, for 15 minutes, and only while the brain has no computer. In Thoth: **Setup > Your brain >
-My cloud brain > The brain is already installed? Paste a first-device link** (or in a terminal:
-`thoth setup --connect '<link>'`).
+works once, for 15 minutes, and only while the brain has no computer. In Thoth's setup page, paste it in
+**Join my brain** (or in a terminal: `thoth setup --connect '<link>'`).
 
 ## More computers
 
-Every other computer asks to join, and you approve it in Thoth on any computer that has joined
-already (every joined computer is equal), or you make a one-time code there.
+Every other computer asks to join: on its first start, Thoth shows **Join my brain** with one field for
+the brain address (a joined computer shows it in Setup, with Copy Address). The new computer then shows
+6 digits, and you approve it in Thoth on any computer that has joined already, if that one shows the
+same digits (every joined computer is equal). Or you make a one-time code there (Add Computer).
 
 ## What the installer sets up
 

@@ -21,7 +21,7 @@ struct SettingsInfo: Decodable, Equatable {
     }
     struct Speech: Decodable, Equatable { let title: String; let detail: String; let actions: [Action] }
     struct Computer: Decodable, Equatable { let name: String; let os: String; let detail: String; let on: Bool }
-    struct Line: Decodable, Equatable { let title: String; let detail: String }
+    struct Line: Decodable, Equatable { let title: String; let detail: String; var address: String? = nil }
     struct Recovery: Decodable, Equatable {
         let state: String
         let title: String
@@ -42,6 +42,7 @@ struct SettingsInfo: Decodable, Equatable {
     var agents: [AgentLine]? = nil
     var agentsNote: String? = nil
     var speech: Speech? = nil
+    var setup: SetupInfo? = nil
     struct AgentLine: Decodable, Equatable {
         let title: String
         let detail: String
@@ -275,6 +276,7 @@ final class SettingsViewController: NSViewController {
         switch a.id {
         case "computer.add": b.setAccessibilityIdentifier("settings.computer.add")
         case "setup.open": b.setAccessibilityIdentifier("settings.setup.open")
+        case "brain.copy": b.setAccessibilityIdentifier("settings.brain.copy")
         case "speech.set": b.setAccessibilityIdentifier("settings.speech.set")
         case "speech.clear": b.setAccessibilityIdentifier("settings.speech.clear")
         case "recovery.make": b.setAccessibilityIdentifier("settings.recovery.make")
@@ -497,7 +499,10 @@ final class SettingsViewController: NSViewController {
         case "computer.add":
             let names = info?.computers.map(\.name) ?? []
             presentAsSheet(AddDeviceController(taken: names) { [weak self] in self?.info = nil; self?.fetch() })
-        case "setup.open": AppDelegate.shared.window.show(.setup)
+        case "setup.open":
+            AppDelegate.shared.window.show(.setup)
+            AppDelegate.shared.window.setupPage.openBrainSetup()
+        case "brain.copy": if let a = info?.brain.address { copy(a) }
         case "brain.join":
             Backend.shared.send("setupCloudConnect", ["link": text], fail: fail) { r in
                 after(r)
@@ -568,46 +573,6 @@ final class SettingsViewController: NSViewController {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)") {
             NSWorkspace.shared.open(url)
         }
-    }
-}
-
-final class SetupPageController: NSViewController {
-    private let host = SetupWebHost()
-    private let problem = label("", .body, color: .secondaryLabelColor, lines: 0)
-
-    override func loadView() {
-        let root = NSView()
-        let back = ActionButton("Settings", symbol: "chevron.left") { AppDelegate.shared.window.show(.settings) }
-        back.setAccessibilityIdentifier("setupPage.back")
-        let web = host.web
-        web.translatesAutoresizingMaskIntoConstraints = false
-        problem.isHidden = true
-        [back, web, problem].forEach { root.addSubview($0) }
-        NSLayoutConstraint.activate([
-            back.topAnchor.constraint(equalTo: root.topAnchor, constant: 40),
-            back.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            web.topAnchor.constraint(equalTo: back.bottomAnchor, constant: 8),
-            web.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            web.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            web.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            problem.topAnchor.constraint(equalTo: back.bottomAnchor, constant: 16),
-            problem.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 32),
-            problem.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -32),
-        ])
-        host.onDone = { AppDelegate.shared.window.show(.settings) }
-        host.onFail = { [weak self] error in
-            self?.problem.stringValue = "The setup page did not load: \(error.localizedDescription)"
-            self?.problem.isHidden = false
-            self?.host.web.isHidden = true
-        }
-        view = root
-    }
-
-    func load() {
-        _ = view
-        problem.isHidden = true
-        host.web.isHidden = false
-        host.load()
     }
 }
 

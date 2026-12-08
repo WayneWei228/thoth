@@ -251,6 +251,7 @@ export const ACTIONS = new Set([
   'send',
   'queue',
   'unqueue',
+  'sendNow',
   'choose',
   'toggle',
   'submitAnswers',

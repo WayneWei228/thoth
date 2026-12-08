@@ -98,7 +98,8 @@ import * as Setup from './lib/setup.ts';
 import * as SetupFix from './lib/setup_fix.ts';
 import * as SetupOutside from './lib/setup_outside.ts';
 import * as SetupPrompt from './lib/setup_prompt.ts';
-import { joinState } from './lib/thoth_setup.ts';
+import * as ThothSetup from './lib/thoth_setup.ts';
+import * as SetupJoin from './lib/setup_join.ts';
 import * as Thumb from './lib/thumb.ts';
 import * as Tidy from './lib/tidy.ts';
 import * as Trust from './lib/trust.ts';
@@ -1413,7 +1414,7 @@ async function flushPending(): Promise<void> {
         continue;
       }
       const q = queue[0];
-      if (!HookState.takesInput(s) || !q) continue;
+      if (!q || !Queue.mayFlush(HookState.takesInput(s), s.state, q)) continue;
       if (Asks.holdsDraft(s) && !Paste.stillInBox(s.waits?.text ?? '', q.text)) continue;
       if (startGate.waiting(id)) continue;
       const prov = Agents.provider(s.agent);
@@ -1429,7 +1430,7 @@ async function flushPending(): Promise<void> {
       }
       typingInto.add(id);
       q.typing = true;
-      const result = await typeMessage(id, q.text, s.agent, () => {
+      const result = await typeMessage(id, q, s.agent, () => {
         q.typed = true;
       }).finally(() => {
         typingInto.delete(id);
@@ -1490,12 +1491,13 @@ async function screenState(id: string, agent: unknown): Promise<string> {
 }
 async function typeMessage(
   id: string,
-  text: string,
+  q: Queue.Queued,
   agent: Agent = '',
   onTyped?: () => void,
 ): Promise<'sent' | 'menu' | 'stuck'> {
+  const { text } = q;
   const { parse, box: boxText } = screenOf(agent);
-  if ((await screenState(id, agent)) !== 'idle') return 'menu';
+  if (!Queue.typable(await screenState(id, agent), q)) return 'menu';
   const prov = Agents.provider(agent);
   if (prov.input.clearAlways || boxText((await tmux(['capture-pane', '-p', '-J', '-t', id])) ?? '')) {
     await Paste.clearBox(
@@ -2708,13 +2710,72 @@ async function setupView(s = setupState()): Promise<object> {
     cloud,
     create: createView(),
     asking: loc ? null : waitingJoin(),
+    joinNotice: loc ? '' : joinNotice,
     confirmBlock: confirmBlock(),
   };
 }
-function waitingJoin(): { hub: string; device: string; digits: string } | null {
-  const j = joinState(INST.home, AGENT_DEVICE_FILE);
-  return j.state === 'pending' ? { hub: j.hub, device: j.device, digits: j.digits ?? '' } : null;
+function waitingJoin(): { hub: string; device: string; digits: string; since: number } | null {
+  const j = ThothSetup.joinState(INST.home, AGENT_DEVICE_FILE);
+  if (j.state !== 'pending') return null;
+  return {
+    hub: j.hub,
+    device: j.device,
+    digits: j.digits ?? '',
+    since: SetupJoin.askedAt(ThothSetup.deviceFile(INST.home)),
+  };
 }
+let joinNotice = '';
+const asker = new SetupJoin.Asker<SetupJoin.Step>(async (hub) => {
+  const agent = ThothSetup.agentRunner(ROOT, INST.home);
+  const deps: ThothSetup.Deps = {
+    home: INST.home,
+    agentFile: AGENT_DEVICE_FILE,
+    health: ThothSetup.health,
+    agent,
+    refused: ThothSetup.refused,
+    fromPage: true,
+  };
+  const r = await SetupJoin.step(hub, {
+    setup: (h) => ThothSetup.setup({ join: '', hub: h, name: '', wait: 0, connect: '' }, deps),
+    wait: () => agent(['wait'], { CC_DEVICE_WAIT_SECS: '0.1', CC_DEVICE_POLL_SECS: '0.1' }),
+    state: () => ThothSetup.joinState(INST.home, AGENT_DEVICE_FILE),
+    clear: () => {
+      fs.rmSync(ThothSetup.deviceFile(INST.home), { force: true });
+    },
+    joined: (h) => {
+      joinedCloud(new URL(h).host);
+    },
+  });
+  joinNotice = SetupJoin.noticeOf(r);
+  return r;
+});
+function joinedCloud(host: string): void {
+  joinNotice = '';
+  const s = setupState();
+  Setup.setCloud(s, host);
+  delete s['cloudSelfError'];
+  Setup.save(INST.home, s);
+  ensureBrainEvents();
+  syncDeviceListener();
+  void pushSelf();
+}
+function joinDeps(): SetupJoin.JoinDeps {
+  return {
+    leftHub,
+    joinedHub: () => {
+      const c = cloudDevice();
+      return c ? (c.hub ?? '') : null;
+    },
+    waiting: () => waitingJoin() !== null,
+    connect: async (link) => await actions['setupCloudConnect']?.({ link }),
+    ask: (hub) => asker.ask(hub),
+    view: () => setupView(),
+    fail: (message) => fail(message),
+  };
+}
+setInterval(() => {
+  if (waitingJoin() && !cloudDevice()) void asker.ask('').catch(() => undefined);
+}, 10_000).unref();
 async function cloudSetupView(
   s: SetupState,
   hub: string,
@@ -3009,6 +3070,9 @@ function setupChange(fn: (s: SetupState, b: Body) => void): (body: Body) => Prom
 }
 
 const LOCAL_ONLY = new Set([
+  'setupJoin',
+  'setupJoinCheck',
+  'setupJoinCancel',
   'setupCreateBrain',
   'setupCreateBrainCheck',
   'setupCreateBrainCancel',
@@ -3338,13 +3402,31 @@ const actions: Record<string, Action> = {
       joined = Devices.connectError(Devices.errorKind(errCode(e)), r.ok.host);
     }
     if (joined) throw fail(joined.error ?? '', 400, joined);
-    Setup.setCloud(s, r.ok.host);
-    delete s['cloudSelfError'];
-    Setup.save(INST.home, s);
-    ensureBrainEvents();
-    syncDeviceListener();
-    void pushSelf();
-    return setupView(s);
+    joinedCloud(r.ok.host);
+    return setupView();
+  },
+  async setupJoin({ text }) {
+    return await SetupJoin.join(text, joinDeps());
+  },
+  async setupJoinCheck() {
+    return await SetupJoin.check(joinDeps());
+  },
+  async setupJoinCancel() {
+    return await SetupJoin.cancel({
+      waiting: () => waitingJoin() !== null,
+      joinedHub: () => joinDeps().joinedHub(),
+      alone: (job) => asker.alone(job),
+      withdraw: async () => {
+        const hub = waitingJoin()?.hub ?? '';
+        const r = await ThothSetup.agentRunner(ROOT, INST.home)(['withdraw'], {});
+        return SetupJoin.withdrawNotice(r.code, hub);
+      },
+      clear: (notice) => {
+        fs.rmSync(ThothSetup.deviceFile(INST.home), { force: true });
+        joinNotice = notice;
+      },
+      view: () => setupView(),
+    });
   },
   async setupCreateBrain({ address }) {
     const joined = cloudDevice();
@@ -3786,6 +3868,13 @@ const actions: Record<string, Action> = {
     const files = Attachments.attachmentPaths(attachments, { onlyIn: ATTACH_DIR });
     const qid = await deliver(asText(id), text, null, { sent: asText(textIn), files });
     return { qid };
+  },
+  sendNow({ id: idIn, qid }) {
+    const id = asText(idIn);
+    const q = Queue.sendNow(pending.get(id) ?? [], asText(qid), typingInto.has(id));
+    setRoute(q.routeId, { status: 'sending' });
+    void flushPending();
+    return {};
   },
   unqueue({ id: idIn, qid }) {
     const id = asText(idIn);
@@ -4261,6 +4350,7 @@ function guardFor(name: string, args: Record<string, unknown>): LocalAuth.Guard 
     const p = Setup.joinLink(args['link'], leftHub());
     return LocalAuth.guardOf(name, p ? { link: `ccbrain://${p.host}/#code=${p.code}` } : args);
   }
+  if (name === 'setupJoin') return SetupJoin.guard(args['text'], leftHub());
   if (name === 'leaveBrain') return { label: `leave the cloud brain at “${cloudDevice()?.hub ?? ''}”` };
   if (name === 'setupBrain' && cloudDevice())
     return { label: `disconnect this computer from the cloud brain at “${cloudDevice()?.hub ?? ''}”` };
@@ -5704,6 +5794,7 @@ function leftHub(): string {
   return asText(l?.['hub']);
 }
 function leaveLocally(host: string, why: 'left' | 'removed', removeAgent = false): void {
+  joinNotice = '';
   const token = deviceIdentity()?.token ?? '';
   Setup.forgetCloud(INST.home, removeAgent ? AGENT_DEVICE_FILE : undefined);
   const s = setupState();

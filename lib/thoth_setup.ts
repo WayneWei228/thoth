@@ -58,16 +58,24 @@ export function parseArgs(argv: readonly string[]): SetupOptions {
   return o;
 }
 
+export class HubError extends Error {
+  readonly plainHttp: boolean;
+  constructor(message: string, plainHttp: boolean) {
+    super(message);
+    this.plainHttp = plainHttp;
+  }
+}
+
 export function cloudHub(raw: string): string {
   let u: URL;
   try {
     u = new URL(raw);
   } catch {
-    throw new Error(`--hub: "${raw}" is not an address (like https://brain.example.com)`);
+    throw new HubError(`--hub: "${raw}" is not an address (like https://brain.example.com)`, false);
   }
   const local = ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
   if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local))
-    throw new Error(`--hub: the cloud brain needs https:// ("${raw}")`);
+    throw new HubError(`--hub: the cloud brain needs https:// ("${raw}")`, u.protocol === 'http:');
   return u.origin;
 }
 
@@ -81,6 +89,7 @@ export interface Deps {
   health: (hub: string) => Promise<{ ok: boolean; error?: string }>;
   agent: (args: string[], env: Record<string, string>) => Promise<AgentRun>;
   refused: (hub: string, token: string) => Promise<boolean>;
+  fromPage?: boolean;
 }
 
 export async function health(hub: string): Promise<{ ok: boolean; error?: string }> {
@@ -290,12 +299,12 @@ export async function setup(o: SetupOptions, d: Deps): Promise<SetupResult> {
     opts = { ...o, hub: o.hub || link.url, join: o.join || link.code, name: o.name || hostName() };
   } else if (!o.hub && joinState(d.home, d.agentFile).state === 'none')
     return fail('Not joined to a brain yet. Add --hub <https address of your cloud brain> (shown in Thoth).');
-  const steps = [markDone(d.home), await joinCloud(opts, d)];
-  const js = steps[1];
-  if (dropped.length > 0 && js)
-    js.message = `Removed ${dropped.join(' and ')}: the brain refuses its token (revoked or removed). ${js.message}`;
-  const j = steps[1];
-  if (link && (j?.status === 'done' || j?.status === 'unchanged')) {
+  const mark = d.fromPage === true ? [] : [markDone(d.home)];
+  const j = await joinCloud(opts, d);
+  const steps = [...mark, j];
+  if (dropped.length > 0)
+    j.message = `Removed ${dropped.join(' and ')}: the brain refuses its token (revoked or removed). ${j.message}`;
+  if (link && (j.status === 'done' || j.status === 'unchanged')) {
     const s = Setup.load(d.home);
     s.cloud = { host: hostOf(opts.hub), connectedAt: Date.now() };
     Setup.save(d.home, s);

@@ -2,6 +2,7 @@ import * as Agents from './agents/index.ts';
 import { describe, summary, type AgentReport } from './agents/report.ts';
 import { osLabel } from './join_requests.ts';
 import { CLOUD } from './setup.ts';
+import { setupPage, type Asking, type SetupPage } from './setup_page.ts';
 
 export interface SetupDevice {
   name: string;
@@ -30,6 +31,8 @@ export interface SetupCloud {
   recovery?: RecoveryState;
   recoveryCommand?: string;
   recoveryId?: string;
+  url?: string;
+  self?: { device?: string };
 }
 export interface SetupLike {
   devices?: SetupDevice[];
@@ -38,6 +41,8 @@ export interface SetupLike {
   local?: string;
   confirmBlock?: string;
   left?: Left | null;
+  asking?: Asking | null;
+  joinNotice?: string;
 }
 
 export interface Left {
@@ -71,6 +76,7 @@ export interface Computer {
 export interface Brain {
   title: string;
   detail: string;
+  address?: string;
 }
 export interface Recovery {
   state: RecoveryState;
@@ -98,6 +104,7 @@ export interface SettingsView {
   agents: AgentLine[];
   agentsNote: string;
   speech: Speech | null;
+  setup: SetupPage;
 }
 
 export interface AgentLine {
@@ -165,9 +172,11 @@ export function brain(s: SetupLike): Brain {
   if (s.brain === CLOUD) {
     const host = s.cloud?.host ?? 'your server';
     const err = s.cloud && !s.cloud.up ? (s.cloud.error ?? '') : '';
+    const address = setupPage(s).address;
     return {
       title: `Cloud brain at ${host}`,
       detail: err !== '' ? err : 'Always on; your computers connect to it from any network.',
+      ...(address === '' ? {} : { address }),
     };
   }
   const b = s.brain ?? '';
@@ -211,7 +220,9 @@ export function brainActions(s: SetupLike): Action[] {
       },
     ];
   if (b === '') return [{ id: 'setup.open', title: 'Choose the brain…' }];
-  const out: Action[] = [{ id: 'setup.open', title: 'Change the brain…' }];
+  const out: Action[] = [];
+  if (b === CLOUD && setupPage(s).address !== '') out.push({ id: 'brain.copy', title: 'Copy Address' });
+  out.push({ id: 'setup.open', title: 'Change the brain…' });
   if (b === CLOUD) {
     const host = s.cloud?.host ?? 'your server';
     const me = s.local !== undefined && s.local !== '' ? s.local : 'This computer';
@@ -328,6 +339,7 @@ export function settingsView(s: SetupLike, extra: SettingsExtra = {}): SettingsV
     agentsNote:
       'When the agent a request needs has reached its limit, Thoth starts the next one in this order (on this computer or another), with the first session as background.',
     speech: extra.speech === undefined || extra.speech === null ? null : speech(extra.speech.url),
+    setup: setupPage(s),
   };
 }
 

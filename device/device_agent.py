@@ -7,6 +7,7 @@ standard library and collector.py next to it.
 
   python3 device_agent.py join <brain-address> [code] [--name NAME] [--no-wait]   join once; keeps a token
   python3 device_agent.py wait                                         wait for Approve (after join --no-wait: exit 6)
+  python3 device_agent.py withdraw                                     ask the brain to drop this computer's waiting request
   python3 device_agent.py push                                         send new sessions (run on a schedule)
 
 A copied config (Migration Assistant, a restored backup): the device file remembers the machine id
@@ -181,6 +182,33 @@ def wait_approval():
     return 0
 
 
+def withdraw():
+    conf = load()
+    if not conf or conf.get("token") or not conf.get("pending_id"):
+        print("No join request waits on this computer.")
+        return 0
+    status, j = post(f"{conf['hub']}/api/join/{conf['pending_id']}/withdraw", {}, token=conf.get("poll_secret"),
+                     timeout=WITHDRAW_TIMEOUT)
+    if status == 200 and j.get("withdrawn"):
+        print("The brain dropped this computer's join request.")
+        return 0
+    if status == 200 and j.get("status") == "ignored":
+        print("The owner chose Ignore for this request; the brain keeps that.")
+        return 0
+    if status == 401:
+        print("The brain no longer knows this request.")
+        return 0
+    if status == 200:
+        print("The brain already let this computer join, so it keeps the computer. Remove it in All Devices.")
+        return 8
+    if status == 404:
+        print("This brain cannot drop a join request (it runs an older version). Choose Ignore for it on another computer.")
+        return 7
+    print(f"The brain did not answer ({j.get('error') or f'status {status}'}), so it may still list the request.")
+    return 1
+
+
+WITHDRAW_TIMEOUT = float(os.environ.get("CC_DEVICE_WITHDRAW_TIMEOUT") or 8)
 SCAN_EVERY = float(os.environ.get("CC_DEVICE_SCAN_EVERY") or 30 * 60)
 PROVE_TIMEOUT = float(os.environ.get("CC_DEVICE_PROVE_TIMEOUT") or 4)
 
@@ -472,6 +500,8 @@ def main(argv):
         return join(argv[1], rest[0] if rest else os.environ.get("CC_DEVICE_JOIN_CODE", ""), name, wait)
     if argv[:1] == ["wait"]:
         return wait_approval()
+    if argv[:1] == ["withdraw"]:
+        return withdraw()
     if argv[:1] == ["push"]:
         return push()
     print(USAGE)

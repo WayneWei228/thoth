@@ -44,21 +44,6 @@
   h1.brand { margin: 0; padding: 0 6px; line-height: 1.45; }
   .brand-sub { margin: 0; padding: 0 6px; font-size: 12px; color: var(--muted); }
 
-  .steps { list-style: none; margin: 0; padding: 0; }
-  .steps li { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; margin: 2px 0; border: 1px solid transparent; border-radius: 10px; }
-  .steps li.now { background: var(--panel); border-color: var(--line); box-shadow: var(--shadow); }
-  .steps .n { width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; display: grid; place-items: center; flex: none;
-    font-size: 11px; font-weight: 600; border: 1px solid var(--gray); color: var(--muted); }
-  .steps li.done .n { border-color: transparent; color: var(--green); }
-  .steps li.now .n { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .steps .t { color: var(--muted); text-align: left; min-width: 0; }
-  .steps li.now .t { color: var(--text); font-weight: 600; }
-  .steps li.done .t { color: var(--text); }
-  .steps .s { display: block; font-size: 12px; color: var(--muted); font-weight: 400; }
-  .steps button.t { all: unset; cursor: pointer; color: var(--text); }
-  .steps button.t:hover { text-decoration: underline; text-underline-offset: 3px; }
-  .steps button.t:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
-
   .machine { border-top: 1px solid var(--line); padding: 12px 10px 0; }
   .machine h2 { font-size: 12px; margin: 0 0 6px; color: var(--muted); font-weight: 600; }
   .machine summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; }
@@ -73,8 +58,6 @@
   .linkbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
   .machine .foot { margin-top: 8px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
   .machine .foot .linkbtn { font-size: 12px; }
-
-  .mprog { display: none; }
 
   .kicker { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 2px; }
   .view h2 { font-size: 22px; line-height: 1.25; margin: 0 0 4px; }
@@ -174,12 +157,6 @@
   .map text { font-size: 12px; font-weight: 600; fill: var(--text); text-anchor: middle; }
   .map text.msub { font-size: 11px; font-weight: 400; fill: var(--muted); }
 
-  .welcome ol.plan { list-style: none; padding: 0; margin: 0 0 20px; counter-reset: p; }
-  .welcome ol.plan li { counter-increment: p; display: grid; grid-template-columns: 22px 1fr; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); }
-  .welcome ol.plan li:last-child { border-bottom: 1px solid var(--line); }
-  .welcome ol.plan li::before { content: counter(p); font-weight: 600; color: var(--muted); }
-  .welcome ol.plan b { font-weight: 600; }
-
   .list { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
   .list .item { padding: 10px 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .list .item + .item { border-top: 1px solid var(--line); }
@@ -216,23 +193,89 @@
   details.fold[open] > summary { margin-bottom: 8px; }
   .oslabel { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
 
+  .app.loading { grid-template-columns: minmax(0, 1fr); }
+  .app.loading .rail { display: none; }
+  .app.loading .view { margin: 30vh auto 0; text-align: center; }
+  .app.first { grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .app.first .rail { display: contents; }
+  .app.first .brandbox { display: none; }
+  .app.first .stage { order: 1; padding: 44px 24px 16px; }
+  .app.first .view { max-width: 560px; margin: 0 auto; }
+  .app.first .machine { order: 2; width: 100%; max-width: 608px; margin: 0 auto; padding: 4px 24px 40px; border-top: 0; background: none; }
+  .app.first .machine h2 { display: none; }
+  .app.first .machine summary { color: var(--muted); }
+  .app.first .machine details:not([open]) + .foot { display: none; }
+  .app.first .view > .note, .app.first .view > .list { margin-bottom: 12px; }
+  #computers .item .pill { margin-left: auto; }
+  .app.first .linkbox { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: var(--shadow); }
+  .app.first .linkbox .cmd { background: var(--bg); }
+  p:not(.waitline) > .spin { display: inline-block; margin-right: 6px; vertical-align: -1px; }
+
+  .hero { text-align: center; margin: 0 0 22px; }
+  .hero .mark { display: block; width: 55px; height: 45px; margin: 0 auto 16px; }
+  .hero h2 { font-size: 26px; line-height: 1.2; margin: 0 0 8px; overflow-wrap: anywhere; }
+  .hero .lead { margin: 0 auto; max-width: 48ch; font-size: 14px; overflow-wrap: anywhere; }
+  .keepline { margin: 10px 0 0; color: var(--muted); }
+  .center { text-align: center; }
+  .row.center { justify-content: center; }
+
+  .fcard { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: var(--shadow); }
+  .fcard + .fcard { margin-top: 12px; }
+  .fcard-h { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+  .fcard-h h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+  .fcard-h p { margin: 1px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+  .fcard .ico { width: 36px; height: 36px; border-radius: 10px; }
+  .fcard .small.muted { margin: 8px 0 0; }
+  .fcard .err { margin-top: 10px; }
+  .fcard .err > * + * { margin-top: 8px; }
+  .field { display: flex; gap: 8px; }
+  .field input[type=text] { flex: 1; height: 32px; border-radius: 8px; font-family: var(--mono); font-size: 13px; }
+  .btn.big { height: 32px; padding: 0 16px; font-size: 14px; border-radius: 8px; }
+  .psteps { margin: 6px 0 0; padding-left: 18px; }
+  .psteps li { margin: 2px 0; }
+  .opts { display: flex; flex-direction: column; gap: 8px; }
+  .optbtn { all: unset; box-sizing: border-box; display: flex; gap: 12px; align-items: center; width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); cursor: pointer; transition: border-color .12s; }
+  .optbtn:hover:not(:disabled) { border-color: var(--muted); }
+  .optbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .optbtn:disabled { opacity: .55; cursor: default; }
+  .optbtn .ico { background: var(--panel); }
+  .optbtn .dname, .optbtn .dmeta { display: block; }
+  .optbtn .go { color: var(--muted); flex: none; transition: transform .15s; }
+  .optbtn[aria-expanded="true"] .go { transform: rotate(90deg); }
+  .optbtn .spin { flex: none; color: var(--muted); }
+  .serverform { padding: 2px 0 2px; }
+
+  .bigdigits { font: 600 46px/54px var(--mono); letter-spacing: 3px; text-align: center; margin: 2px 0 14px; font-variant-numeric: tabular-nums; }
+  .how2 { margin: 0 auto 14px; padding-left: 20px; max-width: 46ch; }
+  .how2 li { margin: 4px 0; overflow-wrap: anywhere; }
+  .how2 li::marker { color: var(--muted); font-weight: 600; }
+  .waitline { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted); margin: 0 0 14px; }
+
+  .donemark { width: 56px; height: 56px; border-radius: 50%; background: var(--green-bg); color: var(--green); display: grid; place-items: center; margin: 0 auto 14px; }
+  .donemark path { stroke-dasharray: 1; stroke-dashoffset: 1; animation: draw .4s .15s ease-out forwards; }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  .finishrow { display: flex; flex-direction: column; align-items: center; gap: 12px; margin: 22px 0 4px; }
+  .finishrow .btn.big { min-width: 200px; height: 36px; font-size: 15px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .view.enter > * { animation: rise .26s cubic-bezier(.2, .7, .2, 1) both; }
+  .view.enter > :nth-child(2) { animation-delay: .04s; }
+  .view.enter > :nth-child(n+3) { animation-delay: .08s; }
+  @media (prefers-reduced-motion: reduce) { .donemark path { stroke-dashoffset: 0; } }
+
   @media (max-width: 720px) {
     .app { grid-template-columns: minmax(0, 1fr); align-content: start; min-height: 0; }
     .rail { display: contents; }
     .brandbox { order: 0; padding: 10px 10px; background: var(--side); border-bottom: 1px solid var(--line); }
-    .steps { display: none; }
     .stage { order: 1; padding: 18px 16px 32px; }
     .machine { order: 2; padding: 12px 16px 28px; background: var(--side); }
-    .mprog { display: block; margin-bottom: 16px; }
-    .mprog .bar { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; margin-top: 6px; }
-    .mprog .bar i { height: 3px; border-radius: 2px; background: var(--line); }
-    .mprog .bar i.done { background: var(--accent); } .mprog .bar i.now { background: var(--accent); opacity: .5; }
-    .mprog .lbl { font-size: 12px; font-weight: 600; color: var(--muted); }
-    .kicker.stepk { display: none; }
     .dact { flex-basis: 100%; justify-content: space-between; }
     .devrow { grid-template-columns: minmax(0, 1fr) auto; }
     .devrow .seg { grid-column: 1 / -1; order: 3; display: flex; }
     .linkbox .row { flex-wrap: wrap; } .linkbox .row .btn { width: 100%; }
+    .app.first .stage { padding: 28px 16px 12px; }
+    .app.first .machine { padding: 4px 16px 32px; }
+    .field { flex-wrap: wrap; } .field input[type=text] { flex-basis: 100%; } .field .btn { width: 100%; }
+    .bigdigits { font-size: 38px; }
     .decide { flex-basis: 100%; } .decide .btn { flex: 1; }
   }
   @media (max-width: 720px) and (pointer: coarse) {
@@ -245,20 +288,18 @@
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app loading">
   <aside class="rail">
     <div class="brandbox">
       <h1 class="brand"><img class="logo" src="/logo.svg" alt=""> Set up Thoth</h1>
       <p class="brand-sub">One panel for all your computers</p>
     </div>
-    <ol class="steps" id="steps" aria-label="Setup steps"></ol>
     <section class="machine" aria-label="This computer">
       <h2>This computer</h2>
       <div id="checks"><p class="small muted">Checking this computer…</p></div>
     </section>
   </aside>
   <main class="stage">
-    <div class="mprog" id="mprog"></div>
     <div class="view" id="view" aria-live="polite"><p class="muted">Loading…</p></div>
   </main>
 </div>

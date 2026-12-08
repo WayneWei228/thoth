@@ -73,6 +73,9 @@ export function commands(address: string, code: string, name: string): JoinComma
   };
 }
 
+const PAIR_SCRIPT = /\S\s+http:\/\/([A-Za-z\d.:[\]-]+)\/join\.(?:sh|ps1)(?=[\s)])/;
+export const pairAddress = (command: string): string | null => PAIR_SCRIPT.exec(command)?.[1] ?? null;
+
 export interface PairStart {
   code: string;
   expires: number;

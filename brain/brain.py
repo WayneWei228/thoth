@@ -970,7 +970,7 @@ def devices(db):
     return [dict(r) for r in db.execute("SELECT * FROM devices ORDER BY name")]
 
 
-VERSION = "1.7"
+VERSION = "1.8"
 BIND_HOST = os.environ.get("CC_BRAIN_HOST", "127.0.0.1")
 MAX_BODY = 256 * 1024
 MAX_INGEST = int(os.environ.get("CC_BRAIN_MAX_INGEST", str(32 * 1024 * 1024)))
@@ -982,6 +982,7 @@ POLL_LIMIT = (120, 60)
 BAD_TOKEN_LIMIT = (20, 600)
 DEVICE_ROUTE = re.compile(r"^/api/devices/(d[0-9a-f]{16})/(approve|ignore|unignore|revoke)$")
 JOIN_ROUTE = re.compile(r"^/api/join/([^/]{1,40})$")
+WITHDRAW_ROUTE = re.compile(r"^/api/join/([^/]{1,40})/withdraw$")
 _auth_required = False
 
 
@@ -1302,10 +1303,28 @@ class Handler(BaseHTTPRequestHandler):
                 auth_required(self.db)
         return self.send(200, r)
 
+    def withdraw_join(self, did):
+        ip = self.client_ip()
+        if self.limiter.over(("badtoken", ip), *BAD_TOKEN_LIMIT):
+            raise HttpError(429, "too many wrong tokens from your address; wait 10 minutes")
+        self.body()
+        with self.lock:
+            r = cloud_auth.withdraw(self.db, did, self.bearer())
+        if r is None:
+            self.limiter.hit(("badtoken", ip), *BAD_TOKEN_LIMIT)
+            raise HttpError(401, "unknown join request or wrong poll secret")
+        if r["withdrawn"]:
+            log_event("device %s (%s) withdrew its join request" % (r["device"], did))
+            self.push_devices()
+        return self.send(200, r)
+
     def post(self):
         path = urlparse(self.path).path
         if path == "/api/join":
             return self.join()
+        m = WITHDRAW_ROUTE.match(path)
+        if m:
+            return self.withdraw_join(m.group(1))
         m = DEVICE_ROUTE.match(path)
         if m:
             dev = self.auth(device_only=True)

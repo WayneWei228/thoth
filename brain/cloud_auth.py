@@ -481,6 +481,18 @@ def poll(db, did, secret, now=None):
     return out
 
 
+def withdraw(db, did, secret):
+    if not ID_RE.match(str(did or "")) or not secret:
+        return None
+    row = db.execute("SELECT * FROM cloud_devices WHERE id=?", (did,)).fetchone()
+    if not row or not same(hash_secret(secret), row["poll_hash"]):
+        return None
+    with db:
+        cur = db.execute("DELETE FROM cloud_devices WHERE id=? AND (status='pending' OR "
+                         "(status='approved' AND token_sent=0))", (did,))
+    return {"withdrawn": cur.rowcount == 1, "status": row["status"], "device": row["name"]}
+
+
 def decide(db, did, action, reserved=(), now=None, by="", digits=None):
     now = int(time.time() if now is None else now)
     row = db.execute("SELECT * FROM cloud_devices WHERE id=?", (str(did),)).fetchone()

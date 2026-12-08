@@ -10,6 +10,7 @@ export interface Queued {
   files?: string[];
   typed?: boolean;
   typing?: boolean;
+  now?: boolean;
 }
 
 export function drop(queue: Queued[], q: Queued): void {
@@ -56,3 +57,23 @@ export function unqueue(queue: Queued[], qid: string, typing: boolean): Queued {
   if (!q) throw new Error('This message is no longer waiting');
   return q;
 }
+
+export function sendNow(queue: Queued[], qid: string, typing: boolean): Queued {
+  const i = queue.findIndex((q) => q.qid === qid);
+  const q = queue[i];
+  if (!q) throw new Error('This message is no longer waiting');
+  if (q.typing === true || q.typed === true || (typing && i === 0)) return q;
+  const head = queue[0];
+  if (typing || head?.typing === true || head?.typed === true)
+    throw new Error('Another message is being typed now; try again in a moment');
+  queue.splice(i, 1);
+  queue.unshift(q);
+  q.now = true;
+  return q;
+}
+
+export const typable = (state: string, q: Queued | undefined): boolean =>
+  state === 'idle' || (state === 'working' && q?.now === true);
+
+export const mayFlush = (takesInput: boolean, state: string, q: Queued | undefined): boolean =>
+  q !== undefined && (takesInput || typable(state, q));

@@ -13,7 +13,7 @@ export interface SettingsView {
   sections: { id: string; title: string }[];
   computers: { name: string; os: string; detail: string; on: boolean }[];
   computerActions: SettingsAction[];
-  brain: { title: string; detail: string };
+  brain: { title: string; detail: string; address?: string };
   brainActions: SettingsAction[];
   recovery: {
     state: string;

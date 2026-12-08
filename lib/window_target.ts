@@ -5,6 +5,7 @@ export const WINDOW_ACTIONS: ReadonlySet<string> = new Set([
   'resend',
   'queue',
   'unqueue',
+  'sendNow',
   'choose',
   'toggle',
   'submitAnswers',
