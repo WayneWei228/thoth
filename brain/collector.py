@@ -23,6 +23,8 @@ OMP_FILE = re.compile(r"^.+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 AGY_STATE = os.path.join(os.environ.get("CC_PANEL_AGY_DIR") or os.path.join(HOME, ".gemini"), "antigravity-cli")
 AGY_SID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AGY_TRANSCRIPTS = ("transcript_full.jsonl", "transcript.jsonl")
+OPENCODE_DB = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "opencode", "opencode.db")
+OPENCODE_SID = re.compile(r"^ses_[0-9A-Za-z]{26}$")
 MEMORY_MAX = 6000
 STATE_DIR = os.path.join(HOME, ".cc-brain")
 STATE_FILE = os.path.join(STATE_DIR, "collector-state.json")
@@ -356,6 +358,125 @@ def parse_agy(path, summary=None, subagents=False):
     return s
 
 
+def opencode_ref(path):
+    db, sep, sid = path.rpartition("#")
+    return (db, sid) if sep and OPENCODE_SID.match(sid) and db.endswith("opencode.db") else ("", "")
+
+
+def is_opencode_path(path):
+    return bool(opencode_ref(path)[1])
+
+
+class OpenCodeUnreadable(Exception):
+    pass
+
+
+def opencode_query(db, sql, args=()):
+    if not os.path.isfile(db):
+        return []
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % quote(db), uri=True, timeout=1)
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+    except Exception as e:
+        raise OpenCodeUnreadable(str(e)[:200]) from e
+
+
+def opencode_sessions(db=None):
+    db = db or OPENCODE_DB
+    rows = opencode_query(db, "SELECT s.id, s.time_updated, "
+                              "(SELECT count(*) || ':' || coalesce(max(p.time_updated), 0) || ':' || coalesce(sum(length(p.data)), 0) "
+                              "FROM part p WHERE p.session_id = s.id) "
+                              "FROM session s WHERE s.parent_id IS NULL AND s.time_archived IS NULL "
+                              "AND EXISTS (SELECT 1 FROM message m WHERE m.session_id = s.id)")
+    return [(r[0], int(r[1] or 0), str(r[2] or "0:0:0")) for r in rows if OPENCODE_SID.match(r[0] or "")]
+
+
+def opencode_listing():
+    try:
+        return opencode_sessions()
+    except (OpenCodeUnreadable, ValueError, TypeError):
+        return None
+
+
+def opencode_iso(ms):
+    import datetime
+    if not ms:
+        return ""
+    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def opencode_messages(path):
+    db, sid = opencode_ref(path)
+    if not sid:
+        return []
+    msgs, by_id = [], {}
+    for mid, created, data in opencode_query(db, "SELECT id, time_created, data FROM message WHERE session_id = ? "
+                                                 "ORDER BY time_created, id", (sid,)):
+        try:
+            d = json.loads(data or "{}")
+        except ValueError:
+            d = {}
+        m = {"role": d.get("role") or "", "ts": opencode_iso((d.get("time") or {}).get("created") or created), "parts": []}
+        msgs.append(m)
+        by_id[mid] = m
+    for mid, data in opencode_query(db, "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY message_id, id", (sid,)):
+        try:
+            by_id.get(mid, {"parts": []})["parts"].append(json.loads(data or "{}"))
+        except ValueError:
+            pass
+    return msgs
+
+
+def opencode_text(m):
+    return "\n".join(p.get("text") or "" for p in m["parts"]
+                     if p.get("type") == "text" and not p.get("synthetic") and not p.get("ignored")).strip()
+
+
+def opencode_items(path):
+    items = []
+    for m in opencode_messages(path):
+        if m["role"] == "user":
+            t = opencode_text(m)
+            if t:
+                items.append(("user", t, m["ts"]))
+            continue
+        if m["role"] != "assistant":
+            continue
+        for p in m["parts"]:
+            if p.get("type") == "text" and not p.get("synthetic") and (p.get("text") or "").strip():
+                items.append(("assistant", p["text"].strip(), m["ts"]))
+            elif p.get("type") == "tool":
+                inp = (p.get("state") or {}).get("input") or {}
+                brief = (inp.get("command") or inp.get("filePath") or json.dumps(inp)[:200]) if isinstance(inp, dict) else inp
+                items.append(("tool", "%s %s" % (p.get("tool"), str(brief)[:300]), m["ts"]))
+    return items
+
+
+def parse_opencode(path):
+    db, sid = opencode_ref(path)
+    rows = opencode_query(db, "SELECT directory, title, time_created, time_updated FROM session WHERE id = ?", (sid,))
+    if not rows:
+        raise OpenCodeUnreadable("session %s is not in %s" % (sid, db))
+    cwd, title, created, updated = rows[0]
+    if re.match(r"^New session - \d{4}-", title or ""):
+        title = ""
+    s = {"agent": "opencode", "sid": sid, "path": path, "cwd": cwd or "", "title": clip(title, 120), "first_prompt": "",
+         "last_prompt": "", "last_reply": "", "started": opencode_iso(created), "updated": opencode_iso(updated)}
+    items = opencode_items(path)
+    for r, txt, _ in items:
+        if r == "user" and not s["first_prompt"]:
+            s["first_prompt"] = clip(txt)
+    for r, txt, _ in reversed(items):
+        if r == "user" and not s["last_prompt"]:
+            s["last_prompt"] = clip(txt)
+        if r == "assistant" and not s["last_reply"]:
+            s["last_reply"] = clip(txt)
+    return s
+
+
 def normalize_remote(url):
     url = url.strip()
     url = re.sub(r"\.git$", "", url)
@@ -670,6 +791,8 @@ def apply_bundle(data, hid, name):
 
 
 def dialogue_items(path):
+    if is_opencode_path(path):
+        return opencode_items(path)
     is_codex = "rollout-" in os.path.basename(path)
     is_omp = is_omp_file(path)
     is_agy = is_agy_file(path)
@@ -757,7 +880,7 @@ def dialogue(path, msg_max=None, total_max=None):
     return out
 
 
-def session_files():
+def session_files(opencode=None):
     if os.path.isdir(CLAUDE_DIR):
         for d in os.listdir(CLAUDE_DIR):
             full = os.path.join(CLAUDE_DIR, d)
@@ -788,6 +911,8 @@ def session_files():
             f = next((os.path.join(logs, n) for n in AGY_TRANSCRIPTS if os.path.isfile(os.path.join(logs, n))), None)
             if f:
                 yield "agy", f
+    for sid, _, _ in (opencode_listing() if opencode is None else opencode) or []:
+        yield "opencode", OPENCODE_DB + "#" + sid
 
 
 def load_state():
@@ -839,12 +964,24 @@ def collect(all_sessions=False, dialogue_too=True):
     new_state = {}
     names = load_codex_index()
     sessions, errors = [], []
-    for agent, path in session_files():
-        try:
-            st = os.stat(path)
-        except OSError:
-            continue
-        stamp = "%d:%d" % (int(st.st_mtime), st.st_size) + (":v%d" % VERSION if dialogue_too else "")
+    listing = opencode_listing()
+    if listing is None:
+        for p, v in state.items():
+            if is_opencode_path(p):
+                new_state[p] = v
+    oc = {OPENCODE_DB + "#" + sid: (updated, parts) for sid, updated, parts in listing or []}
+    for agent, path in session_files(listing or []):
+        if agent == "opencode":
+            updated, parts = oc[path]
+            mtime, size = updated // 1000, int(parts.split(":")[0])
+            stamp = "%d:%s" % (updated, parts) + (":v%d" % VERSION if dialogue_too else "")
+        else:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            mtime, size = int(st.st_mtime), st.st_size
+            stamp = "%d:%d" % (mtime, size) + (":v%d" % VERSION if dialogue_too else "")
         summary = agy_summary(agy_sid_of(path)) if agent == "agy" else None
         if summary:
             stamp += ":" + hashlib.sha1(summary[0].encode("utf-8")).hexdigest()[:8]
@@ -854,6 +991,8 @@ def collect(all_sessions=False, dialogue_too=True):
         try:
             if agent == "claude":
                 s = parse_claude(path)
+            elif agent == "opencode":
+                s = parse_opencode(path)
             elif agent == "omp":
                 s = parse_omp(path)
             elif agent == "agy":
@@ -871,13 +1010,18 @@ def collect(all_sessions=False, dialogue_too=True):
             if not (s["first_prompt"] or s["last_prompt"] or s["title"]):
                 continue
             s["project"] = project_key(s["cwd"])
-            s["size"] = st.st_size
-            s["mtime"] = int(st.st_mtime)
+            s["size"] = size
+            s["mtime"] = mtime
             if dialogue_too:
                 s["messages"] = dialogue(path)
             sessions.append(s)
         except Exception as e:
             errors.append({"path": path, "error": str(e)[:200]})
+            if agent == "opencode":
+                if path in state:
+                    new_state[path] = state[path]
+                else:
+                    new_state.pop(path, None)
     known = set(new_state)
     removed = [p for p in state if p not in known]
     return {
@@ -909,7 +1053,9 @@ def main(argv):
         out = {"text": transcript_digest(argv[argv.index("--transcript") + 1])}
     elif "--file" in argv:
         path = argv[argv.index("--file") + 1]
-        if "rollout-" in os.path.basename(path):
+        if is_opencode_path(path):
+            s = parse_opencode(path)
+        elif "rollout-" in os.path.basename(path):
             s = parse_codex(path)
         elif is_omp_file(path):
             s = parse_omp(path)

@@ -555,6 +555,7 @@ extension Agents {
         case "codex": return .systemPurple
         case "omp": return .systemOrange
         case "agy": return .systemTeal
+        case "opencode": return .systemIndigo
         default: return Theme.accent
         }
     }

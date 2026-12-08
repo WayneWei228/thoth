@@ -19,7 +19,14 @@ fs.mkdirSync(tmp);
 // eslint-disable-next-line sonarjs/no-os-command-from-path -- python3 from the user's PATH, as before
 child = spawn('python3', ['-m', 'unittest', 'discover', '-s', folder, '-q'], {
   stdio: 'inherit',
-  env: { ...process.env, HOME: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp },
+  env: {
+    ...process.env,
+    HOME: home,
+    XDG_DATA_HOME: path.join(home, '.local', 'share'),
+    TMPDIR: tmp,
+    TEMP: tmp,
+    TMP: tmp,
+  },
 });
 let failed: Error | undefined;
 child.on('error', (e) => {

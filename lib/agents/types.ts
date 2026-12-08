@@ -73,6 +73,7 @@ export interface OutsideScan {
   panes: Set<string>;
   claimed: ReadonlySet<string>;
   ps?: string;
+  stopped?: (pid: string) => boolean;
 }
 
 export interface SidInput {
@@ -144,6 +145,8 @@ export interface AgentProvider {
   readonly sessionEnv: string;
   readonly can: Capabilities;
   readonly input: InputRules;
+  readonly menuKeys?: { prev: string; next: string; styled: boolean };
+  isSid?: (sid: string) => boolean;
   availability: () => Availability;
   probeQuota?: (io: QuotaIo) => Promise<ProbeReading>;
   probeAfterFailure?: boolean;
@@ -177,5 +180,9 @@ export interface AgentProvider {
   newestSid?: (folder: string, sid: string) => string;
   ownQueue?: (sid: string, folder: string) => number;
   recentFolders?: () => { folder: string; mtime: number }[];
-  outside?: (o: OutsideScan) => { records: ProcessRecord[]; paneSids?: Map<string, string> };
+  outside?: (o: OutsideScan) => {
+    records: ProcessRecord[];
+    paneSids?: Map<string, string>;
+    stoppedAgents?: Map<string, { pid: string; sid: string }>;
+  };
 }

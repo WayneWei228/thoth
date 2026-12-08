@@ -59,6 +59,7 @@ export const AGENT_NAME: Record<string, string> = {
   codex: 'Codex',
   omp: 'oh-my-pi',
   agy: 'Antigravity',
+  opencode: 'OpenCode',
 };
 export const commandAgent = (c: { agent?: string | undefined }): string =>
   c.agent === undefined || c.agent === '' ? 'claude' : c.agent;

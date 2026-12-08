@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 
+import { isSid } from './sid.ts';
+
 export const GRACE_MS = 60_000;
-const SID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 
 export interface PanelWindow {
   id: string;
@@ -43,7 +44,7 @@ export function record(sessions: PanelWindow[], lastRun: Map<string, number>, no
       index: Number.isInteger(s.index) ? (s.index ?? null) : null,
       name: s.name,
       folder: s.folder,
-      sid: SID.test(sid) ? sid : '',
+      sid: isSid(sid) ? sid : '',
       agent: (s.agent ?? '') || 'claude',
       running,
     };
@@ -89,9 +90,9 @@ export function plan(
       index: Number.isInteger(w.index) ? (w.index ?? null) : null,
       name,
       folder,
-      sid: SID.test(sid) ? sid : '',
+      sid: isSid(sid) ? sid : '',
       agent: (w.agent ?? '') || 'claude',
-      run: w.running === true && SID.test(sid) && !held(sid),
+      run: w.running === true && isSid(sid) && !held(sid),
     });
   }
   return out;

@@ -9,7 +9,7 @@ import { TranscriptFile, isToolId, itemsBefore, toolInTranscript } from '../chat
 import { claudeArgs, stateHooks } from '../claude_args.ts';
 import { ask as askCommands } from '../commands.ts';
 import { newestSid, sameConversation } from '../continued.ts';
-import { outsideHolders, paneSessions, readRecords } from '../elsewhere.ts';
+import { outsideHolders, paneSessions, readRecords, stoppedAgents } from '../elsewhere.ts';
 import * as Paste from '../paste.ts';
 import { draftText, parseScreen, inputBoxText } from '../screen.ts';
 import { isTrusted, trustFolder } from '../trust.ts';
@@ -315,6 +315,7 @@ export const claude: AgentProvider = {
     return {
       records: [...outsideHolders(records, o.inPanel).values()],
       paneSids: paneSessions(records, o.parent, o.panes),
+      stoppedAgents: stoppedAgents(records, o.parent, o.panes, o.stopped ?? (() => false)),
     };
   },
 };

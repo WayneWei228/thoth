@@ -1,8 +1,7 @@
 import path from 'node:path';
 
 import * as Agents from './agents/index.ts';
-
-const SID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+import { isSid } from './sid.ts';
 
 export function statusText(status: unknown): string {
   const s = (typeof status === 'string' ? status : '').toLowerCase();
@@ -51,7 +50,7 @@ export function outsideList(
 ): OutsideRow[] {
   const out: OutsideRow[] = [];
   for (const [sid, r] of map ?? []) {
-    if (!SID.test(sid) || !r) continue;
+    if (!isSid(sid) || !r) continue;
     const folder = r.cwd ?? '';
     const bg = r.kind === 'bg';
     const attach = bg && Boolean(r.jobId);

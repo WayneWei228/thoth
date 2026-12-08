@@ -191,7 +191,7 @@ struct HistoryItem: Codable, Hashable {
 }
 
 enum Agents {
-    static let ids = ["claude", "codex", "omp", "agy"]
+    static let ids = ["claude", "codex", "omp", "agy", "opencode"]
     static func isOther(_ id: String) -> Bool { ids.contains(id) && id != "claude" }
     static func filter(segment: Int) -> String? { ids.indices.contains(segment - 1) ? ids[segment - 1] : nil }
     static func name(_ id: String) -> String {
@@ -199,6 +199,7 @@ enum Agents {
         case "codex": return "Codex"
         case "omp": return "oh-my-pi"
         case "agy": return "Antigravity"
+        case "opencode": return "OpenCode"
         default: return "Claude"
         }
     }
@@ -208,6 +209,7 @@ enum Agents {
         case "codex": return "the Codex CLI"
         case "omp": return "oh-my-pi (omp)"
         case "agy": return "Antigravity (agy)"
+        case "opencode": return "OpenCode (opencode)"
         default: return "Claude Code"
         }
     }

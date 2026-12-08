@@ -124,7 +124,7 @@
         <input id="dev-q" type="search" placeholder="Search all sessions (title, request, reply, folder)" aria-label="Search all sessions" data-testid="everywhere.search">
         <select id="dev-pick" class="recent-pop dev-pick" aria-label="Device" data-testid="everywhere.device"><option value="">All devices</option></select>
         <div id="dev-agent" class="mode-seg" role="radiogroup" aria-label="Agent" data-testid="everywhere.agent">
-          <button type="button" data-agent="" class="on">All</button><button type="button" data-agent="claude">Claude</button><button type="button" data-agent="codex">Codex</button><button type="button" data-agent="omp">oh-my-pi</button><button type="button" data-agent="agy">Antigravity</button>
+          <button type="button" data-agent="" class="on">All</button><button type="button" data-agent="claude">Claude</button><button type="button" data-agent="codex">Codex</button><button type="button" data-agent="omp">oh-my-pi</button><button type="button" data-agent="agy">Antigravity</button><button type="button" data-agent="opencode">OpenCode</button>
         </div>
       </div>
       <p class="dev-status-row"><span id="dev-status" class="dev-status" data-testid="everywhere.status"></span><span id="dev-loading" class="spin hidden" role="status" aria-label="Loading" data-testid="everywhere.loading"></span></p>
@@ -216,6 +216,7 @@
         <button type="button" data-agent="codex" role="radio">Codex</button>
         <button type="button" data-agent="omp" role="radio">oh-my-pi</button>
         <button type="button" data-agent="agy" role="radio">Antigravity</button>
+        <button type="button" data-agent="opencode" role="radio">OpenCode</button>
       </div>
       <button id="m-fresh" class="btn primary" type="button" data-testid="newSession.fresh">
         <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path d="M10 3c4.1 0 7.5 2.7 7.5 6.1s-3.4 6.1-7.5 6.1c-.8 0-1.6-.1-2.3-.3L4 16.6l.9-3.2C3.4 12.3 2.5 10.8 2.5 9.1 2.5 5.7 5.9 3 10 3z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 6.6v5M7.5 9.1h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Start New Conversation</button>

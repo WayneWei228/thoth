@@ -9,11 +9,12 @@ export interface Proc {
   start: number;
   args: string;
   tty: string;
+  stat?: string;
 }
 
 const isWin = (platform: NodeJS.Platform = process.platform): boolean => platform === 'win32';
 
-export const PS_ARGS = ['-A', '-o', 'pid=,ppid=,etime=,tty=,command='];
+export const PS_ARGS = ['-A', '-o', 'pid=,ppid=,etime=,tty=,stat=,command='];
 
 export function etimeSeconds(e: string): number {
   const p = e.split(/[-:]/).map(Number);
@@ -26,10 +27,10 @@ export function etimeSeconds(e: string): number {
 export function parsePs(text: string, now = Date.now()): Proc[] {
   const out: Proc[] = [];
   for (const line of text.split('\n')) {
-    const m = /^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line.trim());
+    const m = /^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line.trim());
     if (!m) continue;
     const secs = etimeSeconds(m[3] ?? '');
-    const args = m[5] ?? '';
+    const args = m[6] ?? '';
     out.push({
       pid: Number(m[1]),
       ppid: Number(m[2]),
@@ -37,6 +38,7 @@ export function parsePs(text: string, now = Date.now()): Proc[] {
       start: Number.isFinite(secs) ? now - secs * 1000 : 0,
       args,
       tty: m[4] ?? '?',
+      stat: m[5] ?? '',
     });
   }
   return out;
@@ -187,6 +189,8 @@ export function psText(rows: Proc[], now = Date.now()): string {
     })
     .join('\n');
 }
+
+export const isStopped = (p: Pick<Proc, 'stat'>): boolean => p.stat?.startsWith('T') ?? false;
 
 export function parentMap(rows: Proc[]): Map<string, string> {
   return new Map(rows.map((r) => [String(r.pid), String(r.ppid)]));

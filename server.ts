@@ -61,6 +61,8 @@ import * as Pairing from './lib/pairing.ts';
 import { isTempFolder } from './lib/paths.ts';
 import { pyArgs, python } from './lib/python.ts';
 import * as PaneCwd from './lib/pane_cwd.ts';
+import * as PaneModes from './lib/pane_modes.ts';
+import * as StoppedAgent from './lib/stopped_agent.ts';
 import * as Paste from './lib/paste.ts';
 import * as Procs from './lib/procs.ts';
 import * as DevicePush from './lib/device_push.ts';
@@ -89,6 +91,7 @@ import * as AppBuild from './lib/app_build.ts';
 import { isWsl } from './lib/wsl.ts';
 import * as router from './lib/router.ts';
 import { ANSI, draftText, type MenuOption } from './lib/screen.ts';
+import { isSid } from './lib/sid.ts';
 import * as Asks from './lib/asks.ts';
 import * as Choose from './lib/choose.ts';
 import * as Setup from './lib/setup.ts';
@@ -204,8 +207,6 @@ const pollTimer = new PollGate.Soon(() => {
 function pollSoon(ms: number): void {
   pollTimer.in(ms);
 }
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const isUuid = (s: unknown): s is string => typeof s === 'string' && UUID.test(s);
 const SHELLS = new Set(['zsh', 'bash', 'sh', 'fish', '-zsh', 'login']);
 
 async function waitForPrompt(target: string): Promise<void> {
@@ -356,7 +357,73 @@ async function adoptFork(id: string, sid: string): Promise<void> {
   await tmux(['set-option', '-wu', '-t', id, FORK_MARK]);
 }
 
+const mouseStates = new Map<string, PaneModes.MouseState>();
+async function turnOffLeftMouse(id: string): Promise<void> {
+  const [cmd = '', mouse = '', tty = ''] = (
+    (await tmux(['display-message', '-p', '-t', id, '#{pane_current_command}\t#{mouse_any_flag}\t#{pane_tty}'])) ?? ''
+  )
+    .trim()
+    .split('\t');
+  if (!PaneModes.mouseLeftOn({ running: !SHELLS.has(cmd), mouse, tty })) return;
+  if (PaneModes.writeTty(tty, PaneModes.MOUSE_OFF))
+    console.log(`poll: ${id}: the agent left mouse reporting on; turned it off`);
+}
+async function endStopped(id: string, windowSid: string): Promise<{ sid: string; pane: string; go: string }> {
+  const panePid = ((await tmux(['display-message', '-p', '-t', id, '#{pane_pid}'])) ?? '').trim();
+  if (!paneStopped.has(panePid)) return { sid: windowSid, pane: '', go: 'start' };
+  const now = await scanPanes();
+  const stopped = now.halted.get(panePid);
+  const plan = StoppedAgent.restartPlan({
+    windowSid,
+    panePid,
+    pid: stopped?.pid ?? '',
+    sid: stopped?.sid ?? '',
+    live: now.exact.has(panePid) && !stopped,
+    rows: now.table,
+  });
+  if (plan.action === 'skip') {
+    console.log(`start: ${id}: the agent runs again in this window; not starting a second one`);
+    return { sid: '', pane: '', go: 'skip' };
+  }
+  if (plan.action === 'stuck' || plan.end === null) {
+    if (plan.action === 'stuck')
+      console.log(`start: ${id}: a stopped agent is in this window but not its own job; not starting`);
+    return { sid: plan.sid, pane: '', go: plan.action === 'stuck' ? 'stuck' : 'start' };
+  }
+  const job = plan.end;
+  restartingPanes.add(panePid);
+  console.log(`start: ${id}: the agent job (pid ${String(job)}) is stopped in the shell; ending it to start it again`);
+  const ended = await StoppedAgent.endProcess(job, {
+    kill: (p, sig) => {
+      try {
+        process.kill(-p, sig);
+      } catch {
+        process.kill(p, sig);
+      }
+    },
+    alive,
+    sleep,
+    now: Date.now,
+  });
+  if (!ended) console.log(`start: ${id}: the stopped agent job (pid ${String(job)}) did not end`);
+  return { sid: plan.sid, pane: panePid, go: ended ? 'start' : 'stuck' };
+}
+const agentStarts = new Set<string>();
 async function startAgent(id: string, sid: string, agent: unknown, fork = false): Promise<string> {
+  if (agentStarts.has(id)) {
+    console.log(`start: ${id}: a start is already running; not starting again`);
+    return '';
+  }
+  agentStarts.add(id);
+  starting.add(id);
+  setTimeout(() => starting.delete(id), 30000);
+  try {
+    return await startAgentNow(id, sid, agent, fork);
+  } finally {
+    agentStarts.delete(id);
+  }
+}
+async function startAgentNow(id: string, sid: string, agent: unknown, fork: boolean): Promise<string> {
   const { code, text: blocked } = await folderCheck(await windowFolder(id), true);
   if (blocked) {
     await tmux(['set-option', '-w', '-t', id, '@blocked', blocked]);
@@ -366,10 +433,25 @@ async function startAgent(id: string, sid: string, agent: unknown, fork = false)
     return blocked;
   }
   await tmux(['set-option', '-wu', '-t', id, '@blocked']);
+  const restart = await endStopped(id, sid);
+  try {
+    if (restart.go === 'skip') return '';
+    if (restart.go === 'stuck') {
+      const why = 'A stopped agent is still in this window; not starting a second one. Run fg there, or close it';
+      failPending(id, why);
+      return why;
+    }
+    await typeStart(id, restart.sid, agent, fork);
+  } finally {
+    restartingPanes.delete(restart.pane);
+  }
+  return '';
+}
+async function typeStart(id: string, startSid: string, agent: unknown, fork: boolean): Promise<void> {
   const folder = ((await tmux(['show-options', '-wqv', '-t', id, '@folder'])) ?? '').trim();
   await fixPaneCwd(id, folder);
   const plan = Agents.provider(agent).start({
-    sid: isUuid(sid) ? sid : '',
+    sid: isSid(startSid) && Agents.validSid(Agents.provider(agent), startSid) ? startSid : '',
     folder,
     brain: env('CC_PANEL_NO_BRAIN') ? null : await brainSessionFiles(),
     hookPort: env('CC_PANEL_NO_HOOKS') ? null : PORT,
@@ -382,7 +464,6 @@ async function startAgent(id: string, sid: string, agent: unknown, fork = false)
   await tmux(['send-keys', '-t', id, 'C-u']);
   await tmux(['send-keys', '-t', id, '-l', '--', plan.command]);
   await tmux(['send-keys', '-t', id, 'Enter']);
-  return '';
 }
 
 const WINDOWS_FILE = path.join(INST.home, 'windows.json');
@@ -546,27 +627,42 @@ type Holders = ReturnType<typeof outsideHolders>;
 type Holder = Holders extends Map<string, infer R> ? R : never;
 let elsewhere: Holders = new Map<string, Holder>();
 let paneSid = new Map<string, string>();
-async function scanElsewhere(): Promise<void> {
+let paneStopped = new Map<string, { pid: string; sid: string }>();
+const restartingPanes = new Set<string>();
+async function scanPanes(): Promise<{
+  found: Holders;
+  exact: Map<string, string>;
+  halted: Map<string, { pid: string; sid: string }>;
+  table: Procs.Proc[];
+}> {
   const panes = new Set(
     ((await tmux(['list-panes', '-s', '-t', S, '-F', '#{pane_pid}'])) ?? '').split('\n').filter(Boolean),
   );
   const table = await Procs.procTable();
   const parent = Procs.parentMap(table);
   const ps = Procs.psText(table);
+  const stoppedPids = new Set(table.filter(Procs.isStopped).map((r) => String(r.pid)));
   const inPanel = (pid: string): boolean => Procs.inPanes(pid, panes, parent);
   const found: Holders = new Map<string, Holder>();
   const exact = new Map<string, string>();
+  const halted = new Map<string, { pid: string; sid: string }>();
   for (const p of Agents.providers()) {
     if (!p.outside) continue;
     try {
-      const claimed = new Set(snapshot.sessions.filter((x) => x.agent === p.id && isUuid(x.sid)).map((x) => x.sid));
-      const out = p.outside({ inPanel, parent, panes, claimed, ps });
+      const claimed = new Set(snapshot.sessions.filter((x) => x.agent === p.id && isSid(x.sid)).map((x) => x.sid));
+      const out = p.outside({ inPanel, parent, panes, claimed, ps, stopped: (pid) => stoppedPids.has(pid) });
       for (const r of out.records) if (!found.has(r.sessionId)) found.set(r.sessionId, { ...r, agent: p.id });
       for (const [pane, sid] of out.paneSids ?? []) if (!exact.has(pane)) exact.set(pane, sid);
+      for (const [pane, rec] of out.stoppedAgents ?? []) if (!halted.has(pane)) halted.set(pane, rec);
     } catch {}
   }
+  return { found, exact, halted, table };
+}
+async function scanElsewhere(): Promise<void> {
+  const { found, exact, halted } = await scanPanes();
   elsewhere = found;
   paneSid = exact;
+  paneStopped = halted;
 }
 
 async function migrateHere(id: string, sid: string): Promise<boolean> {
@@ -1000,7 +1096,7 @@ const poll = PollGate.serial(pollOnce, {
 });
 async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<void> {
   const fmt =
-    '#{window_id}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}\t#{@folder}\t#{@sid}\t#{window_activity}\t#{@label}\t#{pane_pid}\t#{@created}\t#{@agent}\t#{@started}\t#{pane_id}\t#{@blocked}';
+    '#{window_id}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}\t#{@folder}\t#{@sid}\t#{window_activity}\t#{@label}\t#{pane_pid}\t#{@created}\t#{@agent}\t#{@started}\t#{pane_id}\t#{@blocked}\t#{mouse_any_flag}';
   const listedAt = Date.now();
   const pollStart = performance.now();
   const took = { list: 0, capture: 0, info: 0, waits: 0, branch: 0 };
@@ -1018,10 +1114,19 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
   }
   const sessions: Session[] = [];
   const rows = out.split('\n').filter(Boolean);
+  const unsure = rows.some((r) => {
+    const c = r.split('\t');
+    const pane = c[9] ?? '';
+    return SHELLS.has(c[3] ?? '') && paneSid.has(pane) && !paneStopped.has(pane);
+  });
+  if (unsure) {
+    await scanElsewhere();
+    if (!run.current()) return;
+  }
   const claimedBy = new Map<string, Set<string>>();
   for (const c of rows.map((r) => r.split('\t'))) {
     const known = c[6] ?? '';
-    if (!isUuid(known)) continue;
+    if (!isSid(known)) continue;
     const a = agentOf(c[11]);
     claimedBy.set(a, (claimedBy.get(a) ?? new Set<string>()).add(known));
   }
@@ -1042,6 +1147,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
       started = '',
       paneId = '',
       folderBlockedOpt = '',
+      mouseFlag = '',
     ] = row.split('\t');
     let sid = sidOpt;
     let created = createdOpt;
@@ -1055,7 +1161,16 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
     if (winName === 'home' || winName.startsWith(Restore.GAP_PREFIX)) continue;
     const name = label || winName;
     const folder = folderOpt || cwd;
-    const running = paneRunning(cmd, panePid, paneSid, SHELLS);
+    const running = paneRunning(cmd, panePid, paneSid, SHELLS, new Set([...paneStopped.keys(), ...restartingPanes]));
+    if (
+      !startGate.waiting(id) &&
+      PaneModes.mouseStep(mouseStates, id, {
+        running,
+        stoppedPid: running ? '' : (paneStopped.get(panePid)?.pid ?? ''),
+        mouseOn: mouseFlag === '1',
+      })
+    )
+      await turnOffLeftMouse(id);
     const tCap = performance.now();
     const screen = timed('capture', tCap, (await tmux(['capture-pane', '-p', '-J', '-t', id, '-S', '-200'])) ?? '');
     if (!run.current()) return;
@@ -1077,7 +1192,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
         sid,
         folder,
         started: Number(started) || 0,
-        hookSid: hr && isUuid(hr.sid) ? hr.sid : '',
+        hookSid: hr && isSid(hr.sid) ? hr.sid : '',
         paneSid: paneSid.get(panePid) ?? '',
         claimed,
       });
@@ -1113,7 +1228,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
         saveHookRecs();
         rec = null;
       }
-      if (rec && has(rec.sid) && isUuid(sid) && !prov.sameConversation(folder, rec.sid, sid)) rec = null;
+      if (rec && has(rec.sid) && isSid(sid) && !prov.sameConversation(folder, rec.sid, sid)) rec = null;
       hooked = !!rec && rec.state !== 'stopped';
       ({ state, background } = HookState.sessionState({
         running,
@@ -1191,6 +1306,7 @@ async function pollOnce(run: PollGate.Run = { current: () => true }): Promise<vo
   }
   startGate.keep(new Set(sessions.map((x) => x.id)), listedAt);
   for (const k of boxSeen.keys()) if (!sessions.some((x) => x.id === k)) boxSeen.delete(k);
+  for (const k of mouseStates.keys()) if (!sessions.some((x) => x.id === k)) mouseStates.delete(k);
   for (const k of menuSince.keys()) if (!sessions.some((x) => x.id === k)) menuSince.delete(k);
   for (const k of lastArrowAt.keys()) if (!sessions.some((x) => x.id === k)) lastArrowAt.delete(k);
   for (const k of lastEnterAt.keys()) if (!sessions.some((x) => x.id === k)) lastEnterAt.delete(k);
@@ -1282,7 +1398,7 @@ async function flushPending(): Promise<void> {
         if (!starting.has(id)) {
           starting.add(id);
           setTimeout(() => starting.delete(id), 30000);
-          void startAgent(id, isUuid(s.sid) ? s.sid : '', s.agent).catch((e: unknown) => {
+          void startAgent(id, isSid(s.sid) ? s.sid : '', s.agent).catch((e: unknown) => {
             console.log(`delivery: ${id}: start failed: ${errMsg(e)}`);
           });
         }
@@ -1939,7 +2055,7 @@ async function handoffRoute(rid: string, device: string, sid: string, text: stri
   } catch {}
   const hereSid = here?.['sid'];
   const hereCwd = asText(here?.['cwd']);
-  if (here && isUuid(hereSid) && isDir(hereCwd)) {
+  if (here && isSid(hereSid) && isDir(hereCwd)) {
     const open = snapshot.sessions.find((x) => x.sid === hereSid);
     const id = open
       ? open.id
@@ -2001,7 +2117,7 @@ async function handoffRoute(rid: string, device: string, sid: string, text: stri
 function queuedCount(id: string): number {
   const s = snapshot.sessions.find((x) => x.id === id);
   let own = 0;
-  if (s && (s.state === 'working' || s.state === 'needs') && isUuid(s.sid)) {
+  if (s && (s.state === 'working' || s.state === 'needs') && isSid(s.sid)) {
     own = Agents.provider(s.agent).ownQueue?.(s.sid, s.folder) ?? 0;
   }
   return (pending.get(id) ?? []).length + own;
@@ -2126,7 +2242,7 @@ async function withBackground(text: string, sources: Session[]): Promise<{ messa
   const withDialogue = sources.map((s) => ({
     name: s.name,
     folder: s.folder,
-    dialogue: isUuid(s.sid) ? Agents.provider(s.agent).dialogue(s.sid, s.folder) : [],
+    dialogue: isSid(s.sid) ? Agents.provider(s.agent).dialogue(s.sid, s.folder) : [],
   }));
   const brief = await Brief.runBrief(text, withDialogue);
   if (!brief) return { message: text, briefFrom: [] };
@@ -2985,11 +3101,12 @@ async function newSession({
   const blocked = await folderBlockedText(folder);
   if (blocked) throw new Error(blocked);
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new Error('Folder not found');
-  if (truthy(sid) && !isUuid(sid)) throw new Error('Bad session id');
-  const sidText = isUuid(sid) ? sid : '';
+  if (truthy(sid) && !isSid(sid)) throw new Error('Bad session id');
+  const sidText = isSid(sid) ? sid : '';
   if (!Agents.validChoice(agent)) throw new Error('Unknown agent');
   const label = (asText(name) || path.basename(folder)).slice(0, 30);
   const cli = agentOf(agent);
+  if (sidText && !Agents.validSid(Agents.provider(cli), sidText)) throw new Error('Bad session id');
   const trustHere = (): void => {
     if (ownApp) Trust.trustBeforeStart(Agents.provider(cli), folder, console.log);
   };
@@ -3522,7 +3639,7 @@ const actions: Record<string, Action> = {
     return r;
   },
   async setupMoveIn({ sid }) {
-    if (!isUuid(sid)) throw new Error('Bad session id');
+    if (!isSid(sid)) throw new Error('Bad session id');
     await scanElsewhere();
     const args = SetupOutside.moveInArgs(elsewhere.get(sid), isDir);
     const { id } = await newSession(args);
@@ -3540,11 +3657,12 @@ const actions: Record<string, Action> = {
     return { html: await highlight(code, asText(lang)) };
   },
   async adopt({ sid: sidIn, folder, pid, name, agent: agentIn }) {
-    const sid = sidIn === '' ? '' : isUuid(sidIn) ? sidIn : null;
+    const sid = sidIn === '' ? '' : isSid(sidIn) ? sidIn : null;
     if (sid === null) throw new Error('Bad session id');
     if (!Agents.validChoice(agentIn)) throw new Error('Unknown agent');
     const agent = agentOf(agentIn);
     const prov = Agents.provider(agent);
+    if (sid !== '' && !Agents.validSid(prov, sid)) throw new Error('Bad session id');
     if (sid === '') requireAgent(agent);
     else if (!prov.can.migrate) {
       requireAgent(agent);
@@ -3692,7 +3810,7 @@ const actions: Record<string, Action> = {
     if (s.running) return {};
     if (s.state === 'elsewhere' && (await migrateHere(s.id, s.sid))) return {};
     await tmux(['send-keys', '-t', s.id, 'C-l']);
-    const blocked = await startAgent(s.id, isUuid(s.sid) ? s.sid : '', s.agent);
+    const blocked = await startAgent(s.id, isSid(s.sid) ? s.sid : '', s.agent);
     if (blocked) throw new Error(blocked);
     return {};
   },
@@ -3729,8 +3847,9 @@ const actions: Record<string, Action> = {
     if (Choose.tooSoonAfterEnter(lastEnterAt.get(s.id), Date.now()))
       throw new Error('A choice was just sent to this session. Look at its menu again, then choose.');
     const { parse } = screenOf(s.agent);
+    const keys = Agents.provider(s.agent).menuKeys;
     const readMenu = async (): Promise<Choose.MenuRead | null> => {
-      const p = parse((await tmux(['capture-pane', '-p', '-J', '-t', s.id])) ?? '');
+      const p = parse((await tmux(['capture-pane', '-p', keys?.styled === true ? '-e' : '-J', '-t', s.id])) ?? '');
       return p.options.length ? { selected: p.selected ?? -1, menu: menuKey(p), ns: p.options.map((o) => o.n) } : null;
     };
     const first = await readMenu();
@@ -3753,7 +3872,7 @@ const actions: Record<string, Action> = {
             if (!alive()) break;
             const mark = key === 'Enter' ? lastEnterAt : lastArrowAt;
             mark.set(s.id, Date.now());
-            await tmux(['send-keys', '-t', s.id, key]);
+            await tmux(['send-keys', '-t', s.id, Choose.keyFor(key, keys)]);
             mark.set(s.id, Date.now());
           }
         },
@@ -3972,7 +4091,7 @@ function transcriptSession(win: string): TranscriptSession | null {
 function chatFor(win: string): Chat | null {
   const s = snapshot.sessions.find((x) => x.id === win);
   if (!s) return null;
-  if (!isUuid(s.sid)) return { sid: '', mtime: 0, items: [] };
+  if (!isSid(s.sid)) return { sid: '', mtime: 0, items: [] };
   return Agents.provider(s.agent).chat(s.sid, s.folder);
 }
 

@@ -40,7 +40,7 @@ location = brain_location
 TOKEN_FILE = os.path.expanduser(os.environ.get("CC_BRAIN_DIR", "~/.config/cc-brain")) + "/token"
 PROTOCOL = "2025-06-18"
 
-ABOUT = ("The central brain indexes every Claude Code, Codex, oh-my-pi and Antigravity (agy) session and memory file on ALL of the user's "
+ABOUT = ("The central brain indexes every Claude Code, Codex, oh-my-pi, Antigravity (agy) and OpenCode session and memory file on ALL of the user's "
          "devices (for example a Mac and Windows PCs). ")
 
 TOOLS = [
@@ -251,6 +251,7 @@ def fmt_heartbeat(d, now=None):
     parts += [f"claude {yn(d.get('claude'))}", f"codex {yn(d.get('codex'))}",
               f"oh-my-pi {yn(d.get('omp'))}",
               f"Antigravity {yn(d.get('agy'))}",
+              f"OpenCode {yn(d.get('opencode'))}",
               f"Thoth {d.get('thoth_version') or '?'}"]
     ps = d.get("projects") or []
     if ps:

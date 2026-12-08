@@ -233,6 +233,7 @@ const CLI_AGENTS: readonly { id: string; tool: string }[] = [
   { id: 'codex', tool: 'the Codex CLI' },
   { id: 'omp', tool: 'oh-my-pi (omp)' },
   { id: 'agy', tool: 'Antigravity (agy)' },
+  { id: 'opencode', tool: 'OpenCode (opencode)' },
 ];
 const agentOf = (x: { agent?: string | undefined } | undefined): string => (has(x?.agent) ? x.agent : 'claude');
 const agentName = (x: { agent?: string | undefined } | undefined): string => AGENT_NAME[agentOf(x)] ?? 'Claude';

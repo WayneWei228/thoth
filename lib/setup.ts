@@ -415,6 +415,21 @@ function agyCheck(o: string, env: NodeJS.ProcessEnv): Check {
   return { id: 'agy', title: 'Antigravity (optional)', optional: true, ok: ne(agy), cause, fix, ...actions };
 }
 
+function opencodeCheck(o: string, env: NodeJS.ProcessEnv): Check {
+  const bin = which('opencode', env);
+  const cause = ne(bin)
+    ? ''
+    : 'OpenCode is not installed. The panel works without it; you need it only to start OpenCode sessions.';
+  const fix = ne(bin)
+    ? ''
+    : 'Install it, then run opencode auth login to add a model provider:   brew install sst/tap/opencode';
+  const actions: { actions?: Action[] } =
+    o === 'macos' && !ne(bin)
+      ? { actions: [{ id: 'install-opencode', label: 'Install OpenCode', note: 'opens Terminal with the command' }] }
+      : {};
+  return { id: 'opencode', title: 'OpenCode (optional)', optional: true, ok: ne(bin), cause, fix, ...actions };
+}
+
 function firewallCheck(blocked: boolean): Check {
   return {
     id: 'firewall',
@@ -507,6 +522,7 @@ export function checks({
   out.push(codexCheck(o, env));
   out.push(ompCheck(o, env));
   out.push(agyCheck(o, env));
+  out.push(opencodeCheck(o, env));
   if (o === 'windows') out.push(...winRows.filter((r) => r.id === 'python3'));
   else {
     const py = ne(which('python3', env));

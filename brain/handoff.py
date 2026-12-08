@@ -258,13 +258,13 @@ def panel_post(action, body):
 
 def run_panel(target, name, message, agent="claude"):
     body = {"folder": target, "name": name[:30]}
-    if agent in ("codex", "omp", "agy"):
+    if agent in ("codex", "omp", "agy", "opencode"):
         body["agent"] = agent
     else:
         body["mcp"] = "brain"
     s = panel_post("new", body)
     panel_post("queue", {"id": s["id"], "text": message})
-    who = {"codex": "Codex", "omp": "oh-my-pi", "agy": "Antigravity"}.get(agent, "Claude")
+    who = {"codex": "Codex", "omp": "oh-my-pi", "agy": "Antigravity", "opencode": "OpenCode"}.get(agent, "Claude")
     return {"ok": True, "panel_session": s["id"], "agent": agent,
             "result": f"Thoth {who} session started; the packet is sent when {who} is ready"}
 

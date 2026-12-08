@@ -77,6 +77,9 @@ export function step(job: Job, read: MenuRead | null, now: number): { job: Job; 
   return { job: j, step: { do: 'keys', key: delta > 0 ? 'Down' : 'Up', count } };
 }
 
+export const keyFor = (key: 'Up' | 'Down' | 'Enter', keys?: { prev: string; next: string }): string =>
+  keys === undefined || key === 'Enter' ? key : key === 'Up' ? keys.prev : keys.next;
+
 export interface IO {
   read(): Promise<MenuRead | null>;
   send(key: 'Up' | 'Down' | 'Enter', count: number, alive: () => boolean): Promise<void>;

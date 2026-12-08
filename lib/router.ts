@@ -153,7 +153,7 @@ ${JSON.stringify(devices)}`
     recent_topics_in_folder: (s.topics ?? []).slice(0, 5),
     queued_messages: s.queued ?? 0,
   }));
-  return `You route a user's request to one of their coding-agent sessions. A session runs Claude Code (agent "claude"), OpenAI Codex (agent "codex"), oh-my-pi (agent "omp", also called omp or pi) or Google's Antigravity CLI (agent "agy", also called Antigravity or agy). Each session works in one project folder and has its own conversation.
+  return `You route a user's request to one of their coding-agent sessions. A session runs Claude Code (agent "claude"), OpenAI Codex (agent "codex"), oh-my-pi (agent "omp", also called omp or pi), Google's Antigravity CLI (agent "agy", also called Antigravity or agy) or OpenCode (agent "opencode", also called opencode). Each session works in one project folder and has its own conversation.
 
 Sessions:
 ${JSON.stringify(sess, null, 1)}

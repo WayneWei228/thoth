@@ -214,7 +214,12 @@ const $dialog = (id: string): HTMLDialogElement => typed(id, HTMLDialogElement);
 const $details = (id: string): HTMLDetailsElement => typed(id, HTMLDetailsElement);
 const $textarea = (id: string): HTMLTextAreaElement => typed(id, HTMLTextAreaElement);
 const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-const AGENT_PILL: Record<string, string> = { codex: 'Codex', omp: 'oh-my-pi', agy: 'Antigravity' };
+const AGENT_PILL: Record<string, string> = {
+  codex: 'Codex',
+  omp: 'oh-my-pi',
+  agy: 'Antigravity',
+  opencode: 'OpenCode',
+};
 const agentPill = (agent: string | undefined): string => {
   const name = AGENT_PILL[agent ?? ''];
   return name === undefined ? '' : ` <span class="pill">${name}</span>`;

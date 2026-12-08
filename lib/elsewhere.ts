@@ -74,8 +74,44 @@ export function paneRunning(
   panePid: string | number,
   paneSid: Map<string, string>,
   shells: Set<string>,
+  stopped: Set<string>,
 ): boolean {
-  return !shells.has(cmd) || paneSid.has(String(panePid));
+  const pane = String(panePid);
+  return !shells.has(cmd) || (paneSid.has(pane) && !stopped.has(pane));
+}
+
+function depthToPane(pid: string, parent: Map<string, string>, panes: Set<string>): number {
+  let p: string | undefined = pid;
+  for (let i = 0; i < 30 && p !== undefined && p !== '' && p !== '1'; i++) {
+    if (panes.has(p)) return i;
+    p = parent.get(p);
+  }
+  return -1;
+}
+
+export function stoppedAgents(
+  records: ProcessRecord[],
+  parent: Map<string, string>,
+  panes: Set<string>,
+  stopped: (pid: string) => boolean,
+): Map<string, { pid: string; sid: string }> {
+  const live = paneSessions(
+    records.filter((r) => !stopped(String(r.pid))),
+    parent,
+    panes,
+  );
+  const best = new Map<string, { pid: string; sid: string; depth: number }>();
+  for (const r of records) {
+    const pid = String(r.pid);
+    if (!stopped(pid)) continue;
+    const depth = depthToPane(pid, parent, panes);
+    if (depth < 0) continue;
+    for (const pane of paneSessions([r], parent, panes).keys()) {
+      const had = best.get(pane);
+      if (!live.has(pane) && (!had || depth < had.depth)) best.set(pane, { pid, sid: r.sessionId, depth });
+    }
+  }
+  return new Map([...best].map(([pane, { pid, sid }]) => [pane, { pid, sid }]));
 }
 
 export function isBlocked(

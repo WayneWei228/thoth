@@ -265,7 +265,7 @@ export function createStartGate(settleMs: number = SETTLE_MS): StartGate {
 }
 
 export const sendMode = (gate: StartGate, id: string, state: string): 'queue' | 'refuse' | 'type' =>
-  gate.waiting(id) ? 'queue' : state === 'starting' ? 'refuse' : 'type';
+  gate.waiting(id) || state === 'stopped' ? 'queue' : state === 'starting' ? 'refuse' : 'type';
 
 export function checkTyped(out: string | null): void {
   if (out === null) throw new Error('The message could not be typed into this session');
