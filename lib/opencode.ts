@@ -710,10 +710,15 @@ export function discover(
   return best ? best.id : '';
 }
 
-export function newest(folder: string, sinceMs: number, file: string = dbFile()): string {
+export function newest(
+  folder: string,
+  sinceMs: number,
+  file: string = dbFile(),
+  skip: ReadonlySet<string> = new Set(),
+): string {
   const want = real(folder);
   for (const s of sessions(file)) {
-    if (s.parent || real(s.directory) !== want) continue;
+    if (s.parent || skip.has(s.id) || real(s.directory) !== want) continue;
     if (s.updated >= sinceMs - 5000) return s.id;
   }
   return '';
@@ -802,6 +807,8 @@ export interface OutsideRecord {
   status: string;
   name: string;
   agent: 'opencode';
+  exact: boolean;
+  sure: boolean;
 }
 
 export function outsideRecords(
@@ -809,28 +816,55 @@ export function outsideRecords(
   {
     ps = null,
     claimed = new Set<string>(),
+    takeClaimedExact = false,
     cwdOf = Procs.cwdOf,
     file = dbFile(),
-  }: { ps?: string | null; claimed?: ReadonlySet<string>; cwdOf?: (pid: number) => string; file?: string } = {},
+  }: {
+    ps?: string | null;
+    claimed?: ReadonlySet<string>;
+    takeClaimedExact?: boolean;
+    cwdOf?: (pid: number) => string;
+    file?: string;
+  } = {},
 ): OutsideRecord[] {
   const text = ps ?? Procs.psText(Procs.procTableSync());
   const taken = new Set<string>(),
     out: OutsideRecord[] = [];
-  for (const t of liveTuis(text).filter((x) => !inPanel(String(x.pid)))) {
-    let sid = /(?:--session|-s)[\s=]+(ses_[\dA-Za-z]{26})\b/.exec(t.args)?.[1] ?? '';
-    const cwd = (sid ? (session(sid, file)?.directory ?? '') : '') || cwdOf(t.pid);
-    if (!sid && cwd) sid = newest(cwd, t.start, file);
-    if (!sid || taken.has(sid) || claimed.has(sid) || !session(sid, file)) continue;
+  const given = (args: string): string => /(?:--session|-s)[\s=]+(ses_[\dA-Za-z]{26})\b/.exec(args)?.[1] ?? '';
+  const tuis = liveTuis(text).filter((x) => !inPanel(String(x.pid)));
+  const named = tuis.filter((t) => given(t.args) !== '');
+  const guessed = tuis.filter((t) => given(t.args) === '').map((t) => ({ t, cwd: cwdOf(t.pid) }));
+  const guessesIn = (cwd: string): number => guessed.filter((g) => real(g.cwd) === real(cwd)).length;
+  for (const t of named) {
+    const sid = given(t.args);
+    if (taken.has(sid) || (claimed.has(sid) && !takeClaimedExact) || !session(sid, file)) continue;
     taken.add(sid);
-    out.push({
-      pid: t.pid,
-      sessionId: sid,
-      cwd,
-      kind: 'interactive',
-      status: '',
-      name: path.basename(cwd || '') || 'OpenCode session',
-      agent: 'opencode',
-    });
+    const dir = session(sid, file)?.directory ?? '';
+    out.push(record(t.pid, sid, dir === '' ? cwdOf(t.pid) : dir, true, true));
+  }
+  for (const { t, cwd } of guessed) {
+    if (!cwd) continue;
+    const sid = newest(cwd, t.start, file, new Set([...claimed, ...taken]));
+    const row = sid ? session(sid, file) : null;
+    if (!row) continue;
+    const skippedNone = newest(cwd, t.start, file, taken) === sid;
+    const madeHere = row.created >= t.start - 5000;
+    taken.add(sid);
+    out.push(record(t.pid, sid, cwd, false, guessesIn(cwd) === 1 && (skippedNone || madeHere)));
   }
   return out;
+}
+
+function record(pid: number, sid: string, cwd: string, exact: boolean, sure: boolean): OutsideRecord {
+  return {
+    pid,
+    sessionId: sid,
+    cwd,
+    kind: 'interactive',
+    status: '',
+    name: path.basename(cwd || '') || 'OpenCode session',
+    agent: 'opencode',
+    exact,
+    sure,
+  };
 }

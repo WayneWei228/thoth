@@ -178,14 +178,11 @@ async function adopt(given: string): Promise<void> {
   const prov = Agents.provider(found.agent);
   let sid = given;
   if (sid === '' && prov.sessionEnv) sid = process.env[prov.sessionEnv] ?? '';
-  if (sid === '') {
-    say(
-      prov.sessionEnv
-        ? `thoth adopt: no session id (${prov.sessionEnv} is not set)`
-        : `thoth adopt: the session of this ${prov.short} cannot be told here; run: thoth adopt <session id>`,
-    );
+  if (sid === '' && prov.sessionEnv) {
+    say(`thoth adopt: no session id (${prov.sessionEnv} is not set)`);
     process.exit(1);
   }
+  const byPid = sid === '';
   await startServer();
   let resp = '';
   let id = '';
@@ -193,7 +190,7 @@ async function adopt(given: string): Promise<void> {
     const r = await fetch(`${URL_}/api/adopt`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: URL_ },
-      body: JSON.stringify({ sid, agent: found.agent, folder: process.cwd(), pid: found.pid }),
+      body: JSON.stringify({ sid, agent: found.agent, folder: process.cwd(), pid: found.pid, byPid }),
       signal: AbortSignal.timeout(10_000),
     });
     resp = await r.text();

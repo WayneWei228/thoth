@@ -16,8 +16,8 @@ usage() {
 #                  no questions asked: join the cloud brain (safe to run again; --role main|helper is accepted
 #                  and changes nothing; exit 6: waiting for Approve, run it again after that)
 #   thoth always-on [--undo] [--status]   keep this computer on (services; no sleep, lid closed too)
-#   thoth adopt    move the Claude Code, Codex, oh-my-pi or Antigravity session of this terminal into the panel
-#                     (Claude: the /panel command; Codex, oh-my-pi, Antigravity: type !thoth adopt; or: thoth adopt <session-id>)
+#   thoth adopt    move the Claude Code, Codex, oh-my-pi, Antigravity or OpenCode session of this terminal into the panel
+#                     (Claude: the /panel command; Codex, oh-my-pi, Antigravity, OpenCode: type !thoth adopt; or: thoth adopt <session-id>)
 USAGE
 }
 set -u
@@ -106,6 +106,7 @@ agent_pid() {
       claude|claude.exe) echo "claude $p"; return 0 ;;
       codex|codex.exe) echo "codex $p"; return 0 ;;
       omp|omp.exe) echo "omp $p"; return 0 ;;
+      opencode|opencode.exe) echo "opencode $p"; return 0 ;;
       agy|agy.exe|antigravity|antigravity.exe) echo "agy $p"; return 0 ;;
     esac
     p=$(ps -o ppid= -p "$p" | tr -d ' ')
@@ -148,8 +149,8 @@ agy_sid() {
 }
 
 adopt() {
-  local sid="${1:-}" found agent pid folder="$PWD" resp id
-  found=$(agent_pid) || { echo "thoth adopt: run this from inside Claude Code (type /panel), Codex, oh-my-pi or Antigravity (type !thoth adopt)"; exit 1; }
+  local sid="${1:-}" found agent pid folder="$PWD" resp id bypid=""
+  found=$(agent_pid) || { echo "thoth adopt: run this from inside Claude Code (type /panel), Codex, oh-my-pi, Antigravity or OpenCode (type !thoth adopt)"; exit 1; }
   agent=${found% *}; pid=${found#* }
   if [ "$agent" = codex ]; then
     [ -n "$sid" ] || sid=$(codex_sid "$pid") || { echo "thoth adopt: this Codex has no conversation yet; send it a message first"; exit 1; }
@@ -157,20 +158,22 @@ adopt() {
     [ -n "$sid" ] || sid=$(omp_sid "$pid") || { echo "thoth adopt: this oh-my-pi has no conversation yet (send it a message first), or its session cannot be told; run: thoth adopt <session id> (omp shows it with /session info)"; exit 1; }
   elif [ "$agent" = agy ]; then
     [ -n "$sid" ] || sid=$(agy_sid "$pid") || sid=""
+  elif [ "$agent" = opencode ]; then
+    [ -n "$sid" ] || bypid=',"byPid":true'
   else
     sid="${sid:-${CLAUDE_CODE_SESSION_ID:-}}"
     [ -n "$sid" ] || { echo "thoth adopt: no session id (CLAUDE_CODE_SESSION_ID is not set)"; exit 1; }
   fi
   start_server
   resp=$(curl -s -H 'Content-Type: application/json' -H "Origin: $URL" -X POST \
-    -d "{\"sid\":\"$sid\",\"agent\":\"$agent\",\"folder\":$(printf '%s' "$folder" | python3 -I -c 'import json,sys;print(json.dumps(sys.stdin.read()))'),\"pid\":$pid}" "$URL/api/adopt")
+    -d "{\"sid\":\"$sid\",\"agent\":\"$agent\",\"folder\":$(printf '%s' "$folder" | python3 -I -c 'import json,sys;print(json.dumps(sys.stdin.read()))'),\"pid\":$pid$bypid}" "$URL/api/adopt")
   id=$(printf '%s' "$resp" | python3 -I -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
   [ -n "$id" ] || { echo "thoth adopt failed: $resp"; exit 1; }
   if [ -x "$NATIVE_APP/Contents/MacOS/ClaudePanel" ]; then open "$SCHEME://session/${id/@/%40}"; else open_window; fi
   if printf '%s' "$resp" | grep -q '"already":true'; then echo "This session is already in Thoth."; return; fi
-  local who=Claude; [ "$agent" = codex ] && who=Codex; [ "$agent" = omp ] && who=oh-my-pi; [ "$agent" = agy ] && who=Antigravity
+  local who=Claude; [ "$agent" = codex ] && who=Codex; [ "$agent" = omp ] && who=oh-my-pi; [ "$agent" = agy ] && who=Antigravity; [ "$agent" = opencode ] && who=OpenCode
   echo "Moving this session to Thoth. This terminal's $who will exit now; the conversation continues in the panel."
-  if [ "$agent" = omp ] || [ "$agent" = agy ]; then
+  if [ "$agent" = omp ] || [ "$agent" = agy ] || [ "$agent" = opencode ]; then
     perl -e 'setpgrp(0, 0); exit 0 if fork(); sleep 1; kill "TERM", $ARGV[0]' "$pid" >/dev/null 2>&1
   else
     ( sleep 1; kill -TERM "$pid" ) >/dev/null 2>&1 &

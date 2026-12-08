@@ -2,7 +2,10 @@ import AppKit
 import SwiftTerm
 
 enum TerminalLook {
+    static let deviceAttributesWithoutMarginsOrRectangles = "screen-256color"
+
     static func apply(_ view: TerminalView) {
+        view.getTerminal().options.termName = deviceAttributesWithoutMarginsOrRectangles
         view.font = NSFont(name: "SF Mono", size: 13) ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
         view.nativeBackgroundColor = Theme.terminalBG
         view.nativeForegroundColor = NSColor(srgbRed: 0.91, green: 0.90, blue: 0.88, alpha: 1)

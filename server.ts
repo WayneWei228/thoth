@@ -46,7 +46,7 @@ import * as Speech from './lib/speech.ts';
 import { FRAME_HEADERS } from './lib/frame_guard.ts';
 import * as Joins from './lib/join_requests.ts';
 import { BrainEvents } from './lib/brain_events.ts';
-import { type outsideHolders, paneRunning, isBlocked, migrationPlan } from './lib/elsewhere.ts';
+import { type outsideHolders, paneRunning, isBlocked, migrationPlan, adoptSid } from './lib/elsewhere.ts';
 import * as Firewall from './lib/firewall.ts';
 import { highlight } from './lib/highlight.ts';
 import * as Fetch from './lib/fetch_result.ts';
@@ -629,7 +629,7 @@ let elsewhere: Holders = new Map<string, Holder>();
 let paneSid = new Map<string, string>();
 let paneStopped = new Map<string, { pid: string; sid: string }>();
 const restartingPanes = new Set<string>();
-async function scanPanes(): Promise<{
+async function scanPanes(o: { adopt?: boolean } = {}): Promise<{
   found: Holders;
   exact: Map<string, string>;
   halted: Map<string, { pid: string; sid: string }>;
@@ -650,7 +650,15 @@ async function scanPanes(): Promise<{
     if (!p.outside) continue;
     try {
       const claimed = new Set(snapshot.sessions.filter((x) => x.agent === p.id && isSid(x.sid)).map((x) => x.sid));
-      const out = p.outside({ inPanel, parent, panes, claimed, ps, stopped: (pid) => stoppedPids.has(pid) });
+      const out = p.outside({
+        inPanel,
+        parent,
+        panes,
+        claimed,
+        takeClaimedExact: o.adopt === true,
+        ps,
+        stopped: (pid) => stoppedPids.has(pid),
+      });
       for (const r of out.records) if (!found.has(r.sessionId)) found.set(r.sessionId, { ...r, agent: p.id });
       for (const [pane, sid] of out.paneSids ?? []) if (!exact.has(pane)) exact.set(pane, sid);
       for (const [pane, rec] of out.stoppedAgents ?? []) if (!halted.has(pane)) halted.set(pane, rec);
@@ -3656,12 +3664,22 @@ const actions: Record<string, Action> = {
     if (typeof code !== 'string' || code.length > 200000) throw new Error('Bad code');
     return { html: await highlight(code, asText(lang)) };
   },
-  async adopt({ sid: sidIn, folder, pid, name, agent: agentIn }) {
-    const sid = sidIn === '' ? '' : isSid(sidIn) ? sidIn : null;
+  async adopt({ sid: sidIn, folder, pid, name, agent: agentIn, byPid }) {
+    let sid = sidIn === '' ? '' : isSid(sidIn) ? sidIn : null;
     if (sid === null) throw new Error('Bad session id');
     if (!Agents.validChoice(agentIn)) throw new Error('Unknown agent');
     const agent = agentOf(agentIn);
     const prov = Agents.provider(agent);
+    const outside = Number(pid);
+    if (!Number.isInteger(outside) || outside <= 1) throw new Error('Bad pid');
+    sid = await adoptSid({
+      sid,
+      byPid: byPid === true,
+      agent,
+      name: prov.name,
+      pid: outside,
+      holders: async () => (await scanPanes({ adopt: true })).found,
+    });
     if (sid !== '' && !Agents.validSid(prov, sid)) throw new Error('Bad session id');
     if (sid === '') requireAgent(agent);
     else if (!prov.can.migrate) {
@@ -3671,8 +3689,6 @@ const actions: Record<string, Action> = {
     }
     if (typeof folder !== 'string' || !folder || !fs.existsSync(folder) || !fs.statSync(folder).isDirectory())
       throw new Error('Folder not found');
-    const outside = Number(pid);
-    if (!Number.isInteger(outside) || outside <= 1) throw new Error('Bad pid');
     await poll();
     const s = sid === '' ? undefined : snapshot.sessions.find((x) => x.sid === sid);
     if (s?.running === true) return { id: s.id, already: true };

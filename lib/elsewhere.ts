@@ -50,6 +50,28 @@ export function outsideHolders(
   return m;
 }
 
+export function sidOfPid(holders: ReadonlyMap<string, ProcessRecord>, agent: string, pid: number): string {
+  for (const r of holders.values()) if (r.agent === agent && r.pid === pid && r['sure'] !== false) return r.sessionId;
+  return '';
+}
+
+export async function adoptSid(o: {
+  sid: string;
+  byPid: boolean;
+  agent: string;
+  name: string;
+  pid: number;
+  holders: () => Promise<ReadonlyMap<string, ProcessRecord>>;
+}): Promise<string> {
+  if (o.sid !== '' || !o.byPid) return o.sid;
+  const sid = sidOfPid(await o.holders(), o.agent, o.pid);
+  if (sid === '')
+    throw new Error(
+      `No ${o.name} conversation could be told for process ${String(o.pid)}. Send it a message first, or start it with its session id (several in one folder cannot be told apart), or it is already in Thoth`,
+    );
+  return sid;
+}
+
 export function paneSessions(
   records: ProcessRecord[],
   parent: Map<string, string>,

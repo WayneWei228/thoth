@@ -72,6 +72,7 @@ export interface OutsideScan {
   parent: Map<string, string>;
   panes: Set<string>;
   claimed: ReadonlySet<string>;
+  takeClaimedExact?: boolean;
   ps?: string;
   stopped?: (pid: string) => boolean;
 }

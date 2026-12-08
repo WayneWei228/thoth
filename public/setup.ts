@@ -1276,7 +1276,7 @@ function outList(): string {
   if (has(O.error)) return '';
   const rows = O.outside;
   if (rows.length === 0)
-    return '<div class="list"><div class="none"><b>No Claude Code, Codex or oh-my-pi sessions are open outside the panel</b>Nothing to move. New sessions you start in the panel stay there.</div></div>';
+    return '<div class="list"><div class="none"><b>No Claude Code, Codex, oh-my-pi or OpenCode sessions are open outside the panel</b>Nothing to move. New sessions you start in the panel stay there.</div></div>';
   return `<p class="small muted" style="margin:-4px 0 10px">Moving a session closes it where it runs now and opens the same conversation in the panel. Nothing is lost.</p>
     <div class="list">${rows.map((r) => outRow(r)).join('')}</div>`;
 }

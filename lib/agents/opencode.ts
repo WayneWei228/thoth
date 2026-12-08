@@ -79,6 +79,10 @@ export const opencode: AgentProvider = {
   history: (folder) => OpenCode.history(folder),
   recentFolders: () => OpenCode.recentFolders(),
   outside: (o) => ({
-    records: OpenCode.outsideRecords(o.inPanel, { claimed: o.claimed, ps: o.ps ?? null }).map((r) => ({ ...r })),
+    records: OpenCode.outsideRecords(o.inPanel, {
+      claimed: o.claimed,
+      takeClaimedExact: o.takeClaimedExact === true,
+      ps: o.ps ?? null,
+    }).map((r) => ({ ...r })),
   }),
 };
